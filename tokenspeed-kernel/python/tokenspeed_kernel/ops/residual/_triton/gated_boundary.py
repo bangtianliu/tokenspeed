@@ -135,6 +135,12 @@ def _post_norm_residual_pre_norm_kernel(
     stream = tl.load(stream_ptr + row * width + offsets, mask=mask, other=0.0).to(
         tl.float32
     )
+    # Load the per-channel vectors before the row's reductions: a load after a
+    # reduction waits for it, and three such round trips dominate a decode row.
+    alpha = tl.load(alpha_ptr + offsets, mask=mask, other=0.0)
+    beta = tl.load(beta_ptr + offsets, mask=mask, other=0.0)
+    if HAS_PRE:
+        pre_weight = tl.load(pre_weight_ptr + offsets, mask=mask, other=0.0)
     if MAILBOX:
         # One row-wide poll load over the blocks keeps the plain path's variance sum order bitwise.
         element = (
@@ -167,16 +173,13 @@ def _post_norm_residual_pre_norm_kernel(
         values *= _centered_bf16(weight, post_weight_offset)
     variance = tl.sum(values * values, axis=0) / width
     values *= tl.rsqrt(variance + post_eps)
-    alpha = tl.load(alpha_ptr + offsets, mask=mask, other=0.0)
-    beta = tl.load(beta_ptr + offsets, mask=mask, other=0.0)
     # Pinned: the other FMA choice differs by an ULP on a third of the channels.
     stream = tl.fma(beta, values, alpha * stream)
     tl.store(out_stream_ptr + row * width + offsets, stream, mask=mask)
     if HAS_PRE:
         variance = tl.sum(stream * stream, axis=0) / width
         pre = stream * tl.rsqrt(variance + pre_eps)
-        weight = tl.load(pre_weight_ptr + offsets, mask=mask, other=0.0)
-        pre *= _centered_bf16(weight, pre_weight_offset)
+        pre *= _centered_bf16(pre_weight, pre_weight_offset)
         if RETURN_PRE_FP32:
             tl.store(out_pre_fp32_ptr + row * width + offsets, pre, mask=mask)
         tl.store(

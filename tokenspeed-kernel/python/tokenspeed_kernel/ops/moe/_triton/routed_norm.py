@@ -338,27 +338,36 @@ def triton_routed_input_scale_rmsnorm_sum(
 
 
 @triton.jit
+def _route_row(map_ptr, route, HAS_MAP: tl.constexpr):
+    """The routes row of ``route``, -1 when another rank owns it."""
+    if HAS_MAP:
+        return tl.load(map_ptr + route).to(tl.int64)
+    return route.to(tl.int64)
+
+
+@triton.jit
+def _load_route(routes_ptr, row, row_stride, dims, dim_mask):
+    # An unowned route (-1) loads nothing; its slot is skipped below.
+    return tl.load(
+        routes_ptr + tl.maximum(row, 0) * row_stride + dims,
+        mask=dim_mask & (row >= 0),
+        other=0.0,
+    ).to(tl.float32)
+
+
+@triton.jit
 def _add_normalized_route(
     acc,
-    routes_ptr,
-    row,
-    row_stride,
-    route_weights_ptr,
-    route,
-    dims,
-    dim_mask,
+    values,
+    route_weight,
     norm_weight,
     width: tl.constexpr,
     eps: tl.constexpr,
 ):
-    values = tl.load(routes_ptr + row * row_stride + dims, mask=dim_mask, other=0.0).to(
-        tl.float32
-    )
     product = values * norm_weight
     variance = tl.sum(product * product, axis=0) / width
     inv_rms = tl.rsqrt(variance + eps)
-    route_weight = tl.load(route_weights_ptr + route).to(tl.float32)
-    return acc + product * inv_rms * route_weight
+    return acc + product * inv_rms * route_weight.to(tl.float32)
 
 
 @triton.jit
@@ -385,41 +394,33 @@ def _routed_input_scale_rmsnorm_sum_token_kernel(
         tl.extra.cuda.gdc_wait()
         # Dependents may launch now; their own wait still covers this grid's completion.
         tl.extra.cuda.gdc_launch_dependents()
+    first = token * topk
+    # Software pipeline over the routes: the map entry two slots ahead and
+    # the route one slot ahead load while this slot reduces. A load issued
+    # after a reduction waits for it, so a plain loop paid a map load and a
+    # route load round trip per slot, most of a one-token launch.
+    row_next = _route_row(map_ptr, first, HAS_MAP)
+    if topk > 1:
+        row_after = _route_row(map_ptr, first + 1, HAS_MAP)
+    values_next = _load_route(routes_ptr, row_next, row_stride, dims, dim_mask)
+    weight_next = tl.load(route_weights_ptr + first)
     norm_weight = tl.load(norm_weight_ptr + dims, mask=dim_mask, other=0.0)
     norm_weight = _centered_bf16(norm_weight, weight_offset)
     acc = tl.zeros([BLOCK], dtype=tl.float32)
     for slot in tl.static_range(topk):
-        route = token * topk + slot
-        if HAS_MAP:
-            row = tl.load(map_ptr + route)
-            # A route another rank owns (-1) would add exact zeros; skip its reduction.
-            if row >= 0:
-                acc = _add_normalized_route(
-                    acc,
-                    routes_ptr,
-                    row.to(tl.int64),
-                    row_stride,
-                    route_weights_ptr,
-                    route,
-                    dims,
-                    dim_mask,
-                    norm_weight,
-                    width,
-                    eps,
-                )
-        else:
+        row = row_next
+        values = values_next
+        route_weight = weight_next
+        if slot + 1 < topk:
+            row_next = row_after
+            if slot + 2 < topk:
+                row_after = _route_row(map_ptr, first + slot + 2, HAS_MAP)
+            values_next = _load_route(routes_ptr, row_next, row_stride, dims, dim_mask)
+            weight_next = tl.load(route_weights_ptr + first + slot + 1)
+        # A route another rank owns (-1) would add exact zeros; skip it.
+        if row >= 0:
             acc = _add_normalized_route(
-                acc,
-                routes_ptr,
-                route.to(tl.int64),
-                row_stride,
-                route_weights_ptr,
-                route,
-                dims,
-                dim_mask,
-                norm_weight,
-                width,
-                eps,
+                acc, values, route_weight, norm_weight, width, eps
             )
     tl.store(out_ptr + token * width + dims, acc, mask=dim_mask)
 
