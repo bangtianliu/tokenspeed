@@ -2055,6 +2055,7 @@ def _shard_linear(
     linear.workspace = None
     linear.multicast = None
     linear.gather_column_view = False
+    linear.replicated = False
     return linear
 
 
@@ -2253,6 +2254,41 @@ def _gathered_mxfp4_workspace_worker(
 
 
 @requires_gpu
+@pytest.mark.parametrize("input_size,output_size", [(8192, 4096), (4096, 8192)])
+def test_gfx1250_expert_projections_project_every_column_locally(
+    bf16_default_dtype, input_size, output_size
+):
+    """On gfx1250 each TP rank holds the whole pre-/post-expert weight and
+    projects every column itself, so no collective runs (none could: no
+    process group exists here)."""
+    if not current_platform().is_cdna5:
+        pytest.skip("gfx1250 only")
+    with torch.device("cuda"):
+        linear = module._MuseGatheredLinear(
+            input_size=input_size,
+            output_size=output_size,
+            prefix="model.layers.0.mlp.pre_expert_proj",
+            tp_rank=1,
+            tp_size=4,
+            tp_group=(0, 1, 2, 3),
+            layer_id=0,
+            layer_count=1,
+            replicate_for_owned_rows=input_size == 8192,
+            workspace_rows=module._GATHER_WORKSPACE_ROWS,
+        )
+    assert linear.weight.shape == (output_size, input_size)
+    linear.weight.data.copy_(torch.randn_like(linear.weight) / input_size**0.5)
+    for tokens in (1, 8, 100):
+        x = torch.randn(tokens, input_size, device="cuda")
+        torch.testing.assert_close(
+            linear(x).float(),
+            x.float() @ linear.weight.float().T,
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+
+@requires_gpu
 def test_gathered_projection_keeps_workspace_zero_off_cdna4(bf16_default_dtype):
     """Off gfx950 the column gather reduces into new storage, so the shared
     workspace keeps zeros outside the local columns across calls."""
@@ -2338,6 +2374,7 @@ def test_replicated_pool_preserves_column_projection_after_reload(
         pre_expert = pre_expert.cuda()
         pre_expert.rank, pre_expert.group = rank, tuple(range(world_size))
         pre_expert.gather_column_view = True
+        pre_expert.replicated = True
         pre_expert.workspace = None
         pre_expert.multicast = None
         reference = _shard_linear(4096, 8192, rank, world_size).cuda()

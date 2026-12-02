@@ -485,11 +485,16 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         replicate_for_owned_rows: bool,
         workspace_rows: int,
     ) -> None:
-        # Replicate pre-/post-expert weights to avoid gathers and project owned rows.
+        # Replicate pre-/post-expert weights to avoid gathers and project owned
+        # rows. On gfx1250 a cross-GPU collective costs about 7 us at TP4 (a
+        # remote store completes only once the fabric acknowledges it), so a
+        # rank projecting every column beats projecting its own and gathering:
+        # one decode row 5.6 against 2.7 + 7 us for the post-expert columns.
+        # That costs 3 (TP4) or 7 (TP8) more 64 MB weights per layer a rank.
         mapping = global_server_args_dict.get("mapping")
         replicated = (
             tp_size > 1
-            and current_platform().is_cdna4
+            and (current_platform().is_cdna4 or current_platform().is_cdna5)
             and len(tp_group) in (4, 8)
             and torch.get_default_dtype() == torch.bfloat16
             and (input_size, output_size) in ((4096, 8192), (8192, 4096))
@@ -520,7 +525,10 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         )
         self.rank = tp_rank
         self.group = tp_group
-        self.gather_column_view = replicated and replicate_for_owned_rows
+        # Only gfx950 runs the owned-row path that projects a column view.
+        self.gather_column_view = (
+            replicated and replicate_for_owned_rows and current_platform().is_cdna4
+        )
         # Every rank holds the whole weight, so a rank can project any columns.
         self.replicated = replicated
         self.workspace = None
@@ -604,7 +612,9 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         if self.workspace is None:
             return (
                 self._project(x, weight, None)
-                if current_platform().is_cdna4 or self.gather_column_view
+                if current_platform().is_cdna4
+                or self.gather_column_view
+                or self.replicated
                 else super().forward(x)[0]
             )
         tokens = x.shape[0]
