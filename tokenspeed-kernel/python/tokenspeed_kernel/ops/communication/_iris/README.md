@@ -30,6 +30,16 @@ prepared variants using the existing shape and topology policies. Different
 staging geometries have separate synchronization buffers because their workgroup
 IDs cover different element ranges. Triton RSAG remains independent.
 
+On gfx1250 the generic BF16 all-reduce serves payloads up to 64 rows of 8192
+through `StagedLamport`. Reading a peer's memory there costs a fabric round
+trip per access, so the staged pull, which polls peer flags and loads peer
+payloads, took 21 us for one 8192-wide row at TP4 and 34 us for eight. The
+Lamport kernel only stores to peers: each rank pushes its tile into every
+peer's three-stage mailbox, polls its own memory until no element holds the
+negative-zero empty marker, sums in FP32 rank order (so every rank gets the
+same bits), and restores the marker; 7.4 us for one row, 7.6 us for eight.
+Larger payloads keep the staged pull.
+
 A model can also install its prepared `ProducerAllReduce` as a group's ordinary
 all-reduce. The backend then reduces caller-owned BF16 tensors in place through
 `reduce_ordinary`: Lamport windows directly, the TP4 push window with a copy

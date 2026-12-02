@@ -241,6 +241,7 @@ class IrisAllReduce:
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             ProducerBuffer,
             ProducerPull,
+            StagedLamport,
             StagedPullOneShot,
             StagedPullTwoShot,
             staged_tuning,
@@ -288,6 +289,11 @@ class IrisAllReduce:
             if staged_max_numel and StagedPullTwoShot.supported(peers.world_size, dtype)
             else None
         )
+        self.staged_lamport = (
+            StagedLamport(peers, StagedLamport.capacity(staged_max_numel))
+            if staged_max_numel and StagedLamport.supported(dtype)
+            else None
+        )
 
     def all_reduce(
         self, tensor: torch.Tensor, op=None, safe: bool = True, async_op: bool = False
@@ -299,7 +305,11 @@ class IrisAllReduce:
         assert not async_op, "Iris all-reduce does not support async_op"
         assert tensor.dtype == self.dtype
         assert 0 < tensor.numel() <= self.staged_max_numel
-        if (
+        if self.staged_lamport is not None and self.staged_lamport.can_run(
+            tensor.numel()
+        ):
+            self.staged_lamport.run(tensor, tensor)
+        elif (
             self.tuned_staged is not None
             and tensor.numel() == self.tuned_staged.slots.shape[1]
         ):

@@ -224,6 +224,72 @@ class StagedPullOneShot:
         )
 
 
+class StagedLamport:
+    """Own a gfx1250 BF16 Lamport mailbox for ordinary all-reduce payloads.
+
+    Each rank pushes its payload into every peer's mailbox, where the data
+    itself is the ready signal, and polls only its own memory. On gfx1250 a
+    read of a peer's memory costs a fabric round trip per access, which the
+    staged pull pays for every flag poll and payload load (21 us for one
+    8192-wide BF16 row at TP4, against 7.3 us here).
+    """
+
+    # Decode-sized payloads: 64 rows of 8192. The mailbox holds NUM_STAGES
+    # copies per rank (12 MiB at TP4); larger payloads keep the staged pull.
+    MAX_NUMEL = 64 * 8192
+    BLOCK_SIZE = 1024
+    NUM_SUBGROUPS = 4
+    NUM_STAGES = 3
+
+    @staticmethod
+    def supported(dtype: torch.dtype) -> bool:
+        return current_platform().is_cdna5 and dtype == torch.bfloat16
+
+    @staticmethod
+    def capacity(staged_max_numel: int) -> int:
+        return min(staged_max_numel, StagedLamport.MAX_NUMEL)
+
+    @staticmethod
+    def heap_bytes(max_numel: int, world_size: int) -> int:
+        return allocation_bytes(
+            (StagedLamport.NUM_STAGES, world_size, max_numel), torch.bfloat16
+        )
+
+    def __init__(self, peers: IrisGroup, max_numel: int):
+        self.peers = peers
+        self.max_numel = max_numel
+        self.mailbox = peers.ctx.zeros(
+            (self.NUM_STAGES, peers.world_size, max_numel), dtype=torch.bfloat16
+        )
+        # Negative zero marks an empty slot; payloads never carry it.
+        self.mailbox.view(torch.int16).fill_(-32768)
+        # Per-tile stage counters; local, as each rank advances its own.
+        self.epochs = torch.zeros(
+            (triton.cdiv(max_numel, self.BLOCK_SIZE),),
+            dtype=torch.int32,
+            device=peers.device,
+        )
+
+    def can_run(self, numel: int) -> bool:
+        return 0 < numel <= self.max_numel
+
+    def run(self, tensor: torch.Tensor, out: torch.Tensor) -> None:
+        iris_lamport_oneshot_staged[(triton.cdiv(tensor.numel(), self.BLOCK_SIZE),)](
+            tensor.view(-1),
+            self.mailbox,
+            out.view(-1),
+            self.epochs,
+            self.peers.bases,
+            tensor.numel(),
+            RANK=self.peers.rank,
+            WORLD_SIZE=self.peers.world_size,
+            MAX_NUMEL=self.max_numel,
+            NUM_STAGES=self.NUM_STAGES,
+            BLOCK_SIZE=self.BLOCK_SIZE,
+            num_warps=self.NUM_SUBGROUPS,
+        )
+
+
 def _launch_pull_twoshot(
     peers: IrisGroup,
     inputs: torch.Tensor,
@@ -530,6 +596,10 @@ def all_reduce_heap_bytes(
     if producer_max_numel:
         size += ProducerBuffer.heap_bytes(producer_max_numel, dtype)
         size += ProducerPull.heap_bytes(producer_max_numel, world_size, dtype)
+    if staged_max_numel and StagedLamport.supported(dtype):
+        size += StagedLamport.heap_bytes(
+            StagedLamport.capacity(staged_max_numel), world_size
+        )
     if staged_max_numel:
         size += StagedPullOneShot.heap_bytes(
             staged_max_numel, world_size, dtype, StagedPullOneShot.BLOCK_SIZE
@@ -658,6 +728,99 @@ def iris_pull_oneshot_staged(
                 hint=BLOCK_SIZE,
             ).to(tl.float32)
     tl.store(output_ptr + offsets, acc.to(output_ptr.type.element_ty), mask=mask)
+
+
+# NUMEL keeps Triton's divisibility specialization (rows of a hidden width
+# divisible by 16 share one binary): without it the peer stores lose their
+# 16-byte vectors, and the push costs 5 us more at TP4.
+@triton.jit
+def iris_lamport_oneshot_staged(
+    input_ptr,
+    mailbox_ptr,
+    output_ptr,
+    epochs,
+    heap_bases,
+    NUMEL,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+    MAX_NUMEL: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """One-shot BF16 all-reduce with the payload as its own ready signal.
+
+    The tile's stage ``g`` rotates per call. This rank stores its payload,
+    negative zero replaced by zero, at ``mailbox[g, RANK]`` of every peer,
+    then polls its own ``mailbox[g, peer]`` until no element holds the empty
+    marker (negative zero), sums every rank's tile in FP32 rank order, so all
+    ranks get the same bits, and restores the marker in the consumed slots.
+
+    A peer writes stage ``g`` of this tile again three calls later, after it
+    has seen this rank's next two payloads, which this rank publishes only
+    after the restore: a kernel's stores complete before the next launch on
+    the stream starts. Tiles keep their own counters, and every rank launches
+    the same grid for a collective, so a grid that varies between calls stays
+    consistent across ranks.
+    """
+    tl.static_assert(NUM_STAGES >= 3)
+    tile = tl.program_id(0)
+    offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < NUMEL
+    stage = tl.load(epochs + tile)
+    bits = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(
+        tl.uint16, bitcast=True
+    )
+    local = (
+        tl.where(bits == 0x8000, 0, bits).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    )
+    slots = mailbox_ptr + stage.to(tl.int64) * (WORLD_SIZE * MAX_NUMEL)
+    for delta in tl.static_range(1, WORLD_SIZE):
+        # Start at the next rank so concurrent pushes spread over the links.
+        peer = (RANK + delta) % WORLD_SIZE
+        iris.store(
+            slots + RANK * MAX_NUMEL + offsets, local, RANK, peer, heap_bases, mask=mask
+        )
+    for peer in tl.static_range(WORLD_SIZE):
+        if peer == RANK:
+            term = local
+        else:
+            term = tl.load(
+                slots + peer * MAX_NUMEL + offsets,
+                mask=mask,
+                other=0.0,
+                cache_modifier=".cv",
+                volatile=True,
+            )
+            missing = tl.sum(
+                ((term.to(tl.uint16, bitcast=True) == 0x8000) & mask).to(tl.int32)
+            )
+            while missing > 0:
+                term = tl.load(
+                    slots + peer * MAX_NUMEL + offsets,
+                    mask=mask,
+                    other=0.0,
+                    cache_modifier=".cv",
+                    volatile=True,
+                )
+                missing = tl.sum(
+                    ((term.to(tl.uint16, bitcast=True) == 0x8000) & mask).to(tl.int32)
+                )
+        if peer == 0:
+            accumulator = term.to(tl.float32)
+        else:
+            accumulator += term.to(tl.float32)
+    tl.store(output_ptr + offsets, accumulator.to(tl.bfloat16), mask=mask)
+    empty = tl.full([BLOCK_SIZE], 0x8000, tl.uint16).to(tl.bfloat16, bitcast=True)
+    for peer in tl.static_range(WORLD_SIZE):
+        if peer != RANK:
+            tl.store(
+                slots + peer * MAX_NUMEL + offsets,
+                empty,
+                mask=mask,
+                cache_modifier=".wt",
+            )
+    tl.debug_barrier()
+    tl.store(epochs + tile, (stage + 1) % NUM_STAGES)
 
 
 @gluon.jit
