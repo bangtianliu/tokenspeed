@@ -380,12 +380,15 @@ one wave per program loads straight into the WMMA operand layouts; larger
 batches use two waves and load 16 bytes per lane along K, then convert. Each
 program stores its partial with `.cg` (device scope, since a tile's programs
 can run on different XCDs), waits for its stores, and bumps the tile's
-arrival counter; the last to arrive sums the partials in split order, scales,
-writes the tile and rezeroes the counter.
+arrival counter with an acquiring atomic; the last to arrive sums the
+partials in split order, scales, writes the tile and rezeroes the counter.
+Its partial loads are ordinary `.cg` loads, ordered by that acquire, so all
+of them issue at once (volatile loads went one at a time and took 9.8 us
+at decode sizes).
 
-Measured on MI455X (HIP-graph replay over 16 weight copies, 8192 x 256 Muse
-Spark router), against hipBLASLt FP32 `addmm`: 1 or 8 rows 9.8 us (93 us),
-104 rows 12.8 us (95 us), 400 rows 22 us (102 us), 1024 rows 39 us (115 us).
+Measured on MI455X (HIP-graph replay over 64 weight copies, 8192 x 256 Muse
+Spark router), against hipBLASLt FP32 `addmm`: 1 or 8 rows 6.0 us (93 us),
+104 rows 10.7 us (95 us), 400 rows 25 us (102 us), 1024 rows 36 us (115 us).
 With cold caches (the kernel benchmark suite's Muse Spark router cases):
 24-200 rows 19-22 us, 400 rows 33 us, 1024 rows 52 us, where hipBLASLt takes
 about 208 us.

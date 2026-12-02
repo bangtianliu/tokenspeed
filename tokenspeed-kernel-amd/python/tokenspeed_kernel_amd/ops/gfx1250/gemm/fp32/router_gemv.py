@@ -41,7 +41,8 @@ _MIN_SPLIT_K_SPAN = 512
 # Row tiles by the largest row count each serves, as (BLOCK_M, waves,
 # coalesced loads). Swept on MI455X in HIP-graph replays over 16 weight
 # copies, 8192 x 256 router: one wave loading straight into WMMA operands
-# wins at decode sizes (9.7 us at 8 rows against hipBLASLt's 93 us); larger
+# wins at decode sizes (9.7 us at 8 rows against hipBLASLt's 93 us, 6.0 us
+# since the reduction's loads stopped being volatile); larger
 # batches load K-contiguous rows and convert (12.7 us at 160 rows, 39 us at
 # 1024 against 98 and 115 us).
 _TILE_CONFIGS: tuple[tuple[int, tuple[int, int, bool]], ...] = (
@@ -182,19 +183,20 @@ def gluon_fp32_router_gemv_gfx1250(
         partial_tile = partial_ptr + tile * TILE + om[:, None] * BLOCK_N + on[None, :]
         stride_split = num_tiles * TILE
         # The programs of a tile can run on different XCDs: ".cg" stores and
-        # loads work at device scope, so a relaxed arrival publishes them once
-        # every wave's stores have landed (the wait and the barrier).
+        # loads work at device scope, so the arrival publishes them once every
+        # wave's stores have landed (the wait and the barrier). The arrival
+        # acquires, so the last program's partial loads cannot run ahead of
+        # it; they are not volatile, so all SPLIT_K of them issue together
+        # (volatile loads issued one at a time, 9.8 us against 6.0 at 1 row).
         gl.store(partial_tile + split * stride_split, acc, cache_modifier=".cg")
         wait_stores()
         gl.barrier()
-        arrived = gl.atomic_add(counter_ptr + tile, 1, sem="relaxed", scope="gpu")
+        arrived = gl.atomic_add(counter_ptr + tile, 1, sem="acquire", scope="gpu")
         if arrived == SPLIT_K - 1:
             gl.store(counter_ptr + tile, 0)
-            total = gl.load(partial_tile, cache_modifier=".cg", volatile=True)
+            total = gl.load(partial_tile, cache_modifier=".cg")
             for s in gl.static_range(1, SPLIT_K):
-                total += gl.load(
-                    partial_tile + s * stride_split, cache_modifier=".cg", volatile=True
-                )
+                total += gl.load(partial_tile + s * stride_split, cache_modifier=".cg")
             gl.store(out_ptrs, total * MULTIPLIER, mask=out_mask)
 
 
