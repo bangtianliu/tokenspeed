@@ -1865,6 +1865,57 @@ def _mm_a16w16_tiles(
     return 128, 64, 128, 4, _WARP_BASES_8, split_k
 
 
+# Rows the decode tiles below serve: verify batches of 9 to 40 requests
+# (8 rows each) on dense projections, past the 64-row decode kernel.
+_DECODE_TILES_MIN_M = 65
+_DECODE_TILES_MAX_M = 320
+# Widest output past 128 rows: 16384 outputs ran 1.4x slower than hipBLASLt.
+_DECODE_TILES_WIDE_MAX_N = 8192
+# Shortest K at which up to 128 rows take the split 128 x 64 tiles.
+_DECODE_TILES_SPLIT_MIN_K = 4096
+
+
+def _mm_a16w16_decode_tiles(
+    m: int, n: int, k: int
+) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int] | None:
+    """Return dense tiles for 65 to 320 rows, or None outside them.
+
+    One wave of programs on the CUs, each with four warps in a 2x2 grid of
+    WMMA tiles. Up to 128 rows, a 128 x 64 tile splits K as deeply as the
+    CUs allow, so each program reads only its K slice of the activations;
+    with K below 4096 the split's reduction costs more than it saves, and
+    ``_mm_a16w16_tiles`` keeps the batch. Past 128 rows, 64-row tiles with
+    256-wide K steps cover the batch, widening to 128 columns, then 128 rows,
+    while they overfill the CUs (up to 8192 outputs); K splits only into
+    whole CU waves, and tiles that still overfill them are left to
+    ``_mm_a16w16_tiles``. In
+    cold-weight HIP-graph replays of Muse Spark's projections (256 to 8192
+    outputs, K 1024 to 8192) this ran 1.1x to 2.3x faster than
+    ``_mm_a16w16_tiles`` where it applies.
+    """
+    if not _DECODE_TILES_MIN_M <= m <= _DECODE_TILES_MAX_M:
+        return None
+    if m <= 128:
+        if k < _DECODE_TILES_SPLIT_MIN_K:
+            return None
+        block_m, block_n, block_k = 128, 64, 128
+    else:
+        if n > _DECODE_TILES_WIDE_MAX_N:
+            return None
+        block_m, block_n = 64, 64
+        if triton.cdiv(m, block_m) * triton.cdiv(n, block_n) > _NUM_CUS:
+            block_n = 128
+        if triton.cdiv(m, block_m) * triton.cdiv(n, block_n) > _NUM_CUS:
+            block_m = 128
+        block_k = 256 if block_m == 64 and k % 256 == 0 else 128
+    ctas = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
+    if ctas > _NUM_CUS:
+        return None
+    k_tiles = k // block_k
+    split_k = _select_split_k(ctas, k_tiles, (16, 8, 4, 2))
+    return block_m, block_n, block_k, 4, _WARP_BASES_4, split_k
+
+
 def _use_128_column_tiles(block_m: int, n: int) -> bool:
     """Return whether unsplit 128-column tiles beat the narrower choices.
 
@@ -1955,7 +2006,11 @@ def gluon_mm_a16w16_gfx1250(
             f"out must be GPU {out_dtype} ({m}, {n}) with unit column stride"
         )
 
-    tiles = _mm_a16w16_wide_tiles(m, n) or _mm_a16w16_tiles(m, n, k)
+    tiles = (
+        _mm_a16w16_wide_tiles(m, n)
+        or _mm_a16w16_decode_tiles(m, n, k)
+        or _mm_a16w16_tiles(m, n, k)
+    )
     if tiles is None:
         _launch_largem(A, B, out)
         return out
@@ -2062,7 +2117,11 @@ def gluon_grouped_mm_a16w16_gfx1250(
             torch.empty((m, g * n // 32), dtype=torch.uint8, device=x.device),
         )
     else:
-        tiles = _mm_a16w16_tiles(m, g * n, k)
+        # The decode tiles too, as the dense GEMM picks them, when each
+        # group's columns fill whole tiles.
+        tiles = _mm_a16w16_decode_tiles(m, g * n, k)
+        if tiles is None or n % tiles[1]:
+            tiles = _mm_a16w16_tiles(m, g * n, k)
         fp8_out = None
         if out is None:
             out = torch.empty((m, g, n), dtype=x.dtype, device=x.device)

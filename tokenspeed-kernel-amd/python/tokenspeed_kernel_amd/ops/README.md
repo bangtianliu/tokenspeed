@@ -909,12 +909,12 @@ projections up to 2048 rows (`gluon_grouped_bf16_projection_gfx1250`) and can
 quantize the result for `wo_b` (`gluon_grouped_bf16_projection_fp8_gfx1250`).
 Public BF16 `gemm.mm` with BF16 output selects it (`gluon_mm_a16w16_gfx1250`)
 for decode-sized projections, where it beat hipBLASLt in cold-weight graph
-replays of Muse Spark's TP4/TP8 projections: up to 128 rows at up to 16384
-columns, and up to 320 rows at up to 4608 columns (contiguous `[N, K]`
-weights, no alpha). For example, cold, 104 rows of the 1024 x 8192 pre-expert
+replays of Muse Spark's TP4/TP8 projections: up to 320 rows at up to 8192
+columns, for `[M, K]` activations (`a_rank` 2), contiguous `[N, K]` weights
+and no alpha. For example, cold, 104 rows of the 1024 x 8192 pre-expert
 projection take 25 us instead of 67.5 us, and 24 rows of the 2304 x 8192
-QKV+gate take 15 us instead of 41 us. Wider outputs (LM-head shards) and
-larger batches keep hipBLASLt.
+QKV+gate take 15 us instead of 41 us. Wider outputs (LM-head shards), batched
+activations and larger batches keep hipBLASLt.
 
 #### Contract
 
@@ -945,7 +945,15 @@ K tiles, leaves at least two per split, and keeps the grid within the CUs. It
 keeps 16-column tiles when they fit a split of 5 and otherwise repeats the
 choice with 32-column tiles, where a split of 5 may then fit. Larger
 batches use `128 x 64` tiles, split K in two when the grid still fits, and move
-to the large-M kernel once those tiles alone exceed the CUs. Split partials are
+to the large-M kernel once those tiles alone exceed the CUs. From 65 to 320 rows the
+dense GEMM (and the grouped form, when each group's columns fill whole tiles)
+first tries the decode tiles: up to 128 rows with K of at least 4096, one
+`128 x 64` tile per 64 columns, K split as deeply as one wave of the CUs
+allows; past 128 rows (at most 8192 columns), `64 x 64` tiles with 256-wide K
+steps, widened to 128 columns and then 128 rows while they overfill the CUs,
+K split only into whole waves. Each program then reads only its K slice of
+the activations, which ran 1.1x to 2.3x faster on Muse Spark's projections
+(160 rows of the 1024 x 8192 pre-expert projection: 18 to 8 us). Split partials are
 FP32 and the shared reduction sums them in split order, so results are
 deterministic.
 

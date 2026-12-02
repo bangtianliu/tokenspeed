@@ -1952,24 +1952,16 @@ if platform.is_cdna5:
 
     # Rows and columns where the dense WMMA GEMM beat hipBLASLt (torch.mm) in
     # HIP-graph replays on MI455X over cold weight copies, Muse Spark TP4/TP8
-    # projections (K 1024 to 8192): 1.1x to 7.7x through 128 rows at up to
-    # 16384 columns, and 1.5x to 4.7x through 320 rows at up to 4608 columns.
-    # Wider outputs (LM-head shards past 8 rows) and 8192-column outputs from
-    # 160 rows ran at 0.25x to 0.99x, and past 320 rows the two trade places.
-    _MM_A16W16_GFX1250_MAX_N = 16384
-    _MM_A16W16_GFX1250_MAX_M = 128
-    _MM_A16W16_GFX1250_NARROW_MAX_N = 4608
-    _MM_A16W16_GFX1250_NARROW_MAX_M = 320
+    # projections (256 to 8192 outputs, K 1024 to 8192): 1.1x to 7.7x through
+    # 320 rows. LM-head shards (16384 and more outputs) tied or lost past 8
+    # rows, and past 320 rows the two trade places.
+    _MM_A16W16_GFX1250_MAX_N = 8192
+    _MM_A16W16_GFX1250_MAX_M = 320
 
     def _supports_mm_a16w16_gfx1250(m: int, n: int, k: int) -> bool:
-        if k % 128 or n % 16 or m < 1:
+        if k % 128 or n % 16:
             return False
-        if m <= _MM_A16W16_GFX1250_MAX_M:
-            return n <= _MM_A16W16_GFX1250_MAX_N
-        return (
-            m <= _MM_A16W16_GFX1250_NARROW_MAX_M
-            and n <= _MM_A16W16_GFX1250_NARROW_MAX_N
-        )
+        return 1 <= m <= _MM_A16W16_GFX1250_MAX_M and n <= _MM_A16W16_GFX1250_MAX_N
 
     @register_kernel(
         "gemm",
@@ -1985,6 +1977,7 @@ if platform.is_cdna5:
         priority=Priority.SPECIALIZED,
         traits={
             "mnk_problem_filter": frozenset({_supports_mm_a16w16_gfx1250}),
+            "a_rank": frozenset({2}),
             "a_inner_stride_one": frozenset({True}),
             "b_layout": frozenset({"NK"}),
             "b_contiguous": frozenset({True}),

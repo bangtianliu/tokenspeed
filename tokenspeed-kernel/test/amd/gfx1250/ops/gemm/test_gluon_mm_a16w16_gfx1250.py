@@ -124,7 +124,8 @@ def test_mm_a16w16_fp32_cuda_graph_replay(m: int) -> None:
 def test_mm_a16w16_varying_rows_reuse_compiled_kernels(out_dtype: torch.dtype) -> None:
     n, k = 384, 5120
     b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
-    warm = (6, 16, 24, 32, 48, 64, 96, 128, 512, 1024)
+    # One row count per tile bucket, including the 129 to 320 row decode tiles.
+    warm = (6, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024)
     for m in warm:
         gluon_mm_a16w16_gfx1250(
             torch.randn(m, k, device="cuda", dtype=torch.bfloat16), b, out_dtype

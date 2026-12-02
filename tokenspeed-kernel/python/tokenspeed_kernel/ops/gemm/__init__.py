@@ -636,6 +636,9 @@ def _mm_traits(
         "n": N,
         "k": K,
         "b_layout": b_layout,
+        # Leading batch dimensions of A ([..., K]); kernels that take only
+        # [M, K] rows declare {2}.
+        "a_rank": A.ndim,
         "a_contiguous": online_contiguous_a or A.is_contiguous(),
         "a_inner_stride_one": online_contiguous_a or A.stride(-1) == 1,
         "a_scales_inner_stride_one": (A_scales is None or A_scales.stride(-1) == 1),

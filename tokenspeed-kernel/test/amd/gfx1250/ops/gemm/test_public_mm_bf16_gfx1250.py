@@ -80,6 +80,9 @@ def _operands(m: int, n: int, k: int, seed: int):
         (160, 4608, 8192),
         (320, 2304, 8192),
         (37, 8192, 1024),
+        (200, 8192, 2048),
+        (320, 8192, 4096),
+        (129, 256, 4096),
     ],
 )
 def test_decode_projection_runs_wmma_gemm_and_matches_reference(m, n, k) -> None:
@@ -100,10 +103,10 @@ def test_decode_projection_runs_wmma_gemm_and_matches_reference(m, n, k) -> None
 @pytest.mark.parametrize(
     ("m", "n", "k"),
     [
-        # LM-head shards and 8192-wide outputs from 160 rows, where hipBLASLt
-        # was as fast or faster; large batches; K off the 128-value tiles.
+        # LM-head shards, where hipBLASLt was as fast or faster; large
+        # batches; K off the 128-value tiles.
         (104, 50512, 8192),
-        (160, 8192, 2048),
+        (64, 16384, 8192),
         (1024, 4608, 8192),
         (8, 4608, 8000),
     ],
@@ -111,6 +114,20 @@ def test_decode_projection_runs_wmma_gemm_and_matches_reference(m, n, k) -> None
 def test_projections_outside_the_measured_envelope_keep_torch(m, n, k) -> None:
     A, B = _operands(m, n, k, seed=1)
     assert _selected(A, B) != "gluon_mm_a16w16_gfx1250"
+
+
+def test_batched_activations_keep_torch() -> None:
+    """A [B, S, K] activation (vision-tower linears) is not routed to the
+    [M, K]-only WMMA GEMM; mm keeps its leading dimensions."""
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    A = torch.randn(2, 40, 4096, device="cuda", generator=generator).to(torch.bfloat16)
+    B = torch.randn(1024, 4096, device="cuda", generator=generator).to(torch.bfloat16)
+    out = mm(A, B)
+    assert out.shape == (2, 40, 1024)
+    expected = A.float() @ B.float().T
+    torch.testing.assert_close(
+        out.float(), expected, rtol=1e-2, atol=1e-2 * expected.abs().max().item()
+    )
 
 
 def test_alpha_and_strided_weights_are_not_selected() -> None:
@@ -122,3 +139,46 @@ def test_alpha_and_strided_weights_are_not_selected() -> None:
     # A KN weight view: the WMMA GEMM needs contiguous [N, K].
     out = mm(A, B.T.contiguous().T)
     torch.testing.assert_close(out.float(), mm(A, B).float(), rtol=1e-2, atol=1e-1)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    ("m", "n", "k"),
+    [
+        # Split 128 x 64 tiles (65 to 128 rows), 64-row tiles widening to 128
+        # columns and 128 rows (129 to 320), ragged last row tiles.
+        (65, 1024, 8192),
+        (127, 4608, 8192),
+        (129, 2304, 8192),
+        (200, 4608, 8192),
+        (320, 8192, 2048),
+        (250, 256, 4096),
+    ],
+)
+def test_decode_tiles_match_reference(m, n, k, out_dtype) -> None:
+    A, B = _operands(m, n, k, seed=7 * m + n)
+    out = gluon_mm_a16w16_gfx1250(A, B, out_dtype)
+    expected = A.float() @ B.float().T
+    if out_dtype == torch.float32:
+        # FP32 accumulation without a BF16 rounding of the result.
+        torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-3)
+    else:
+        torch.testing.assert_close(
+            out.float(), expected, rtol=1e-2, atol=1e-2 * expected.abs().max().item()
+        )
+
+
+def test_decode_tiles_leave_short_k_and_wide_outputs_to_the_general_tiles() -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        _mm_a16w16_decode_tiles,
+    )
+
+    # Up to 128 rows a K below 4096 is not split; past 128 rows, outputs wider
+    # than 8192 and grids past the CUs are not tiled here.
+    assert _mm_a16w16_decode_tiles(104, 8192, 2048) is None
+    assert _mm_a16w16_decode_tiles(160, 16384, 8192) is None
+    assert _mm_a16w16_decode_tiles(64, 1024, 8192) is None
+    assert _mm_a16w16_decode_tiles(321, 1024, 8192) is None
+    block_m, block_n, _, _, _, split_k = _mm_a16w16_decode_tiles(104, 1024, 8192)
+    # One wave: 16 column tiles split K 16 ways.
+    assert (block_m, block_n, split_k) == (128, 64, 16)
