@@ -938,24 +938,23 @@ there. Up to 128 rows, an output with more than 128 128-column tiles (and at
 most 256 of them for a 128-row tile) uses unsplit 128-column tiles, so each
 program reads its activation rows once per 128 weight rows; fewer tiles leave
 CUs idle, and past one wave two resident 128-row programs keep only two TDM
-buffers each. The grouped form keeps the choice below. Otherwise,
-up to 32 rows use one 16- or 32-row tile without split-K. From 33 to 128
-rows, a 64- or 128-row tile splits K by the first of 5, 4, or 2 that divides the
-K tiles, leaves at least two per split, and keeps the grid within the CUs. It
-keeps 16-column tiles when they fit a split of 5 and otherwise repeats the
-choice with 32-column tiles, where a split of 5 may then fit. Larger
-batches use `128 x 64` tiles, split K in two when the grid still fits, and move
-to the large-M kernel once those tiles alone exceed the CUs. From 65 to 320
-rows the dense GEMM (and the grouped form, when each group's columns fill whole tiles)
-first tries the decode tiles: up to 128 rows with K of at least 4096, one
-`128 x 64` tile per 64 columns, K split as deeply as one wave of the CUs
-allows; past 128 rows (at most 8192 columns), `64 x 64` tiles with 256-wide K
-steps, widened to 128 columns and then 128 rows while they overfill the CUs,
-K split only into whole waves. Each program then reads only its K slice of
-the activations, which ran 1.1x to 2.3x faster on Muse Spark's projections
-(160 rows of the 1024 x 8192 pre-expert projection: 18 to 8 us). Split
-partials are FP32 and the shared reduction sums them in split order, so
-results are deterministic.
+buffers each. The grouped form keeps the choice below. Otherwise, up to 32 rows
+use one 16- or 32-row tile without split-K. From 33 to 128 rows, a 64- or
+128-row tile splits K by the first of 5, 4, or 2 that divides the K tiles,
+leaves at least two per split, and keeps the grid within the CUs. It keeps
+16-column tiles when they fit a split of 5 and otherwise repeats the choice with
+32-column tiles, where a split of 5 may then fit. Larger batches use `128 x 64`
+tiles, split K in two when the grid still fits, and move to the large-M kernel
+once those tiles alone exceed the CUs. From 65 to 320 rows the dense GEMM (and
+the grouped form, when each group's columns fill whole tiles) first tries the
+decode tiles: up to 128 rows with K of at least 4096, one `128 x 64` tile per 64
+columns, K split as deeply as one wave of the CUs allows; past 128 rows (at most
+8192 columns), `64 x 64` tiles with 256-wide K steps, widened to 128 columns and
+then 128 rows while they overfill the CUs, K split only into whole waves. Each
+program then reads only its K slice of the activations, which ran 1.1x to 2.3x
+faster on Muse Spark's projections (160 rows of the 1024 x 8192 pre-expert
+projection: 18 to 8 us). Split partials are FP32 and the shared reduction sums
+them in split order, so results are deterministic.
 
 The groups of a grouped call share one grid: the column-tile axis enumerates
 every group's tiles, and the tile choice above sees `G * N` columns. Batches
