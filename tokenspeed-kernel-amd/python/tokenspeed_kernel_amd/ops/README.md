@@ -859,6 +859,12 @@ up-projection add3 shapes.
   4, or 8 and divide the K tiles. A split greater than 1 must also leave each
   split at least one full TDM pipeline.
 
+`gemm.mv` takes 2 to 64 rows here whenever the contract allows, and a single
+row only from `N >= 6144` (32-column blocks over at least three quarters of
+the 256 CUs). Narrower single rows keep the row-CTA GEMV, which measured
+ahead there (4608 x 8192: 7.6 against 7.8 us); wider ones run faster here
+(8192 x 2048: 3.8 against 4.9 us, 50512 x 8192: 44 against 68 us).
+
 The K3 shared-down facade preserves a caller-owned row-strided output. Its
 `auto` selector uses this kernel only for eligible GPU BF16 contiguous inputs;
 otherwise Torch writes the same destination. Forced `torch` never dispatches

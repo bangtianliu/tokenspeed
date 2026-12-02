@@ -2284,8 +2284,13 @@ else:
 def _gfx1250_wmma_dense_problem(m: int, n: int, k: int) -> bool:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         use_gluon_wmma_dense_gfx1250,
+        use_gluon_wmma_dense_single_row_gfx1250,
     )
 
+    # One row takes this kernel only where it measured ahead of the
+    # row-CTA GEMV, which serves the rest.
+    if m == 1:
+        return use_gluon_wmma_dense_single_row_gfx1250(n, k)
     return use_gluon_wmma_dense_gfx1250(m, k, n)
 
 
@@ -2308,10 +2313,11 @@ def _gfx1250_wmma_dense_problem(m: int, n: int, k: int) -> bool:
         }
     ),
     traits={
-        "m": frozenset(range(2, 65)),
+        "m": frozenset(range(1, 65)),
         "mnk_problem_filter": frozenset({_gfx1250_wmma_dense_problem}),
     },
-    priority=Priority.SPECIALIZED,
+    # Above the portable row-CTA GEMV, which also takes single rows.
+    priority=Priority.SPECIALIZED + 1,
 )
 def gluon_wmma_dense_gemv_gfx1250(
     x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None

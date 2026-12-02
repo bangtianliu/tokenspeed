@@ -652,6 +652,20 @@ def use_gluon_wmma_dense_gfx1250(m: int, k: int, n: int) -> bool:
     return 1 <= m < _DENSE_M64_MIN_M
 
 
+# A single row's columns split into 32-wide blocks, one program each. Once
+# they cover three quarters of the CUs this beat the row-CTA GEMV on MI455X
+# (graph replay, cold weights): 6144 x 4096 5.1 against 5.5 us, 8192 x 2048
+# 3.8 against 4.9 us, 50512 x 8192 44 against 68 us; at 4608 x 8192 (144
+# blocks) and narrower the row-CTA GEMV stayed ahead.
+_SINGLE_ROW_MIN_N = 32 * _NUM_CUS * 3 // 4
+
+
+def use_gluon_wmma_dense_single_row_gfx1250(n: int, k: int) -> bool:
+    """Return whether one activation row of ``[N, K]`` should run here rather
+    than through the row-CTA GEMV."""
+    return n >= _SINGLE_ROW_MIN_N and use_gluon_wmma_dense_gfx1250(1, k, n)
+
+
 def _check_projection_rows(m: int) -> None:
     if not 1 <= m <= _DENSE_MAX_M:
         raise ValueError(f"A must contain 1 to {_DENSE_MAX_M} rows, got {m}")

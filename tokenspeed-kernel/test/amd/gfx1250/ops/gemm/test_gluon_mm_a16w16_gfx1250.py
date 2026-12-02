@@ -176,6 +176,31 @@ def test_mm_a16w16_bf16_matches_reference(m: int) -> None:
     _assert_bf16_close(gluon_mm_a16w16_gfx1250(a, b, torch.bfloat16), _reference(a, b))
 
 
+# One row: wide outputs (32-column blocks over at least three quarters of
+# the CUs) take the WMMA kernel, narrower ones the row-CTA GEMV.
+@pytest.mark.parametrize(
+    "n,k,kernel",
+    [
+        (8192, 1024, "gluon_wmma_dense_gemv_gfx1250"),
+        (6144, 4096, "gluon_wmma_dense_gemv_gfx1250"),
+        (50512, 8192, "gluon_wmma_dense_gemv_gfx1250"),
+        (4608, 8192, "triton_rowcta_gemv"),
+        (1024, 8192, "triton_rowcta_gemv"),
+    ],
+)
+def test_mv_single_row_selects_by_width_and_matches_reference(
+    n: int, k: int, kernel: str
+) -> None:
+    from tokenspeed_kernel.ops import gemm
+
+    selected = gemm._select_mv(
+        1, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
+    )
+    assert selected.__name__ == kernel
+    a, b = _operands(1, n, k, seed=n + k)
+    _assert_bf16_close(gemm.mv(a, b), _reference(a, b))
+
+
 @pytest.mark.parametrize("split_k", [2, 4])
 def test_mm_a16w16_bf16_split_k_rounds_reduced_sum(split_k: int) -> None:
     m, n, k = 96, 1024, 4096
