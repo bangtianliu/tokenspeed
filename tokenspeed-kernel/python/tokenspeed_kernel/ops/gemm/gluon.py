@@ -1620,6 +1620,73 @@ if platform.is_amd:
 
 
 # ===-----------------------------------------------------------------------===#
+# FP32 router GEMV: Gluon (AMD gfx1250)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_cdna5:
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
+        gluon_fp32_router_gemv_num_counters_gfx1250 as _fp32_router_gemv_gfx1250_counters,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
+        launch_gluon_fp32_router_gemv_gfx1250 as _fp32_router_gemv_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
+        transpose_fp32_router_weight_gfx1250 as _transpose_fp32_router_weight_gfx1250,
+    )
+
+    @register_kernel(
+        "gemm",
+        "prepared_fp32_router_gemv",
+        name="gluon_fp32_router_gemv_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.float32),
+                    weight=dense_tensor_format(torch.float32),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED + 1,
+        weight_preprocessor=_transpose_fp32_router_weight_gfx1250,
+    )
+    def gluon_fp32_router_gemv_gfx1250(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        multiplier: float,
+        counters: torch.Tensor,
+        enable_pdl: bool,
+    ) -> torch.Tensor:
+        """Dispatch FP32 router projections to the gfx1250 split-K WMMA GEMM."""
+        # PDL is NVIDIA-only. The caller's counters are sized for the portable
+        # kernel's column blocks; the split-K GEMM counts arrivals per tile.
+        del enable_pdl, counters
+        tile_counters = zeroed_state(
+            max(
+                1,
+                _fp32_router_gemv_gfx1250_counters(
+                    x.shape[0], weight.shape[0], x.shape[1]
+                ),
+            ),
+            dtype=torch.int32,
+            device=x.device,
+        )
+        return _fp32_router_gemv_gfx1250_impl(
+            x,
+            weight,
+            multiplier,
+            tile_counters,
+            warm_variants=is_warming_up(),
+        )
+
+
+# ===-----------------------------------------------------------------------===#
 # MXFP8 and FP8 block-scale: Gluon (AMD gfx1250)
 # ===-----------------------------------------------------------------------===#
 

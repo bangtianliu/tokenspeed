@@ -351,6 +351,45 @@ tile's programs can run on different XCDs, so partials are stored and loaded
 at system scope, which bypasses the per-XCD L2. Weight loads are
 non-temporal.
 
+### gfx1250 FP32 router GEMM
+
+`gluon_fp32_router_gemv_gfx1250` (`gfx1250/gemm/fp32/router_gemv.py`)
+computes `(x @ w.T) * multiplier` in FP32 for router batches with a split-K
+FP32 WMMA GEMM. `gemm.fp32_router_gemv_plan` selects it on gfx1250 and
+transposes the router weight once to `[N, K]`.
+
+#### Contract
+
+- `x` is a contiguous FP32 `[M, K]` matrix and `w` a contiguous FP32 `[N, K]`
+  matrix. Any `N` and `K` (tails are masked); `max(1024, N) * K < 2^31`.
+- `M <= 1024` runs the kernel; larger batches take `torch.addmm` with
+  `multiplier` as alpha.
+- The K splits (up to 16, at least 512 values each) and the 64-value chunks
+  depend only on `K`, so a row's logits are bitwise the same in every batch
+  of up to 1024 rows, and repeat calls are bitwise stable.
+- One binary per (shape, multiplier, row-tile bucket): up to 16 rows, up to
+  512, up to 1024. `M` is a runtime argument. With `warm_variants` (passed
+  during kernel warmup) the launcher compiles all three without launching.
+
+#### Algorithm
+
+Program `pid` takes output tile `pid % tiles` (`BLOCK_M` rows, 16 outputs per
+wave) and K split `pid // tiles`, and runs `V_WMMA_F32_16X16X4_F32` over the
+split in 64-value chunks, all chunks' loads issued up front. At decode sizes
+one wave per program loads straight into the WMMA operand layouts; larger
+batches use two waves and load 16 bytes per lane along K, then convert. Each
+program stores its partial with `.cg` (device scope, since a tile's programs
+can run on different XCDs), waits for its stores, and bumps the tile's
+arrival counter; the last to arrive sums the partials in split order, scales,
+writes the tile and rezeroes the counter.
+
+Measured on MI455X (HIP-graph replay over 16 weight copies, 8192 x 256 Muse
+Spark router), against hipBLASLt FP32 `addmm`: 1 or 8 rows 9.8 us (93 us),
+104 rows 12.8 us (95 us), 400 rows 22 us (102 us), 1024 rows 39 us (115 us).
+With cold caches (the kernel benchmark suite's Muse Spark router cases):
+24-200 rows 19-22 us, 400 rows 33 us, 1024 rows 52 us, where hipBLASLt takes
+about 208 us.
+
 ### gfx950 FP32 router with a decode GEMM
 
 `gluon_fp32_router_gemv_mm_a16w16_gfx950` (`gemm/fp32/router_gemv.py`) runs
