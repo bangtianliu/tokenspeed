@@ -907,6 +907,14 @@ including the DSpark drafter's base logits over the LM head's vocabulary shard.
 `gluon_grouped_mm_a16w16_gfx1250` runs the one- or two-group `wo_a`
 projections up to 2048 rows (`gluon_grouped_bf16_projection_gfx1250`) and can
 quantize the result for `wo_b` (`gluon_grouped_bf16_projection_fp8_gfx1250`).
+Public BF16 `gemm.mm` with BF16 output selects it (`gluon_mm_a16w16_gfx1250`)
+for decode-sized projections, where it beat hipBLASLt in cold-weight graph
+replays of Muse Spark's TP4/TP8 projections: up to 128 rows at up to 16384
+columns, and up to 320 rows at up to 4608 columns (contiguous `[N, K]`
+weights, no alpha). For example, cold, 104 rows of the 1024 x 8192 pre-expert
+projection take 25 us instead of 67.5 us, and 24 rows of the 2304 x 8192
+QKV+gate take 15 us instead of 41 us. Wider outputs (LM-head shards) and
+larger batches keep hipBLASLt.
 
 #### Contract
 

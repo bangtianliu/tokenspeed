@@ -1950,6 +1950,66 @@ if platform.is_cdna5:
         supports_gluon_grouped_mm_a16w16_fp8_gfx1250 as _supports_grouped_mm_a16w16_fp8_gfx1250,
     )
 
+    # Rows and columns where the dense WMMA GEMM beat hipBLASLt (torch.mm) in
+    # HIP-graph replays on MI455X over cold weight copies, Muse Spark TP4/TP8
+    # projections (K 1024 to 8192): 1.1x to 7.7x through 128 rows at up to
+    # 16384 columns, and 1.5x to 4.7x through 320 rows at up to 4608 columns.
+    # Wider outputs (LM-head shards past 8 rows) and 8192-column outputs from
+    # 160 rows ran at 0.25x to 0.99x, and past 320 rows the two trade places.
+    _MM_A16W16_GFX1250_MAX_N = 16384
+    _MM_A16W16_GFX1250_MAX_M = 128
+    _MM_A16W16_GFX1250_NARROW_MAX_N = 4608
+    _MM_A16W16_GFX1250_NARROW_MAX_M = 320
+
+    def _supports_mm_a16w16_gfx1250(m: int, n: int, k: int) -> bool:
+        if k % 128 or n % 16 or m < 1:
+            return False
+        if m <= _MM_A16W16_GFX1250_MAX_M:
+            return n <= _MM_A16W16_GFX1250_MAX_N
+        return (
+            m <= _MM_A16W16_GFX1250_NARROW_MAX_M
+            and n <= _MM_A16W16_GFX1250_NARROW_MAX_N
+        )
+
+    @register_kernel(
+        "gemm",
+        "mm",
+        name="gluon_mm_a16w16_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_DENSE16_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mnk_problem_filter": frozenset({_supports_mm_a16w16_gfx1250}),
+            "a_inner_stride_one": frozenset({True}),
+            "b_layout": frozenset({"NK"}),
+            "b_contiguous": frozenset({True}),
+            "out_dtype": frozenset({torch.bfloat16}),
+            "out_inner_stride_one": frozenset({True}),
+            "has_alpha": frozenset({False}),
+        },
+    )
+    def gluon_mm_a16w16_gfx1250(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None,
+        block_size: list[int] | None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Dispatch decode-sized BF16 projections to the gfx1250 WMMA GEMM."""
+        _validate_dense16_mm_arguments(A_scales, B_scales, block_size)
+        if alpha is not None:
+            raise ValueError("gluon_mm_a16w16_gfx1250 takes no alpha")
+        return _mm_a16w16_gfx1250_impl(A, B, out_dtype, out=out)
+
     @register_kernel(
         "gemm",
         "dsv4_linear_fp32",
