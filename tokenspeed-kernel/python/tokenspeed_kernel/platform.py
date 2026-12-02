@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import importlib.util
 import logging
 import math
 import os
@@ -859,14 +860,27 @@ def _check_nvlink_available() -> bool:
     return _detect_cuda_nvlink_topology() is not None
 
 
-@lru_cache(maxsize=1)
-def _get_hip_runtime():
-    lib_name = "libamdhip64.so"
+def _hip_runtime_candidates(lib_name: str) -> list[str]:
+    """Paths to try for the HIP runtime, in order: torch's own ``lib/``, the
+    ROCm SDK wheel that a TheRock torch build loads its runtime from
+    (``_rocm_sdk_core/lib``, located through ``rocm_sdk``), then the loader's
+    search path."""
     candidates = []
     torch_hip_path = Path(torch.__file__).resolve().parent / "lib" / lib_name
     if torch_hip_path.exists():
         candidates.append(str(torch_hip_path))
+    if importlib.util.find_spec("rocm_sdk") is not None:
+        import rocm_sdk
+
+        candidates.extend(str(path) for path in rocm_sdk.find_libraries("amdhip64"))
     candidates.append(lib_name)
+    return candidates
+
+
+@lru_cache(maxsize=1)
+def _get_hip_runtime():
+    lib_name = "libamdhip64.so"
+    candidates = _hip_runtime_candidates(lib_name)
 
     last_error = None
     for candidate in candidates:
@@ -885,7 +899,9 @@ def _get_hip_runtime():
         except OSError as exc:
             last_error = exc
 
-    raise RuntimeError(f"Failed to load {lib_name}") from last_error
+    raise RuntimeError(
+        f"Failed to load {lib_name}; tried: {', '.join(candidates)}"
+    ) from last_error
 
 
 def _hip_host_get_device_pointer(host_ptr: int) -> int:

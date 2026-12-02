@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -105,3 +106,25 @@ def test_unknown_amd_architecture_is_rejected(detect_amd):
         RuntimeError, match="unsupported AMD GPU architecture 'gfx9999'"
     ):
         detect_amd("gfx9999")
+
+
+def test_hip_runtime_candidates_include_rocm_sdk_wheel(tmp_path, monkeypatch):
+    # A TheRock torch build ships the HIP runtime in the rocm_sdk core wheel,
+    # neither in torch/lib nor on the loader's search path.
+    sdk_lib = tmp_path / "_rocm_sdk_core" / "lib" / "libamdhip64.so"
+    sdk_lib.parent.mkdir(parents=True)
+    sdk_lib.touch()
+    (tmp_path / "rocm_sdk.py").write_text(
+        "from pathlib import Path\n"
+        "def find_libraries(*names):\n"
+        f"    assert names == ('amdhip64',)\n"
+        f"    return [Path({str(sdk_lib)!r})]\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "rocm_sdk", raising=False)
+
+    candidates = platform_module._hip_runtime_candidates("libamdhip64.so")
+
+    assert str(sdk_lib) in candidates
+    assert candidates[-1] == "libamdhip64.so"
+    assert candidates.index(str(sdk_lib)) < len(candidates) - 1
