@@ -858,6 +858,14 @@ up-projection add3 shapes.
   Otherwise the launch is direct. An explicit `split_k` must be one of 1, 2,
   4, or 8 and divide the K tiles. A split greater than 1 must also leave each
   split at least one full TDM pipeline.
+- With `split_k=None`, up to 16 rows of a narrow-N weight (fewer than 192
+  32-column tiles) with `K` divisible by 256 take 64-column, four-wave tiles
+  split along K by the same rule, when tiles times split cover at least a
+  quarter of the CUs (`_use_wide_split_tiles`). One or two waves per CU
+  streaming a long K panel leave HBM latency exposed: on MI455X at 8 / 16
+  rows, Muse Spark TP4's 4096 x 8192 went 8.05 / 8.42 -> 7.53 / 7.09 us,
+  4608 x 8192 8.07 / 9.40 -> 7.78 / 8.26, 2048 x 8192 6.43 -> 5.49 and
+  1152 x 8192 5.83 -> 5.20 (8 rows).
 
 `gemm.mv` takes 2 to 64 rows here whenever the contract allows, and a single
 row only from `N >= 6144` (32-column blocks over at least three quarters of

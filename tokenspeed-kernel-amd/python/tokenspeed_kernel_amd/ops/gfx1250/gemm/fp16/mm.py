@@ -57,6 +57,10 @@ _WARP_BASES_M8 = ((1, 0), (2, 0), (4, 0))
 _WARP_BASES_4 = ((0, 1), (1, 0))
 _WARP_BASES_8 = ((0, 1), (1, 0), (2, 0))
 _WARP_BASES_N8 = ((0, 1), (0, 2), (0, 4))
+_WARP_BASES_N4 = ((0, 1), (0, 2))
+# Narrow-N, long-K decode tiles; see _use_wide_split_tiles.
+_WIDE_BLOCK_N = 64
+_WIDE_BUFFERS = 6
 _LARGEM_SHAPES = {
     (512, 3072),
     (768, 7168),
@@ -464,6 +468,25 @@ def _dense_split_k(
     return 1
 
 
+def _use_wide_split_tiles(n: int, k: int) -> bool:
+    """Whether decode rows of an ``[n, k]`` weight take 64-column tiles split
+    along K instead of one 16- or 32-column tile per CU.
+
+    Narrow-N, long-K weights otherwise give each CU one or two waves
+    streaming a long K panel, which leaves HBM latency exposed. Four waves
+    per tile, with K split so the tiles times splits still cover at least a
+    quarter of the CUs, measured on MI455X (8 rows, us): 4096 x 8192 8.06 ->
+    6.97, 2048 x 8192 6.25 -> ~5.6, 1152 x 8192 5.84 -> ~4.7, 4608 x 8192
+    8.15 -> 7.80. Wide-N weights (32-column tiles from 192 tiles) already
+    fill the CUs and stay as they are.
+    """
+    if n % _WIDE_BLOCK_N or k % 256 or (n % 32 == 0 and n // 32 >= 192):
+        return False
+    tiles = n // _WIDE_BLOCK_N
+    split = _dense_split_k(n, _WIDE_BLOCK_N, k // 256, _WIDE_BUFFERS)
+    return tiles * split >= _NUM_CUS // 4
+
+
 def _dense_num_buffers(
     requested: int,
     k_tiles: int,
@@ -751,6 +774,19 @@ def gluon_wmma_tdm_dense_gfx1250(
             warp_bases=_WARP_BASES_N8,
             split_k=split_k,
             num_buffers=6,
+        )
+        return out
+    if split_k is None and _use_wide_split_tiles(n, k):
+        _launch_wmma_tdm_dense_tiles(
+            A,
+            B,
+            out,
+            block_m=16,
+            block_n=_WIDE_BLOCK_N,
+            block_k=256,
+            warp_bases=_WARP_BASES_N4,
+            split_k=None,
+            num_buffers=_WIDE_BUFFERS,
         )
         return out
     # One warp per 16-column WMMA tile along N.
