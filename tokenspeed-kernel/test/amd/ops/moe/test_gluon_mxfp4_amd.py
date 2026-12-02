@@ -1092,6 +1092,7 @@ def test_static_fp8_activation_moe_gfx1250(
         activation_dtype="fp8",
         decode=decode,
         block_m=block_m,
+        do_finalize=True,
     )
     expected = _fp8_mxfp4_swiglu_moe_reference(
         hidden_states,
@@ -1249,6 +1250,7 @@ def test_dynamic_mxfp4_activation_moe_gfx1250(decode: bool, num_tokens: int) -> 
         w2_mx_scale=module.w2_precision_config.b_mx_scale,
         decode=decode,
         activation_dtype="mxfp4",
+        do_finalize=True,
     )
     expected = _dynamic_mxfp4_swiglu_moe_reference(
         hidden_states,
@@ -1321,6 +1323,7 @@ def test_dynamic_mxfp4_activation_moe_gfx1250_dsv41_shapes(
             swiglu_beta=0.0,
             decode=decode,
             activation_dtype="mxfp4",
+            do_finalize=True,
         )
 
     actual = apply()
@@ -1517,6 +1520,7 @@ def test_gfx1250_prefill_xcd_swizzle_covers_every_tile(
             w2_mx_scale=module.w2_precision_config.b_mx_scale,
             activation="situ",
             activation_dtype="fp8",
+            do_finalize=True,
         )
 
     swizzled = run()
@@ -1688,6 +1692,7 @@ def _run_gfx1250_decode_moe(module, hidden_states, topk_ids, topk_weights):
         w2_mx_scale=module.w2_precision_config.b_mx_scale,
         activation_dtype="fp8",
         decode=True,
+        do_finalize=True,
     )
 
 

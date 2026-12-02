@@ -3378,6 +3378,11 @@ combines into each token's output row.
   the FP8 cast, so out-of-range values saturate the same way in both.
 - The combine path rejects `y_global_scale`: it has no output-scale
   epilogue and would otherwise drop it silently.
+- `do_finalize=False` skips the weighted top-k reduction and returns the
+  down GEMM's unweighted BF16 route rows, `[tokens * top_k, hidden]`, with
+  row `token * top_k + slot` holding that route (rows of out-of-range expert
+  ids are not written). A caller that normalizes each route before weighting
+  it, such as Muse Spark's post-expert RMSNorm, finalizes these rows itself.
 
 #### Algorithm
 

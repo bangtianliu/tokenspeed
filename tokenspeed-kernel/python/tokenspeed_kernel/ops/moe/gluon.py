@@ -2674,6 +2674,7 @@ if platform.is_amd:
             situ_linear_beta=float(situ_linear_beta),
             decode=decode,
             out=getattr(w, "_situ_output_buffer", None),
+            do_finalize=True,
         )
 
     @register_kernel(
@@ -2696,7 +2697,9 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             "activation": frozenset({"silu", "swiglu"}),
             "routing_mode": frozenset({"precomputed_topk"}),
-            "supports_deferred_finalize": frozenset({False}),
+            "supports_deferred_finalize": frozenset({False, True}),
+            # Deferred routes land at row token * top_k + slot; EP1 writes all.
+            "deferred_output_is_token_order": frozenset({True}),
             "supports_ep": frozenset({False}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({1}),
@@ -2719,7 +2722,7 @@ if platform.is_amd:
         enable_pdl: bool = False,
     ):
         del router_logits, num_tokens_global, max_num_tokens_per_gpu
-        del do_finalize, enable_pdl
+        del enable_pdl
         if topk_weights is None or topk_ids is None:
             raise ValueError(
                 "gluon_mxfp4_gfx1250_precomputed_moe_apply requires "
@@ -2736,7 +2739,7 @@ if platform.is_amd:
             topk_ids.numel(), w.w13_weight_triton_tensor.shape[0]
         )
 
-        return fused_mxfp_gfx1250.gluon_mxfp_precomputed_mxfp4_fused_moe(
+        routes = fused_mxfp_gfx1250.gluon_mxfp_precomputed_mxfp4_fused_moe(
             x,
             topk_weights,
             topk_ids,
@@ -2760,7 +2763,13 @@ if platform.is_amd:
             swiglu_beta=swiglu_beta,
             decode=decode,
             activation_dtype=activation_dtype,
+            do_finalize=do_finalize,
         )
+        if not do_finalize:
+            # Unweighted routes in token order, with every row defined
+            # (expanded_idx None); the caller weights them.
+            return routes, topk_weights.float(), None
+        return routes
 
     @register_kernel(
         "moe",

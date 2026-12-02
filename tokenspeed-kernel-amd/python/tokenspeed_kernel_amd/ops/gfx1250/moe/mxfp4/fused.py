@@ -3199,6 +3199,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     block_m: int | None = None,
     out: torch.Tensor | None = None,
     partial_tdm: bool = False,
+    do_finalize: bool,
 ) -> torch.Tensor:
     """Dispatch + combine for gfx1250 MXFP4-weight MoE with precomputed top-k.
 
@@ -3233,9 +3234,14 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         out: Optional destination tensor for the finalized expert output.
         partial_tdm: Fuse each projection's operand loads into one TDM
             operation issued by half the warps.
+        do_finalize: Sum the routes weighted by ``topk_weights``. Otherwise
+            return the unweighted route rows for the caller's finalize.
 
     Returns:
-        Tensor shaped ``(n_tokens, hidden_size)``.
+        Tensor shaped ``(n_tokens, hidden_size)``. With ``do_finalize=False``,
+        the route rows ``(n_tokens * top_k, hidden_size)`` in token order: row
+        ``token * top_k + slot`` holds that route's down projection. Rows of
+        expert ids outside ``[0, num_experts)`` are not written.
     """
     if activation_dtype not in ("fp8", "mxfp4"):
         raise ValueError(
@@ -3244,6 +3250,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         )
     if topk_ids.ndim != 2:
         raise ValueError(f"topk_ids must be rank-2, got {tuple(topk_ids.shape)}")
+    if not do_finalize and out is not None:
+        raise ValueError("out is the finalized output; do_finalize=False takes none")
     if topk_weights.shape != topk_ids.shape:
         raise ValueError(
             "topk_weights and topk_ids must have the same shape, got "
@@ -3455,6 +3463,9 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             scale_load_mode="swizzle",
             **launch,
         )
+    if not do_finalize:
+        # The down projection scatters each route to row token * top_k + slot.
+        return flat
     return _weighted_topk_reduce_gfx1250(
         flat,
         topk_weights,

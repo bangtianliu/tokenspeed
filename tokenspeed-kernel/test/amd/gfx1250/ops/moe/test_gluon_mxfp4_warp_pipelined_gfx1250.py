@@ -174,6 +174,7 @@ def _run_fused_a8w4(layer: Layer, case: Case) -> torch.Tensor:
         activation_dtype="fp8",
         activation=case.activation,
         **activation_args,
+        do_finalize=True,
     )
 
 
