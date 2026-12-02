@@ -24,6 +24,8 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import current_platform
 
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
 
 @triton.jit
 def tanh(x):
@@ -115,9 +117,11 @@ def _fwd_kernel(
         + cur_head * stride_qh
         + offs_d[None, :]
     )
+    # Products run in the output dtype: an FP8 cache (and its FP8 query) is
+    # widened to the BF16 output on load; 16-bit inputs are unchanged.
     q = tl.load(
         Q_Extend + offs_q, mask=(mask_m[:, None]) & (mask_d[None, :]), other=0.0
-    )
+    ).to(O_Extend.dtype.element_ty)
 
     if BLOCK_DPE > 0:
         offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
@@ -127,7 +131,9 @@ def _fwd_kernel(
             + cur_head * stride_qh
             + offs_dpe[None, :]
         )
-        qpe = tl.load(Q_Extend + offs_qpe, mask=mask_m[:, None], other=0.0)
+        qpe = tl.load(Q_Extend + offs_qpe, mask=mask_m[:, None], other=0.0).to(
+            O_Extend.dtype.element_ty
+        )
 
     # Compute attention over the full visible KV range. For causal cached
     # prefill, query tokens are treated as the suffix of the KV sequence.
@@ -213,6 +219,7 @@ def _fwd_kernel(
                     other=0.0,
                 )
 
+            k = k.to(O_Extend.dtype.element_ty)
             qk = tl.dot(q.to(k.dtype), k)
             if BLOCK_DPE > 0:
                 if HAS_KV_CACHE:
@@ -238,6 +245,7 @@ def _fwd_kernel(
                         mask=mask_n[None, :],
                         other=0.0,
                     )
+                kpe = kpe.to(O_Extend.dtype.element_ty)
                 qk += tl.dot(qpe.to(kpe.dtype), kpe)
             qk *= sm_scale
 
@@ -276,6 +284,7 @@ def _fwd_kernel(
                     mask=mask_n[:, None] & mask_dv[None, :],
                     other=0.0,
                 )
+            v = v.to(O_Extend.dtype.element_ty)
             p = p.to(v.dtype)
             acc = acc * re_scale[:, None] + tl.dot(p, v)
 
@@ -558,7 +567,18 @@ def _triton_mha_extend_with_kvcache_impl(
         device=v_cache.device,
     )
 
-    out = torch.empty_like(q)
+    if (q.dtype in _FP8_DTYPES) != (k_cache.dtype in _FP8_DTYPES):
+        raise ValueError("an FP8 cache takes an FP8 query of its dtype")
+    if q_scale is not None or k_scale is not None or v_scale is not None:
+        raise ValueError(
+            "the Triton extend reads a unit-scale cache and takes no block scales"
+        )
+    # An FP8 (unit-scale) cache returns BF16, as the gfx950 extend does.
+    out = torch.empty(
+        q.shape,
+        dtype=torch.bfloat16 if q.dtype in _FP8_DTYPES else q.dtype,
+        device=q.device,
+    )
     lse = (
         torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)
         if return_lse

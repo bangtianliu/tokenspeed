@@ -39,6 +39,8 @@ from tokenspeed_kernel.signature import format_signatures
 
 _PORTABLE_CAPABILITY = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
 _PORTABLE_DTYPES = {torch.float16, torch.bfloat16}
+# The extend also reads a unit-scale FP8 cache (with an FP8 query), into BF16.
+_EXTEND_DTYPES = _PORTABLE_DTYPES | {torch.float8_e4m3fn, torch.float8_e5m2}
 
 
 @register_kernel(
@@ -97,9 +99,7 @@ def triton_mha_prefill(
     name="triton_mha_extend_with_kvcache",
     solution="triton",
     capability=_PORTABLE_CAPABILITY,
-    signatures=format_signatures(
-        ("q", "k_cache", "v_cache"), "dense", _PORTABLE_DTYPES
-    ),
+    signatures=format_signatures(("q", "k_cache", "v_cache"), "dense", _EXTEND_DTYPES),
     priority=Priority.PORTABLE,
     traits={
         "is_causal": frozenset({False, True}),
@@ -130,6 +130,12 @@ def triton_mha_extend_with_kvcache(
     v_scale: torch.Tensor | None = None,
     enable_pdl: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Portable paged-cache MHA extend.
+
+    A unit-scale FP8 cache (E4M3 or E5M2, with a query of the same dtype) is
+    widened to BF16 on load and returns BF16; block or per-tensor scales are
+    not taken. 16-bit inputs return their own dtype.
+    """
     return _triton_mha_extend_with_kvcache_impl(
         q=q,
         cu_seqlens_q=cu_seqlens_q,
