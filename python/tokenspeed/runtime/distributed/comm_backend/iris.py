@@ -363,6 +363,22 @@ class IrisBackend(CommBackend):
             )
         return self._fallback.all_reduce(tensor, group, op=op)
 
+    def all_reduce_out_of_place(
+        self, tensor: torch.Tensor, group: Group, op=None
+    ) -> torch.Tensor:
+        # A prepared model reduction runs in place; it keeps the copy.
+        if self._prepared_reduction(tensor, group, op) is not None or not self.can_run(
+            tensor, group, op=op
+        ):
+            return super().all_reduce_out_of_place(tensor, group, op=op)
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_all_reduce_out_of_place,
+        )
+
+        return iris_all_reduce_out_of_place(
+            self._get_or_create(group, tensor.dtype), tensor
+        )
+
     def acquire_all_reduce_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],

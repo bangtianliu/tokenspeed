@@ -275,6 +275,16 @@ class CommBackend(ABC):
             raise ValueError("all-reduce requires at least one tensor")
         return tuple(self.all_reduce(value, group, op=op) for value in tensors)
 
+    def all_reduce_out_of_place(
+        self, tensor: torch.Tensor, group: Group, op=None
+    ) -> torch.Tensor:
+        """Return the group reduction in new storage; ``tensor`` keeps its values.
+
+        Backends whose reduction writes a separate output override this to
+        skip the copy.
+        """
+        return self.all_reduce(tensor.clone(), group, op=op)
+
     def supports_all_reduce_mhc_norm(
         self, x: torch.Tensor, norm_weight: torch.Tensor, group: Group
     ) -> bool:

@@ -2253,6 +2253,46 @@ def _gathered_mxfp4_workspace_worker(
 
 
 @requires_gpu
+def test_gathered_projection_keeps_workspace_zero_off_cdna4(bf16_default_dtype):
+    """Off gfx950 the column gather reduces into new storage, so the shared
+    workspace keeps zeros outside the local columns across calls."""
+    if current_platform().is_cdna4:
+        pytest.skip("gfx950 gathers through the prepared Iris state")
+    from tokenspeed.runtime.distributed.comm_backend.emulated import (
+        EmulatedRankBackend,
+    )
+    from tokenspeed.runtime.distributed.comm_backend.registry import (
+        get_global_backend,
+        set_global_backend,
+    )
+
+    rank, world_size, width = 1, 4, 512
+    local_width = width // world_size
+    with torch.device("cuda"):
+        linear = _shard_linear(width, 256, tp_rank=rank, tp_size=world_size)
+    linear.weight.data.copy_(torch.randn_like(linear.weight))
+    linear.workspace = torch.zeros(module._GATHER_WORKSPACE_ROWS, width, device="cuda")
+    linear.iris_state = None
+    columns = slice(rank * local_width, (rank + 1) * local_width)
+    previous = get_global_backend()
+    set_global_backend(EmulatedRankBackend(rank))
+    try:
+        for tokens in (3, 1, module._GATHER_WORKSPACE_ROWS, 2):
+            x = torch.randn(tokens, 256, device="cuda")
+            rows = linear.forward(x)
+            assert rows.data_ptr() != linear.workspace.data_ptr()
+            # A one-rank stand-in reduces only this rank's columns.
+            expected = torch.zeros(tokens, width, device="cuda")
+            expected[:, columns] = x @ linear.weight.T
+            torch.testing.assert_close(rows, expected)
+            outside = linear.workspace.clone()
+            outside[:, columns] = 0
+            assert not outside.any()
+    finally:
+        set_global_backend(previous)
+
+
+@requires_gpu
 @pytest.mark.parametrize("enable_lamport", [False, True])
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_gathered_mxfp4_preserves_rows_across_workspace_boundary(

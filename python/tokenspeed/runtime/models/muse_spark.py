@@ -96,6 +96,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     acquire_all_reduce_outputs,
     all_gather,
     all_reduce,
+    all_reduce_out_of_place,
     can_acquire_all_reduce_outputs,
     prepare_projection_collectives,
     projection_gather_mm,
@@ -662,13 +663,13 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         if direct:
             return _muse_all_reduce(self.iris_state, (rows,), self.group)[0]
 
+        if not current_platform().is_cdna4:
+            # Reduce into new storage so the workspace keeps its zeros outside
+            # the local columns: no copy-out and no re-zeroing per call.
+            return all_reduce_out_of_place(rows, self.group)
         # Allocate before the collective so a failure cannot strand peer blocks.
         owned = torch.empty_like(rows)
-        gathered = (
-            _muse_all_reduce(self.iris_state, (rows,), self.group)[0]
-            if current_platform().is_cdna4
-            else all_reduce(rows, self.group)
-        )
+        gathered = _muse_all_reduce(self.iris_state, (rows,), self.group)[0]
         if gathered is rows:
             owned.copy_(rows)
             rows.zero_()

@@ -74,6 +74,7 @@ def _worker(rank, world_size, port, errors):
             configure_iris,
             create_iris_state,
             iris_all_reduce,
+            iris_all_reduce_out_of_place,
         )
 
         configure_iris(heap_size=None, allocator_type=None)
@@ -106,6 +107,17 @@ def _worker(rank, world_size, port, errors):
         local = _payload(100, call, rank, device)
         check(iris_all_reduce(state, local, safe=True), 100, call)
         call += 1
+
+        # Out of place, through the Lamport mailbox and past it: the sum lands
+        # in new storage and the input keeps its values.
+        for rows in (1, 8, 100):
+            local = _payload(rows, call, rank, device)
+            before = local.clone()
+            out = iris_all_reduce_out_of_place(state, local)
+            assert out.data_ptr() != local.data_ptr()
+            check(out, rows, call)
+            torch.testing.assert_close(local, before, atol=0, rtol=0)
+            call += 1
 
         # Graph replay with fresh data each time, two sizes interleaved.
         small = torch.empty(8, HIDDEN, dtype=torch.bfloat16, device=device)

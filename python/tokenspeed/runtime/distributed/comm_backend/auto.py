@@ -483,6 +483,21 @@ class AutoBackend(CommBackend):
             return self._iris.all_reduce(tensor, group, op=op)
         return self._nccl.all_reduce(tensor, group, op=op)
 
+    def all_reduce_out_of_place(
+        self, tensor: torch.Tensor, group: Group, op=None
+    ) -> torch.Tensor:
+        # Only the tiered route's own Iris reduction writes a separate output;
+        # every other route reduces a copy as all_reduce would.
+        if (
+            self.route(Collective.ALL_REDUCE, tensor, group) is Route.TIERED
+            and not self._trtllm_ar.has_trtllm_ar(group)
+            and self._iris_reaches(group)
+            and not self._iris.can_reduce_outputs((tensor,), group, op=op)
+            and self._iris.can_run(tensor, group, op=op)
+        ):
+            return self._iris.all_reduce_out_of_place(tensor, group, op=op)
+        return super().all_reduce_out_of_place(tensor, group, op=op)
+
     def supports_all_reduce_sconv(
         self, x: torch.Tensor, weight: torch.Tensor, group: Group
     ) -> bool:

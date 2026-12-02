@@ -38,7 +38,11 @@ Lamport kernel only stores to peers: each rank pushes its tile into every
 peer's three-stage mailbox, polls its own memory until no element holds the
 negative-zero empty marker, sums in FP32 rank order (so every rank gets the
 same bits), and restores the marker; 7.4 us for one row, 7.6 us for eight.
-Larger payloads keep the staged pull.
+Larger payloads keep the staged pull. Every staged variant reads its input
+once and writes the sum to its output, so `all_reduce_out_of_place` (the
+runtime's `comm_ops.all_reduce_out_of_place`) returns new storage without a
+copy and leaves the input intact, which lets a caller keep a zeroed gather
+workspace without re-zeroing it.
 
 A model can also install its prepared `ProducerAllReduce` as a group's ordinary
 all-reduce. The backend then reduces caller-owned BF16 tensors in place through

@@ -303,25 +303,39 @@ class IrisAllReduce:
             op = dist.ReduceOp.SUM
         assert op == dist.ReduceOp.SUM, f"Iris all-reduce only supports SUM, got {op}"
         assert not async_op, "Iris all-reduce does not support async_op"
+        self._reduce(tensor, tensor)
+        return tensor.clone() if safe else tensor
+
+    def all_reduce_out_of_place(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Return the sum in new storage and leave ``tensor`` unchanged.
+
+        Every staged variant reads its input once and writes the sum to a
+        separate output, so this costs no copy over the in-place reduction.
+        """
+        out = torch.empty_like(tensor)
+        self._reduce(tensor, out)
+        return out
+
+    def _reduce(self, tensor: torch.Tensor, out: torch.Tensor) -> None:
+        """Sum ``tensor`` over the group into ``out``, which may alias it."""
         assert tensor.dtype == self.dtype
         assert 0 < tensor.numel() <= self.staged_max_numel
         if self.staged_lamport is not None and self.staged_lamport.can_run(
             tensor.numel()
         ):
-            self.staged_lamport.run(tensor, tensor)
+            self.staged_lamport.run(tensor, out)
         elif (
             self.tuned_staged is not None
             and tensor.numel() == self.tuned_staged.slots.shape[1]
         ):
-            self.tuned_staged.run(tensor, tensor)
+            self.tuned_staged.run(tensor, out)
         elif self.staged_two_shot is not None and self.staged_two_shot.can_run(
             tensor.numel()
         ):
-            self.staged_two_shot.run(tensor, tensor)
+            self.staged_two_shot.run(tensor, out)
         else:
             assert self.staged is not None
-            self.staged.run(tensor, tensor)
-        return tensor.clone() if safe else tensor
+            self.staged.run(tensor, out)
 
     def acquire_outputs(
         self, shapes: tuple[tuple[int, ...], ...]
@@ -460,6 +474,13 @@ def iris_all_reduce(
     async_op: bool = False,
 ) -> torch.Tensor:
     return state.all_reduce(tensor, op=op, safe=safe, async_op=async_op)
+
+
+def iris_all_reduce_out_of_place(
+    state: "IrisAllReduce", tensor: torch.Tensor
+) -> torch.Tensor:
+    """Return the group sum of ``tensor`` in new storage; ``tensor`` is unchanged."""
+    return state.all_reduce_out_of_place(tensor)
 
 
 def iris_acquire_outputs(

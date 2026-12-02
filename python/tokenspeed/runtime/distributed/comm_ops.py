@@ -384,6 +384,18 @@ def all_reduce(
     return backend.all_reduce(tensor, group, op=op)
 
 
+def all_reduce_out_of_place(
+    tensor: torch.Tensor,
+    group: Group,
+    backend: CommBackend | None = None,
+    op: torch.distributed.ReduceOp = torch.distributed.ReduceOp.SUM,
+) -> torch.Tensor:
+    """All-reduce ``tensor`` into new storage, leaving ``tensor`` unchanged."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.all_reduce_out_of_place(tensor, group, op=op)
+
+
 def supports_all_reduce_sconv(
     x: torch.Tensor, weight: torch.Tensor, group: Group
 ) -> bool:
