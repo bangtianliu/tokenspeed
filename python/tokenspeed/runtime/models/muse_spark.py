@@ -1972,6 +1972,7 @@ class MuseSparkMoE(nn.Module):
                 )
             if (
                 not owned_rows
+                and num_tokens >= MUSE_ROUTE_SCATTER_MIN_ROWS
                 and self.route_scatter is not None
                 and self.route_scatter.can_run(
                     flat_routes := routes.reshape(-1, routes.shape[-1]),
@@ -3887,6 +3888,15 @@ def _iris_unprepared(mapping: Mapping, backend, group) -> str | None:
     if not backend.can_prepare_all_reduce_buffers(group, torch.bfloat16):
         return "the backend cannot prepare all-reduce buffers"
     return None
+
+
+# gfx1250 runs the route scatter from this many rows, where the unfused route
+# all-reduce (rows x 8 x 4096 BF16) passes Iris's 512 KiB cap and goes to
+# RCCL: TP4 two-request DFlash2 verify (16 rows) went 15.15 -> 8.56 ms a step.
+# Up to 8 rows the unfused path stays on Iris and measured faster in the
+# server despite the standalone kernel numbers: no-draft one-request TPOT
+# 5.57 against 5.82 ms, one-request DFlash2 step 7.61 against 7.72 ms.
+MUSE_ROUTE_SCATTER_MIN_ROWS = 9
 
 
 def _route_scatter_applies(mapping: Mapping, config: MuseSparkConfig) -> bool:
