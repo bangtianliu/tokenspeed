@@ -20,9 +20,10 @@
 
 """Paged MHA decode for gfx1250: graph-safe split-K over runtime lengths.
 
-One work-group (one wave) owns 16 folded query rows ``(query position, head
-of the KV group)`` of one request and KV head, and one split of the keys
-that request's rows can see. The split count is a grid dimension and each
+One work-group owns up to 64 folded query rows ``(query position, head of
+the KV group)`` of one request and KV head, 16 per wave, and one split of
+the keys that request's rows can see. Its waves share each page's K and V
+tiles in LDS, so a page is read once for all of a KV head's rows. The split count is a grid dimension and each
 program sizes its key range from the request's own length, so one binary
 serves every length, page-table width and split count, and a captured graph
 stays correct as the lengths grow. A second launch merges the splits'
@@ -38,21 +39,32 @@ from __future__ import annotations
 import math
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 cdna5 = gl.amd.cdna5
 tdm = cdna5.tdm
 
-# Rows of one WMMA tile: the folded query rows a work-group owns.
-_BLOCK_M = 16
-# Pages a work-group keeps in flight: the next page's K and V load while the
-# current page computes.
-_NUM_STAGES = gl.constexpr(2)
+# Rows of one WMMA tile: the folded query rows one wave owns.
+_WAVE_M = 16
+# Most waves of a work-group; more rows take further row blocks.
+_MAX_WAVES = 4
+# Pages a work-group keeps in LDS: the next NUM_STAGES - 1 pages' K and V
+# load while the current page computes.
+NUM_STAGES = 3
 # Splits never exceed this many; the reduce loops over them at runtime.
 MAX_KV_SPLITS = 512
-# Work-groups a CU holds for the split grid (one wave each), measured with the
-# split floor below and the reduce shape on MI455X at Muse Spark TP4 shapes.
-_PROGRAMS_PER_CU = 4
+# Work-groups a CU holds for the split grid, for one-wave and for wider
+# work-groups, measured with the split floor below and the reduce shape on
+# MI455X at Muse Spark TP4 shapes: more splits cost the reduce more partials
+# than they gain.
+_PROGRAMS_PER_CU = {1: 4, 2: 2, 4: 2}
+# Pages a batch streams per KV head below which one-wave work-groups, each
+# reading its own copy of a page, beat wider ones that share it: short
+# contexts are latency bound and gain from the extra work-groups, long ones
+# from reading a page once. MI455X, Muse Spark TP4, 8-row verify: one wave
+# 5.8 us at 2k keys and 8.0 us at 16k, four waves 21.4 us at 142k where one
+# wave took 28.8 us.
+_SHARED_PAGE_MIN_PAGES = 384
 _LOG2E = 1.4426950408889634
 # Splits the reduce merges per step, and its waves.
 _REDUCE_BLOCK_S = 128
@@ -63,16 +75,18 @@ _MIN_PAGES_PER_SPLIT = 4
 
 
 @gluon.constexpr_function
-def _mma_layout(IS_FP8):
+def _mma_layout(IS_FP8, WAVES):
     instr_shape = [16, 16, 64] if IS_FP8 else [16, 16, 32]
+    # Waves stack along the rows, one 16-row tile each.
+    warp_bases = [[1 << i, 0] for i in range(WAVES.bit_length() - 1)]
     return gl.amd.AMDWMMALayout(
-        3, transposed=True, warp_bases=[], instr_shape=instr_shape
+        3, transposed=True, warp_bases=warp_bases, instr_shape=instr_shape
     )
 
 
 @gluon.constexpr_function
-def _operand_layout(index, IS_FP8):
-    return gl.DotOperandLayout(index, _mma_layout(IS_FP8), 16 if IS_FP8 else 8)
+def _operand_layout(index, IS_FP8, WAVES):
+    return gl.DotOperandLayout(index, _mma_layout(IS_FP8, WAVES), 16 if IS_FP8 else 8)
 
 
 @gluon.constexpr_function
@@ -177,20 +191,22 @@ def gluon_mha_decode_paged_gfx1250(
     HEAD_DIM: gl.constexpr,
     BLOCK_N: gl.constexpr,
     IS_FP8: gl.constexpr,
+    WAVES: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
 ):
     """Store one key split's normalized partial and base-2 LSE per folded row.
 
     Program ``(request, kv_head * ROW_BLOCKS + row_block, split)``. Rows that
     see no key of the split store a zero partial and ``-inf``.
     """
-    BLOCK_M: gl.constexpr = 16
-    MMA: gl.constexpr = _mma_layout(IS_FP8)
+    BLOCK_M: gl.constexpr = 16 * WAVES
+    MMA: gl.constexpr = _mma_layout(IS_FP8, WAVES)
     K_SMEM: gl.constexpr = _k_smem_layout(HEAD_DIM, BLOCK_N, IS_FP8)
     V_SMEM: gl.constexpr = _v_smem_layout(HEAD_DIM, BLOCK_N)
-    Q_OP: gl.constexpr = _operand_layout(0, IS_FP8)
-    K_OP: gl.constexpr = _operand_layout(1, IS_FP8)
-    V_OP: gl.constexpr = _operand_layout(1, IS_FP8)
-    P_OP: gl.constexpr = _operand_layout(0, IS_FP8)
+    Q_OP: gl.constexpr = _operand_layout(0, IS_FP8, WAVES)
+    K_OP: gl.constexpr = _operand_layout(1, IS_FP8, WAVES)
+    V_OP: gl.constexpr = _operand_layout(1, IS_FP8, WAVES)
+    P_OP: gl.constexpr = _operand_layout(0, IS_FP8, WAVES)
     row_layout: gl.constexpr = gl.SliceLayout(1, MMA)
     col_layout: gl.constexpr = gl.SliceLayout(0, MMA)
 
@@ -239,10 +255,10 @@ def gluon_mha_decode_paged_gfx1250(
     )
 
     k_bufs = gl.allocate_shared_memory(
-        k_ptr.dtype.element_ty, [_NUM_STAGES, BLOCK_N, HEAD_DIM], K_SMEM
+        k_ptr.dtype.element_ty, [NUM_STAGES, BLOCK_N, HEAD_DIM], K_SMEM
     )
     v_bufs = gl.allocate_shared_memory(
-        v_ptr.dtype.element_ty, [_NUM_STAGES, BLOCK_N, HEAD_DIM], V_SMEM
+        v_ptr.dtype.element_ty, [NUM_STAGES, BLOCK_N, HEAD_DIM], V_SMEM
     )
 
     m_i = gl.full([BLOCK_M], float("-inf"), gl.float32, layout=row_layout)
@@ -251,22 +267,25 @@ def gluon_mha_decode_paged_gfx1250(
 
     page_row = request.to(gl.int64) * stride_page_table
     if page_begin < page_end:
-        _issue_page(
-            k_ptr, v_ptr, page_table_ptr, page_row, page_begin, last_page,
-            kv_head, stride_kp, stride_kh, stride_kn, stride_vp, stride_vh,
-            stride_vn, k_bufs.index(0), v_bufs.index(0),
-            HEAD_DIM, BLOCK_N, K_SMEM, V_SMEM,
-        )  # fmt: skip
-        for page in range(page_begin, page_end):
-            slot = (page - page_begin) % _NUM_STAGES
+        for stage in gl.static_range(NUM_STAGES - 1):
             _issue_page(
-                k_ptr, v_ptr, page_table_ptr, page_row, page + 1, last_page,
-                kv_head, stride_kp, stride_kh, stride_kn, stride_vp, stride_vh,
-                stride_vn, k_bufs.index(1 - slot), v_bufs.index(1 - slot),
+                k_ptr, v_ptr, page_table_ptr, page_row, page_begin + stage,
+                last_page, kv_head, stride_kp, stride_kh, stride_kn, stride_vp,
+                stride_vh, stride_vn, k_bufs.index(stage), v_bufs.index(stage),
                 HEAD_DIM, BLOCK_N, K_SMEM, V_SMEM,
             )  # fmt: skip
-            # The next page's two loads stay in flight.
-            tdm.async_wait(2)
+        for page in range(page_begin, page_end):
+            slot = (page - page_begin) % NUM_STAGES
+            # The slot read one page ago takes the page NUM_STAGES - 1 ahead.
+            ahead = (slot + NUM_STAGES - 1) % NUM_STAGES
+            _issue_page(
+                k_ptr, v_ptr, page_table_ptr, page_row, page + NUM_STAGES - 1,
+                last_page, kv_head, stride_kp, stride_kh, stride_kn, stride_vp,
+                stride_vh, stride_vn, k_bufs.index(ahead), v_bufs.index(ahead),
+                HEAD_DIM, BLOCK_N, K_SMEM, V_SMEM,
+            )  # fmt: skip
+            # The next NUM_STAGES - 1 pages' loads stay in flight.
+            tdm.async_wait(2 * (NUM_STAGES - 1))
             k = k_bufs.index(slot).permute([1, 0]).load(layout=K_OP)
             qk = cdna5.wmma(q, k, gl.zeros([BLOCK_M, BLOCK_N], gl.float32, MMA))
             keys = page * BLOCK_N + gl.arange(0, BLOCK_N, layout=col_layout)
@@ -378,12 +397,26 @@ def gluon_mha_decode_paged_reduce_gfx1250(
     )
 
 
+def select_waves(folded_rows: int, batch_pages: int) -> int:
+    """Waves of a work-group: one per 16 folded rows of a KV head, up to four,
+    once the batch streams enough pages (``batch_pages``, summed over the
+    requests' bound) that sharing each page pays for the fewer work-groups."""
+    if batch_pages < _SHARED_PAGE_MIN_PAGES:
+        return 1
+    return min(_MAX_WAVES, triton.next_power_of_2(math.ceil(folded_rows / _WAVE_M)))
+
+
 def select_kv_splits(
-    num_requests: int, programs_per_split: int, max_pages: int, cu_count: int
+    num_requests: int,
+    programs_per_split: int,
+    max_pages: int,
+    cu_count: int,
+    waves: int,
 ) -> int:
-    """Splits of the paged decode: enough work-groups to fill the CUs, at
-    least one page each. ``max_pages`` bounds the pages a request's rows see."""
-    target = _PROGRAMS_PER_CU * cu_count
+    """Splits of the paged decode: enough work-groups of ``waves`` waves to
+    fill the CUs, at least one page each. ``max_pages`` bounds the pages a
+    request's rows see."""
+    target = _PROGRAMS_PER_CU[waves] * cu_count
     splits = math.ceil(target / max(num_requests * programs_per_split, 1))
     splits = min(splits, math.ceil(max_pages / _MIN_PAGES_PER_SPLIT))
     return max(1, min(splits, max_pages, MAX_KV_SPLITS))
@@ -457,12 +490,14 @@ def launch_gluon_mha_decode_paged_gfx1250(
         softmax_scale = head_dim**-0.5
 
     group_size = num_q_heads // num_kv_heads
-    row_blocks = math.ceil(max_seqlen_q * group_size / _BLOCK_M)
+    folded_rows = max_seqlen_q * group_size
     seen = max_seqlen_k if window_left < 0 else window_left + max_seqlen_q
     max_pages = math.ceil(min(seen, max_seqlen_k) / page_size) + 1
+    waves = select_waves(folded_rows, num_requests * max_pages)
+    row_blocks = math.ceil(folded_rows / (_WAVE_M * waves))
     cu_count = torch.cuda.get_device_properties(q.device).multi_processor_count
     num_splits = select_kv_splits(
-        num_requests, num_kv_heads * row_blocks, max_pages, cu_count
+        num_requests, num_kv_heads * row_blocks, max_pages, cu_count, waves
     )
 
     mid_o = torch.empty(
@@ -505,7 +540,9 @@ def launch_gluon_mha_decode_paged_gfx1250(
         HEAD_DIM=head_dim,
         BLOCK_N=page_size,
         IS_FP8=is_fp8,
-        num_warps=1,
+        WAVES=waves,
+        NUM_STAGES=NUM_STAGES,
+        num_warps=waves,
     )
     gluon_mha_decode_paged_reduce_gfx1250[(total_rows, num_q_heads)](
         mid_o,

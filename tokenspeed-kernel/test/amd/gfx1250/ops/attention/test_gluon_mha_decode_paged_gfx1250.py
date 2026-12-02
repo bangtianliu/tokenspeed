@@ -172,6 +172,54 @@ def test_split_count_does_not_change_the_result():
     torch.testing.assert_close(short, long, atol=8e-3, rtol=8e-3)
 
 
+SHARED_PAGE_CASES = [
+    # (seq_lens, q_len, window_left): 8 folded rows on one wave, 24 on two
+    # (a partly empty row block), 64 on four, and 128 on two row blocks of
+    # four waves.
+    pytest.param([9000, 65], 1, -1, id="rows8"),
+    pytest.param([5000, 1234], 3, 2047, id="rows24-sliding"),
+    pytest.param([9000, 65], 8, -1, id="rows64"),
+    pytest.param([4, 3000], 16, -1, id="rows128-chain-longer-than-request"),
+]
+
+
+@pytest.mark.parametrize("seq_lens,q_len,window_left", SHARED_PAGE_CASES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_work_groups_sharing_pages_match_reference(
+    monkeypatch, seq_lens, q_len, window_left, dtype
+):
+    """Long batches run work-groups whose waves share each page in LDS;
+    force that path on short batches."""
+    monkeypatch.setattr(paged_decode, "_SHARED_PAGE_MIN_PAGES", 0)
+    q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_len, 32, 4, 64, dtype, seed=q_len
+    )
+    out = launch_gluon_mha_decode_paged_gfx1250(
+        q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len, window_left, None
+    )
+    expected = _reference(q, k_cache, v_cache, page_table, lens, q_len, window_left)
+    torch.cuda.synchronize()
+    if dtype == torch.bfloat16:
+        torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
+    else:
+        torch.testing.assert_close(out.float(), expected, atol=4e-2, rtol=6e-2)
+    for _ in range(10):
+        again = launch_gluon_mha_decode_paged_gfx1250(
+            q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len,
+            window_left, None,
+        )  # fmt: skip
+        assert torch.equal(out, again)
+
+
+def test_wave_count_follows_the_batch_pages():
+    # Muse Spark TP4 verify: 8 rows x 8 heads of a KV group.
+    assert paged_decode.select_waves(64, 33) == 1
+    assert paged_decode.select_waves(64, 2220) == 4
+    assert paged_decode.select_waves(24, 2220) == 2
+    assert paged_decode.select_waves(8, 2220) == 1
+    assert paged_decode.select_waves(128, 2220) == 4
+
+
 def test_lengths_and_table_widths_do_not_recompile():
     q, k_cache, v_cache, page_table, lens = _make(
         [3000, 100], 8, 32, 4, 64, torch.bfloat16, seed=5

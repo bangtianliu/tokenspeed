@@ -2413,21 +2413,30 @@ request, in BF16, FP16 or unit-scale FP8.
 
 #### Algorithm
 
-A one-wave work-group owns 16 folded rows `(query position, head of the KV
-group)` of one request and KV head, and one split of the pages its rows can
+A work-group owns 16 folded rows `(query position, head of the KV group)` a
+wave, of one request and KV head, and one split of the pages its rows can
 see; the split count is the third grid dimension, and each work-group sizes
-its page range from its request's own length. It streams its pages with TDM,
-the next page's K and V in flight while the current page runs two WMMAs and
-an online softmax, and stores its rows' normalized partial and base-2 LSE.
-An eight-wave reduce per (row, head) merges up to 128 splits a step with a
-running maximum.
+its page range from its request's own length. It streams its pages with TDM
+into LDS, two pages' K and V in flight while each wave runs two WMMAs and an
+online softmax on the current page, and stores its rows' normalized partial
+and base-2 LSE. An eight-wave reduce per (row, head) merges up to 128 splits
+a step with a running maximum.
+
+Short batches run one-wave work-groups: they are latency bound and gain from
+the extra work-groups. From 384 pages a KV head across the batch, a
+work-group takes up to four waves, all of a KV head's rows up to 64, which
+share each page in LDS, so the batch reads a page once rather than once per
+16 rows.
 
 The host picks the split count from the batch shape and `max_seqlen_k`:
-about four work-groups a CU, at least four pages a split. At Muse Spark's
-TP4 shapes on MI455X (32 query and 4 KV heads, head dim 64, BF16, CUDA-graph
-replay) one call takes 8.4 us for a 2048-key window, 10.8 us for one row
-over 32k keys, 18.5 us over 131k keys and 97 us over 1M keys (about 11 TB/s),
-against 15.7, 50, 115 and 288 us for the paths it replaces.
+about four one-wave or two wider work-groups a CU, at least four pages a
+split. At Muse Spark's TP4 shapes on MI455X (32 query and 4 KV heads, head
+dim 64, BF16, CUDA-graph replay) one call takes 8.4 us for a 2048-key window,
+10.8 us for one row over 32k keys, 18.5 us over 131k keys and 97 us over 1M
+keys (about 11 TB/s), against 15.7, 50, 115 and 288 us for the paths it
+replaces. An eight-row verify over 142k keys takes 21 us in BF16 and 17 us
+in FP8 for one request, 71 and 51 us for four, where one-wave work-groups
+took 32, 27, 105 and 109 us.
 
 ### gfx1250 MHA prefill
 
