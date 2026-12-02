@@ -2495,6 +2495,15 @@ it takes 1.6 ms for 1600 rows on a 142k-key prefix, 1.65 ms for a
 ms for a 24k chunk under a 2048-key window, against 6.1, 8.7, 3.9 and 1.8
 ms for the Triton extend; FP8 caches take 1.3, 1.35, 0.27 and 0.26 ms.
 
+Every work-group streams its rows' whole visible prefix, so on long prefixes
+the kernel waits on HBM, and the KV traffic grows with the row blocks. Once
+the keys a request's rows see hold 192 MiB of K and V or more (393k FP8 or
+196k BF16 keys at four KV heads and head dim 64), and it has at least 256
+folded rows, the work-group runs sixteen waves over 256 folded rows and
+reads the prefix a quarter as often. For an 8192-row FP8 chunk at these
+shapes: 18.5 against 20.1 ms on a 524k-key prefix and 37 against 59 ms on
+1M keys; at 393k keys the two tie, and at 131k sixteen waves lose 2%.
+
 ### gfx1250 MHA prefill
 
 The kernel computes causal attention over packed sequences with equal or ragged

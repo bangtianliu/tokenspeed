@@ -234,3 +234,34 @@ def test_unsupported_arguments_are_rejected():
         launch_gluon_mha_extend_paged_gfx1250(
             q, cu_q[:1], k_cache, v_cache, page_table, lens, 64, 300, -1, None
         )
+
+
+@pytest.mark.parametrize(
+    "dtype,head_dim,seq_len",
+    [
+        # Just past the K and V bytes at which 16-wave work-groups take over.
+        (torch.float8_e4m3fn, 64, 393300),
+        (torch.bfloat16, 64, 196700),
+        (torch.bfloat16, 128, 98400),
+    ],
+)
+def test_long_prefix_takes_wide_work_groups(dtype, head_dim, seq_len):
+    """A chunk on a long cached prefix runs 256 folded rows per work-group;
+    a ragged second block and the key splits still match the reference."""
+    q_lens = [40, 3]
+    seq_lens = [seq_len, 500]
+    rows = q_lens[0] * 8
+    assert rows >= 16 * paged_extend.WIDE_WAVES and rows % 256
+    seen_bytes = (
+        2 * seq_len * 4 * head_dim * torch.empty((), dtype=dtype).element_size()
+    )
+    assert seen_bytes >= paged_extend._WIDE_MIN_KV_BYTES
+    q, cu_q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_lens, 32, 4, head_dim, dtype, seed=5
+    )
+    out = launch_gluon_mha_extend_paged_gfx1250(
+        q, cu_q, k_cache, v_cache, page_table, lens, 40, seq_len, -1, None
+    )
+    expected = _reference(q, k_cache, v_cache, page_table, seq_lens, q_lens, -1)
+    tol = 6e-2 if dtype == torch.float8_e4m3fn else 1e-2
+    torch.testing.assert_close(out.float(), expected, atol=tol, rtol=tol)

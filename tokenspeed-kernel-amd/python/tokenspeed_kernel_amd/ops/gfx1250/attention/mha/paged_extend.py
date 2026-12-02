@@ -55,6 +55,14 @@ tdm = cdna5.tdm
 # Waves of a work-group, 16 folded rows each, and pages it keeps in LDS.
 WAVES = 4
 NUM_STAGES = 3
+# Every work-group streams the whole visible prefix of its KV head, so once
+# the prefix outgrows the caches, KV traffic scales with the work-groups.
+# Sixteen waves (256 folded rows) read it a quarter as often. MI455X, FP8,
+# 8192 rows, 32 query and 4 KV heads, head dim 64: 4 and 16 waves tie at
+# 393k keys (~192 MiB of K and V), 16 win from 524k (20.1 -> 18.5 ms) and at
+# 1M keys 59 -> 37 ms; at 131k keys 16 lose 2%.
+WIDE_WAVES = 16
+_WIDE_MIN_KV_BYTES = 192 << 20
 # Work-groups a CU holds before the keys split.
 _PROGRAMS_PER_CU = 2
 # Fewest pages a split streams.
@@ -346,9 +354,20 @@ def launch_gluon_mha_extend_paged_gfx1250(
         softmax_scale = head_dim**-0.5
 
     group_size = num_q_heads // num_kv_heads
-    row_blocks = math.ceil(max_seqlen_q * group_size / (16 * WAVES))
     seen = max_seqlen_k if window_left < 0 else window_left + max_seqlen_q
     max_pages = math.ceil(min(seen, max_seqlen_k) / page_size) + 1
+    # Bytes of K and V a request's rows see, over all its KV heads. Two
+    # values at most, so serving compiles at most two variants.
+    seen_kv_bytes = (
+        2 * min(seen, max_seqlen_k) * num_kv_heads * head_dim * k_cache.element_size()
+    )
+    waves = (
+        WIDE_WAVES
+        if seen_kv_bytes >= _WIDE_MIN_KV_BYTES
+        and max_seqlen_q * group_size >= 16 * WIDE_WAVES
+        else WAVES
+    )
+    row_blocks = math.ceil(max_seqlen_q * group_size / (16 * waves))
     cu_count = torch.cuda.get_device_properties(q.device).multi_processor_count
     programs = num_requests * num_kv_heads * row_blocks
     num_splits = select_extend_splits(programs, max_pages, cu_count)
@@ -402,10 +421,10 @@ def launch_gluon_mha_extend_paged_gfx1250(
         HEAD_DIM=head_dim,
         BLOCK_N=page_size,
         IS_FP8=is_fp8,
-        WAVES=WAVES,
+        WAVES=waves,
         NUM_STAGES=NUM_STAGES,
         SPLIT=split,
-        num_warps=WAVES,
+        num_warps=waves,
     )
     if split:
         gluon_mha_decode_paged_reduce_gfx1250[(total_q, num_q_heads)](
