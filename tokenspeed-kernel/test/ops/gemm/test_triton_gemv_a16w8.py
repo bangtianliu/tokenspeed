@@ -84,11 +84,12 @@ def test_mv_fp8_weight_selects_triton_gemv_without_vendor_gemv():
         "gemm",
         "mv_fp8_weight",
         mv_fp8_weight_signature(torch.bfloat16),
-        traits={"m": 8, "n": 8192, "k": 8192},
+        traits={"m": 8, "n": 8192, "k": 8208},
     )
+    # K = 8208 is no whole number of the gfx1250 Gluon GEMV's K tiles.
     assert kernel.name == "triton_gemv_a16w8"
-    q, scale = _quantize(torch.randn(512, 1024, device="cuda"))
-    x = torch.randn(40, 1024, device="cuda", dtype=torch.bfloat16)
+    q, scale = _quantize(torch.randn(512, 1040, device="cuda"))
+    x = torch.randn(40, 1040, device="cuda", dtype=torch.bfloat16)
     # 40 rows run as chunks of 32 and 8.
     torch.testing.assert_close(
         mv_fp8_weight(x, q, scale), _reference(x, q, scale), rtol=2**-7, atol=_ATOL

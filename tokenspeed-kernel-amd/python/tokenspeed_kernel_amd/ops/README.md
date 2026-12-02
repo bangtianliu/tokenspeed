@@ -908,6 +908,19 @@ and stores BF16. The live row count and split-buffer stride are runtime
 arguments that do not specialize the producer or reduction, so warming a
 projection covers other batch sizes with the same model dimensions.
 
+### gfx1250 FP8-weight decode GEMV
+
+`gemv_a16w8_gfx1250` (`gfx1250/gemm/fp8/gemv_a16w8.py`) serves
+`gemm.mv_fp8_weight`: up to 32 BF16 or FP16 rows times an `[N, K]` E4M3 weight
+with one FP32 scale per weight row, K a multiple of 256 and at least 512. It
+runs the dense BF16 projection's TDM pipeline (64-column tiles, four waves,
+256-byte K tiles eight deep) on one-byte weight tiles. Each wave converts its
+WMMA operand to the activation type in registers, where E4M3 is exact, and
+scales the FP32 sum once. When the column tiles fill at most half the CUs, two
+K splits store scaled FP32 partials, which the dense GEMM's reduction sums in
+split order. MI455X at 8 rows: 8192x8192 7.4 us, 28672x8192 18 us, 8192x2048
+3.5 us, about twice the portable Triton GEMV.
+
 ### gfx1250 BF16 GEMM
 
 `gluon_mm_a16w16_gfx1250` is a general BF16 GEMM with FP32 or BF16 output. It

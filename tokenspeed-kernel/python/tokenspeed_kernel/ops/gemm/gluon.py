@@ -1625,6 +1625,42 @@ if platform.is_amd:
 
 
 if platform.is_cdna5:
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp8.gemv_a16w8 import (
+        launch_gluon_gemv_a16w8_gfx1250 as _gemv_a16w8_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp8.gemv_a16w8 import (
+        supports_gluon_gemv_a16w8_gfx1250 as _supports_gemv_a16w8_gfx1250,
+    )
+
+    @register_kernel(
+        "gemm",
+        "mv_fp8_weight",
+        name="gluon_gemv_a16w8_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=MV_FP8_WEIGHT_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mnk_problem_filter": frozenset({_supports_gemv_a16w8_gfx1250}),
+        },
+    )
+    def gluon_gemv_a16w8_gfx1250(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        """``out = (x @ weight.T) * weight_scale`` with an E4M3 weight streamed
+        once by TDM; 8 rows of 8192-hidden projections measured about twice
+        the portable Triton GEMV (MI455X)."""
+        return _gemv_a16w8_gfx1250_impl(x, weight, weight_scale, out)
+
+
+if platform.is_cdna5:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
         gluon_fp32_router_gemv_num_counters_gfx1250 as _fp32_router_gemv_gfx1250_counters,
     )
