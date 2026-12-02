@@ -221,8 +221,11 @@ def gluon_mha_decode_paged_gfx1250(
     first_end = gl.maximum(seq_len - (SEQLEN_Q - 1), 0)
     if WINDOW_LEFT >= 0:
         kv_lo = gl.maximum(first_end - (WINDOW_LEFT + 1), 0)
+        # Keys every row sees start where the last row's window does.
+        shared_lo = gl.maximum(seq_len - (WINDOW_LEFT + 1), 0)
     else:
         kv_lo = 0
+        shared_lo = 0
     page_lo = kv_lo // BLOCK_N
     num_pages = gl.cdiv(seq_len, BLOCK_N) - page_lo
     pages_per_split = gl.cdiv(num_pages, num_splits)
@@ -288,18 +291,23 @@ def gluon_mha_decode_paged_gfx1250(
             tdm.async_wait(2 * (NUM_STAGES - 1))
             k = k_bufs.index(slot).permute([1, 0]).load(layout=K_OP)
             qk = cdna5.wmma(q, k, gl.zeros([BLOCK_M, BLOCK_N], gl.float32, MMA))
-            keys = page * BLOCK_N + gl.arange(0, BLOCK_N, layout=col_layout)
-            visible = (
-                row_ok[:, None]
-                & (keys[None, :] >= row_start[:, None])
-                & (keys[None, :] < row_end[:, None])
-            )
-            qk = gl.where(visible, qk * sm_scale_log2, float("-inf"))
-            m_new = gl.maximum(m_i, gl.max(qk, 1))
+            key_lo = page * BLOCK_N
+            # Pages every row sees in full (all but the last ones of a long
+            # context) skip the mask; rows past the block's end read zeros.
+            if key_lo < shared_lo or key_lo + BLOCK_N > first_end:
+                keys = key_lo + gl.arange(0, BLOCK_N, layout=col_layout)
+                visible = (
+                    row_ok[:, None]
+                    & (keys[None, :] >= row_start[:, None])
+                    & (keys[None, :] < row_end[:, None])
+                )
+                qk = gl.where(visible, qk, float("-inf"))
+            # The scale is positive, so it commutes with the maximum.
+            m_new = gl.maximum(m_i, gl.max(qk, 1) * sm_scale_log2)
             # A row that has seen no key yet keeps a -inf max; rescale from 0.
             m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
             alpha = gl.exp2(m_i - m_safe)
-            p = gl.exp2(qk - m_safe[:, None])
+            p = gl.exp2(qk * sm_scale_log2 - m_safe[:, None])
             l_i = l_i * alpha + gl.sum(p, 1)
             m_i = m_new
             acc = acc * alpha[:, None]
