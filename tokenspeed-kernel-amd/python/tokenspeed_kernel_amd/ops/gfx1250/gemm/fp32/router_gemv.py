@@ -26,9 +26,14 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
-# Most rows one launch takes; more go to torch.addmm. The partials grow with
-# the rows (SPLIT_K * rows * N floats, 32 MB at 1024 rows of a 256-expert
-# router), and past this hipBLASLt's FP32 GEMM is within 1.7x.
+# Most rows one launch takes; larger batches run in slices of this many. The
+# partials grow with the rows (SPLIT_K * rows * N floats, 32 MB at 1024 rows
+# of a 256-expert router), and the slices keep every row on the same splits,
+# so prefill chunks sum bitwise as decode does. An 8192-row chunk of the
+# 8192 x 256 router takes 265 us against hipBLASLt's 308 us (2048 rows: 63
+# against 110), with a quarter of its error against an FP64 reference;
+# splitting K four ways for such batches alone would take 187 us but give up
+# batch invariance.
 MAX_ROWS = 1024
 # K splits of one launch and K values per WMMA chunk (16x16x4 FP32
 # instructions). Both depend only on K, never on the row count, so every row
@@ -462,9 +467,9 @@ def launch_gluon_fp32_router_gemv_gfx1250(
 ) -> torch.Tensor:
     """Project FP32 rows through a transposed router weight.
 
-    Up to ``MAX_ROWS`` rows run the split-K FP32 WMMA GEMM and a reduce of
-    its partials, whose logits for a row do not depend on the other rows of
-    the batch; more take hipBLASLt with ``multiplier`` as alpha.
+    The split-K FP32 WMMA GEMM and a reduce of its partials run up to
+    ``MAX_ROWS`` rows at a time; a row's logits do not depend on the other
+    rows of the batch.
 
     Args:
         x: Contiguous FP32 ``[M, K]`` rows.
@@ -503,14 +508,15 @@ def launch_gluon_fp32_router_gemv_gfx1250(
     if rows == 0:
         return x.new_empty((0, n))
     out = torch.empty((rows, n), dtype=torch.float32, device=x.device)
-    if rows > MAX_ROWS:
-        # hipBLASLt applies alpha once to the finished FP32 dot product.
-        return torch.addmm(out, x, weight.T, beta=0, alpha=multiplier)
     partial = torch.empty(
-        (_partial_numel(rows, n, k),), dtype=torch.float32, device=x.device
+        (_partial_numel(min(rows, MAX_ROWS), n, k),),
+        dtype=torch.float32,
+        device=x.device,
     )
-    for kernel, grid, args, options in _launches(
-        x, weight, out, partial, rows, multiplier
-    ):
-        kernel[grid](*args, **options)
+    for start in range(0, rows, MAX_ROWS):
+        stop = min(rows, start + MAX_ROWS)
+        for kernel, grid, args, options in _launches(
+            x[start:stop], weight, out[start:stop], partial, stop - start, multiplier
+        ):
+            kernel[grid](*args, **options)
     return out

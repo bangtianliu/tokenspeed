@@ -362,11 +362,11 @@ transposes the router weight once to `[N, K]`.
 
 - `x` is a contiguous FP32 `[M, K]` matrix and `w` a contiguous FP32 `[N, K]`
   matrix. Any `N` and `K` (tails are masked); `max(1024, N) * K < 2^31`.
-- `M <= 1024` runs the kernel; larger batches take `torch.addmm` with
-  `multiplier` as alpha.
+- Batches run in slices of up to 1024 rows, which bounds the split-K
+  partials at `32 * 1024 * N` floats.
 - The K splits (up to 32, at least 256 values each) and the 64-value chunks
-  depend only on `K`, so a row's logits are bitwise the same in every batch
-  of up to 1024 rows, and repeat calls are bitwise stable.
+  depend only on `K`, so a row's logits are bitwise the same in every batch,
+  prefill chunks included, and repeat calls are bitwise stable.
 - One binary per (shape, multiplier, row-tile bucket): up to 16 rows, up to
   512, up to 1024. `M` is a runtime argument. With `warm_variants` (passed
   during kernel warmup) the launcher compiles all three without launching.
@@ -389,7 +389,9 @@ Measured on MI455X (HIP-graph replay over 16 weight copies, 8192 x 256 Muse
 Spark router), both launches: 1 to 16 rows 3.5 us, 64 rows 5.0 us, 160 rows
 7.5 us, 512 rows 20.4 us, 1024 rows 30.9 us, against hipBLASLt FP32 `addmm`'s
 93-115 us and the earlier one-launch 16-split kernel's 5.0-5.7, 11.3, 29.7
-and 35.7 us.
+and 35.7 us. An 8192-row prefill chunk (eight slices) takes 265 us against
+hipBLASLt's 308 us (2048 rows: 63 against 110), with a quarter of its error
+against an FP64 reference.
 
 ### gfx950 FP32 router with a decode GEMM
 

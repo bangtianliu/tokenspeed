@@ -106,14 +106,20 @@ def test_logits_do_not_depend_on_the_batch() -> None:
         assert torch.equal(part, full[:rows]), rows
 
 
-def test_batches_past_max_rows_take_scaled_matmul() -> None:
-    x, weight = _problem(MAX_ROWS + 1, 8192, 256, 11)
+def test_prefill_chunks_run_in_slices_and_match_decode_rows() -> None:
+    """Batches past MAX_ROWS run MAX_ROWS-row slices: every row matches the
+    FP64 reference and is bitwise the row a one-row call returns."""
+    rows, hidden, columns = 2 * MAX_ROWS + 37, 8192, 256
+    x, weight = _problem(rows, hidden, columns, 11)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
     out = _launch(x, prepared)
-    expected = torch.addmm(
-        torch.empty_like(out), x, prepared.T, beta=0, alpha=MULTIPLIER
+    expected = (x.double() @ weight.double()) * MULTIPLIER
+    torch.testing.assert_close(
+        out.double(), expected, rtol=0, atol=_tolerance(hidden) * MULTIPLIER
     )
-    assert torch.equal(out, expected)
+    for row in (0, MAX_ROWS - 1, MAX_ROWS, 2 * MAX_ROWS, rows - 1):
+        alone = _launch(x[row : row + 1].contiguous(), prepared)
+        assert torch.equal(alone, out[row : row + 1]), row
 
 
 def test_router_compiles_once_per_row_bucket() -> None:
