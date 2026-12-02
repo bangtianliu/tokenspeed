@@ -378,6 +378,13 @@ def prefill_attention_fwd(
         BLOCK_M, BLOCK_N = (128, 32)
         num_warps = 8
         waves_per_eu = 2
+    elif platform.is_cdna5 and has_kv_cache and max_len_extend > 64:
+        # MI455X, Muse Spark TP4 extends (32 q / 4 kv heads, head dim 64):
+        # 1600 tokens on a 142k prefix 15.0 -> 6.1 ms, a 24k chunk 19.5 ->
+        # 8.8 ms, a sliding 24k chunk 5.8 -> 1.9 ms against 64 x 64 tiles on
+        # four waves. Runs of up to 64 tokens gained nothing and keep those.
+        BLOCK_M, BLOCK_N = (128, 64)
+        num_warps = 8
     elif platform.is_amd:
         BLOCK_M, BLOCK_N = (64, 64)
         num_warps = 4
