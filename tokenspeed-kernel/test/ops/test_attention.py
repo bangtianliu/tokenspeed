@@ -269,6 +269,10 @@ def test_mha_extend_with_kvcache(
     require,
 ) -> None:
     require("attention", "mha_extend_with_kvcache", solution, dtype, "q")
+    if solution == "gluon" and current_platform().is_cdna5:
+        # This smoke test runs non-causal and with LSE; the gfx1250 extend is
+        # causal without LSE (its own tests cover it).
+        pytest.skip("GFX1250 Gluon extend is causal and returns no LSE")
 
     batch_size = 4
     page_size = 64

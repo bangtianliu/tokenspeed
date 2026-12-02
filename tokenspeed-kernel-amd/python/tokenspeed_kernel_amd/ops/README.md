@@ -2438,6 +2438,41 @@ replaces. An eight-row verify over 142k keys takes 21 us in BF16 and 17 us
 in FP8 for one request, 71 and 51 us for four, where one-wave work-groups
 took 32, 27, 105 and 109 us.
 
+### gfx1250 MHA paged extend
+
+`gluon_mha_extend_paged_gfx1250` (`gfx1250/attention/mha/paged_extend.py`)
+serves causal `mha_extend_with_kvcache` on gfx1250, full and sliding-window,
+in BF16, FP16 or unit-scale FP8: a request's new rows over its paged keys.
+
+#### Contract
+
+- `q` is `[total_q, heads, head_dim]`, a request's new rows consecutive and
+  offset by `cu_seqlens_q`; they are the last rows of the request's
+  `cache_seqlens` keys, so row `t` of `q_len` sees keys up to
+  `seq_len - q_len + t`, the last `window_left + 1` of them under a window.
+- Paged K/V cache `[pages, 64, kv_heads, head_dim]`, head dim 64 or 128, unit
+  inner stride. Causal only; no logit cap, sinks, LSE output or block
+  scales. Non-causal and LSE calls keep the Triton extend.
+- FP8 inputs return BF16; the probabilities enter PV in the cache's format,
+  as in the paged decode.
+
+#### Algorithm
+
+The paged decode's structure with ragged rows: a four-wave work-group owns
+64 folded rows `(query position, head of the KV group)` of one request and
+KV head, the row block a grid dimension, and streams the pages its rows see
+through LDS, three stages deep. Pages every row of the block sees in full
+skip the causal and window mask, so only the block's diagonal and window
+edge pages pay for it. A grid smaller than two work-groups a CU splits the
+keys, at least eight pages a split, and the decode's reduce merges the
+partials; otherwise each work-group stores its output directly.
+
+At Muse Spark's TP4 shapes on MI455X (32 query and 4 KV heads, head dim 64)
+it takes 1.6 ms for 1600 rows on a 142k-key prefix, 1.65 ms for a
+24k-row chunk, 0.31 ms for four 64-row runs on 142k-key prefixes and 0.31
+ms for a 24k chunk under a 2048-key window, against 6.1, 8.7, 3.9 and 1.8
+ms for the Triton extend; FP8 caches take 1.3, 1.35, 0.27 and 0.26 ms.
+
 ### gfx1250 MHA prefill
 
 The kernel computes causal attention over packed sequences with equal or ragged

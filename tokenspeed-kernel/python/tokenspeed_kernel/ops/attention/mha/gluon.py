@@ -57,6 +57,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
         launch_gluon_mha_decode_paged_gfx1250 as _decode_paged_gfx1250_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_extend import (
+        launch_gluon_mha_extend_paged_gfx1250 as _extend_paged_gfx1250_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.prefill import (
         launch_gluon_mha_prefill_gfx1250 as _prefill_gfx1250_impl,
     )
@@ -261,6 +264,85 @@ if current_platform().is_amd:
             cache_seqlens,
             max_seqlen_k,
             max_seqlen_q,
+            window_left,
+            softmax_scale,
+        )
+
+    @register_kernel(
+        "attention",
+        "mha_extend_with_kvcache",
+        name="gluon_mha_extend_paged_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures(
+            ("q", "k_cache", "v_cache"),
+            "dense",
+            {
+                torch.float16,
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+            },
+        ),
+        # Above triton_mha_extend_with_kvcache: 3.3-12x faster at Muse Spark
+        # TP4 extends on MI455X.
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({64, 128}),
+            "page_size": frozenset({64}),
+            "is_causal": frozenset({True}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({False}),
+            "sinks": frozenset({False}),
+            "sliding_window": frozenset({False, True}),
+        },
+    )
+    def gluon_mha_extend_paged_gfx1250(
+        q: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_kv: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        is_causal: bool,
+        window_left: int,
+        logit_cap: float,
+        sinks: torch.Tensor | None,
+        return_lse: bool,
+        softmax_scale: float | None,
+        q_scale: torch.Tensor | None,
+        k_scale: torch.Tensor | None,
+        v_scale: torch.Tensor | None,
+        enable_pdl: bool = False,
+    ) -> torch.Tensor:
+        # cache_seqlens bounds each request's keys; the KV offsets are unread.
+        del cu_seqlens_kv, enable_pdl
+        if not is_causal or logit_cap != 0.0 or sinks is not None or return_lse:
+            raise ValueError(
+                "gluon_mha_extend_paged_gfx1250 is causal and takes no logit cap, "
+                "sinks or LSE"
+            )
+        if q_scale is not None or k_scale is not None or v_scale is not None:
+            raise ValueError(
+                "gluon_mha_extend_paged_gfx1250 takes unit-scale FP8, not block "
+                "scales"
+            )
+        return _extend_paged_gfx1250_impl(
+            q,
+            cu_seqlens_q,
+            k_cache,
+            v_cache,
+            page_table,
+            cache_seqlens,
+            max_seqlen_q,
+            max_seqlen_k,
             window_left,
             softmax_scale,
         )
