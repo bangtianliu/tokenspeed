@@ -2337,6 +2337,44 @@ When the grid leaves CUs idle, the launcher splits the KV stream and
 most one wave of CTAs and stream at least four pages each, since every split
 pays a fixed prologue and an FP32 partial store.
 
+### gfx1250 MHA paged decode
+
+`gluon_mha_decode_paged_gfx1250` (`gfx1250/attention/mha/paged_decode.py`)
+serves `mha_decode_with_kvcache` on gfx1250 for full and sliding-window
+attention, one decode row or a causal verify chain of `max_seqlen_q` rows a
+request, in BF16, FP16 or unit-scale FP8.
+
+#### Contract
+
+- `q` is `[requests * max_seqlen_q, heads, head_dim]`, a request's rows
+  consecutive. Row `t` sees the request's first
+  `seq_len - (max_seqlen_q - 1 - t)` keys, the last `window_left + 1` of them
+  under a sliding window; `cache_seqlens` counts the query rows.
+- Paged K/V cache `[pages, 64, kv_heads, head_dim]`, head dim 64 or 128, unit
+  inner stride. No logit cap, sinks, LSE output or block scales: the wrapper
+  rejects them.
+- Lengths, the page-table row stride and the split count are runtime
+  values, so one binary serves every length, and a graph captured at one
+  `max_seqlen_k` stays correct at any other.
+
+#### Algorithm
+
+A one-wave work-group owns 16 folded rows `(query position, head of the KV
+group)` of one request and KV head, and one split of the pages its rows can
+see; the split count is the third grid dimension, and each work-group sizes
+its page range from its request's own length. It streams its pages with TDM,
+the next page's K and V in flight while the current page runs two WMMAs and
+an online softmax, and stores its rows' normalized partial and base-2 LSE.
+An eight-wave reduce per (row, head) merges up to 128 splits a step with a
+running maximum.
+
+The host picks the split count from the batch shape and `max_seqlen_k`:
+about four work-groups a CU, at least four pages a split. At Muse Spark's
+TP4 shapes on MI455X (32 query and 4 KV heads, head dim 64, BF16, CUDA-graph
+replay) one call takes 8.4 us for a 2048-key window, 10.8 us for one row
+over 32k keys, 18.5 us over 131k keys and 97 us over 1M keys (about 11 TB/s),
+against 15.7, 50, 115 and 288 us for the paths it replaces.
+
 ### gfx1250 MHA prefill
 
 The kernel computes causal attention over packed sequences with equal or ragged

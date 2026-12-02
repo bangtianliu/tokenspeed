@@ -1,0 +1,263 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""gfx1250 paged MHA decode: sliding and full attention, causal verify rows,
+BF16 and FP8, against a dense torch reference."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from utils import assert_no_triton_compile, is_cdna5
+
+if not is_cdna5():
+    pytest.skip("gfx1250 is required", allow_module_level=True)
+
+from tokenspeed_kernel_amd.ops.gfx1250.attention.mha import (  # noqa: E402
+    paged_decode,
+)
+from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (  # noqa: E402
+    launch_gluon_mha_decode_paged_gfx1250,
+)
+
+PAGE = 64
+
+
+def _make(seq_lens, q_len, num_q_heads, num_kv_heads, head_dim, dtype, seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    pages_per = max((max(seq_lens) + PAGE - 1) // PAGE, 1)
+    num_pages = len(seq_lens) * pages_per + 3
+    shape = (num_pages, PAGE, num_kv_heads, head_dim)
+    k_cache = torch.randn(shape, device="cuda", generator=generator)
+    v_cache = torch.randn(shape, device="cuda", generator=generator)
+    q = torch.randn(
+        len(seq_lens) * q_len, num_q_heads, head_dim, device="cuda", generator=generator
+    )
+    # Scattered pages, and a table wider than the longest request.
+    order = torch.randperm(num_pages, device="cuda", generator=generator)
+    page_table = torch.zeros(
+        (len(seq_lens), pages_per + 5), dtype=torch.int32, device="cuda"
+    )
+    page_table[:, :pages_per] = order[: len(seq_lens) * pages_per].view(-1, pages_per)
+    return (
+        q.to(dtype),
+        k_cache.to(dtype),
+        v_cache.to(dtype),
+        page_table,
+        torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
+    )
+
+
+def _reference(q, k_cache, v_cache, page_table, seq_lens, q_len, window_left):
+    """Dense FP32 attention of each row over the keys it sees."""
+    num_q_heads, head_dim = q.shape[1], q.shape[2]
+    group = num_q_heads // k_cache.shape[2]
+    out = torch.zeros(q.shape, dtype=torch.float32, device=q.device)
+    for request, seq_len in enumerate(seq_lens.tolist()):
+        pages = page_table[request, : (seq_len + PAGE - 1) // PAGE].long()
+        keys = k_cache[pages].float().reshape(-1, k_cache.shape[2], head_dim)[:seq_len]
+        values = (
+            v_cache[pages].float().reshape(-1, v_cache.shape[2], head_dim)[:seq_len]
+        )
+        for t in range(q_len):
+            end = max(seq_len - (q_len - 1 - t), 0)
+            start = max(end - (window_left + 1), 0) if window_left >= 0 else 0
+            if end == start:
+                continue
+            row = q[request * q_len + t].float()  # [heads, dim]
+            k = keys[start:end].repeat_interleave(group, dim=1)  # [n, heads, dim]
+            v = values[start:end].repeat_interleave(group, dim=1)
+            logits = torch.einsum("hd,nhd->hn", row, k) * head_dim**-0.5
+            out[request * q_len + t] = torch.einsum("hn,nhd->hd", logits.softmax(-1), v)
+    return out
+
+
+CASES = [
+    # (seq_lens, q_len, window_left): Muse Spark sliding and full layers, one
+    # decode row or a verify chain of 8, ragged lengths, a window past the
+    # context, and a request shorter than its chain.
+    pytest.param([5000], 1, 2047, id="sliding-q1"),
+    pytest.param([5000, 1234], 8, 2047, id="sliding-q8-ragged"),
+    pytest.param([700], 3, 2047, id="sliding-window-covers-context"),
+    pytest.param([9000], 1, -1, id="full-q1"),
+    pytest.param([9000, 65], 8, -1, id="full-q8-ragged"),
+    pytest.param([4, 300], 8, -1, id="full-chain-longer-than-request"),
+]
+
+
+@pytest.mark.parametrize("seq_lens,q_len,window_left", CASES)
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_paged_decode_bf16_matches_reference(seq_lens, q_len, window_left, head_dim):
+    # Muse Spark at attention TP4: 32 query heads over 4 KV heads.
+    q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_len, 32, 4, head_dim, torch.bfloat16, seed=len(seq_lens) * q_len
+    )
+    out = launch_gluon_mha_decode_paged_gfx1250(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        lens,
+        max(seq_lens),
+        q_len,
+        window_left,
+        None,
+    )
+    expected = _reference(q, k_cache, v_cache, page_table, lens, q_len, window_left)
+    torch.cuda.synchronize()
+    assert out.dtype == torch.bfloat16
+    torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("seq_lens,q_len,window_left", CASES[:2] + CASES[3:5])
+def test_paged_decode_fp8_matches_reference(seq_lens, q_len, window_left):
+    q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_len, 32, 4, 64, torch.float8_e4m3fn, seed=7
+    )
+    out = launch_gluon_mha_decode_paged_gfx1250(
+        q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len, window_left, None
+    )
+    expected = _reference(q, k_cache, v_cache, page_table, lens, q_len, window_left)
+    torch.cuda.synchronize()
+    assert out.dtype == torch.bfloat16
+    # The probabilities enter the PV product as E4M3 (3 mantissa bits).
+    torch.testing.assert_close(out.float(), expected, atol=4e-2, rtol=6e-2)
+
+
+def test_repeated_calls_are_bitwise_identical():
+    """Splits merge in a fixed order, so reruns on the same inputs match bit
+    for bit; a decode that varies here breaks greedy generation."""
+    q, k_cache, v_cache, page_table, lens = _make(
+        [20, 168, 1000, 8000], 1, 32, 4, 64, torch.bfloat16, seed=5
+    )
+    first = launch_gluon_mha_decode_paged_gfx1250(
+        q, k_cache, v_cache, page_table, lens, 32768, 1, -1, None
+    )
+    for _ in range(20):
+        again = launch_gluon_mha_decode_paged_gfx1250(
+            q, k_cache, v_cache, page_table, lens, 32768, 1, -1, None
+        )
+        assert torch.equal(first, again)
+
+
+def test_split_count_does_not_change_the_result():
+    """Any split count gives the same rows (up to merge rounding), so a graph
+    captured at one length stays correct as the context grows."""
+    q, k_cache, v_cache, page_table, lens = _make(
+        [6000, 3000], 8, 32, 4, 64, torch.bfloat16, seed=3
+    )
+    short = launch_gluon_mha_decode_paged_gfx1250(
+        q, k_cache, v_cache, page_table, lens, 64, 8, -1, None
+    )
+    long = launch_gluon_mha_decode_paged_gfx1250(
+        q, k_cache, v_cache, page_table, lens, 1 << 20, 8, -1, None
+    )
+    torch.testing.assert_close(short, long, atol=8e-3, rtol=8e-3)
+
+
+def test_lengths_and_table_widths_do_not_recompile():
+    q, k_cache, v_cache, page_table, lens = _make(
+        [3000, 100], 8, 32, 4, 64, torch.bfloat16, seed=5
+    )
+    for max_seqlen_k in (3000, 3001):
+        launch_gluon_mha_decode_paged_gfx1250(
+            q, k_cache, v_cache, page_table, lens, max_seqlen_k, 8, 2047, None
+        )
+    with assert_no_triton_compile(
+        paged_decode.gluon_mha_decode_paged_gfx1250,
+        paged_decode.gluon_mha_decode_paged_reduce_gfx1250,
+    ):
+        for seq_lens, width, max_seqlen_k in (
+            ([5000, 17], 90, 5000),
+            ([64, 64], 3, 64),
+            ([20000, 1], 400, 20000),
+        ):
+            q2, k2, v2, table, lens2 = _make(
+                seq_lens, 8, 32, 4, 64, torch.bfloat16, seed=width
+            )
+            wide = torch.zeros((2, width), dtype=torch.int32, device="cuda")
+            wide[:, : table.shape[1]] = table[:, :width]
+            launch_gluon_mha_decode_paged_gfx1250(
+                q2, k2, v2, wide, lens2, max_seqlen_k, 8, 2047, None
+            )
+
+
+@pytest.mark.parametrize("q_len,window_left", [(1, 2047), (8, 2047), (8, -1)])
+def test_decode_api_selects_paged_decode(q_len, window_left):
+    """Muse Spark's decode and verify calls, through the public API."""
+    from tokenspeed_kernel.ops.attention.mha import (
+        _decode_selection,
+        mha_decode_with_kvcache,
+    )
+    from tokenspeed_kernel.selection import select_kernel
+
+    q, k_cache, v_cache, page_table, lens = _make(
+        [4000, 2500], q_len, 32, 4, 64, torch.bfloat16, seed=11
+    )
+    signature, _, traits = _decode_selection(
+        q, k_cache, v_cache, q_len, window_left, 0, 0.0, None, False,
+        None, None, None, None, False,
+    )  # fmt: skip
+    kernel = select_kernel(
+        "attention", "mha_decode_with_kvcache", signature, traits=traits
+    )
+    assert kernel.name == "gluon_mha_decode_paged_gfx1250"
+    out = mha_decode_with_kvcache(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        lens,
+        4000,
+        q_len,
+        window_left=window_left,
+        block_draft=False,
+    )
+    expected = _reference(q, k_cache, v_cache, page_table, lens, q_len, window_left)
+    torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
+
+
+def test_unsupported_arguments_are_rejected():
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    impl = KernelRegistry.get().get_impl("gluon_mha_decode_paged_gfx1250")
+    q, k_cache, v_cache, page_table, lens = _make(
+        [100], 1, 32, 4, 64, torch.bfloat16, seed=1
+    )
+    common = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=lens,
+        max_seqlen_k=100,
+        max_seqlen_q=1,
+        window_left=-1,
+        sinks=None,
+        return_lse=False,
+        softmax_scale=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+    )
+    with pytest.raises(ValueError, match="logit cap"):
+        impl(**{**common, "logit_cap": 30.0})
+    with pytest.raises(ValueError, match="block"):
+        impl(**{**common, "logit_cap": 0.0, "k_scale": torch.ones(1, device="cuda")})

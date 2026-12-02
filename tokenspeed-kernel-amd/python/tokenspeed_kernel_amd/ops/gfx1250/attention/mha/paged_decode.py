@@ -1,0 +1,526 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Paged MHA decode for gfx1250: graph-safe split-K over runtime lengths.
+
+One work-group (one wave) owns 16 folded query rows ``(query position, head
+of the KV group)`` of one request and KV head, and one split of the keys
+that request's rows can see. The split count is a grid dimension and each
+program sizes its key range from the request's own length, so one binary
+serves every length, page-table width and split count, and a captured graph
+stays correct as the lengths grow. A second launch merges the splits'
+partials by their base-2 log-sum-exp.
+
+Query position ``t`` of ``max_seqlen_q`` rows sees the request's first
+``seq_len - (max_seqlen_q - 1 - t)`` keys, the last ``window_left + 1`` of
+them under a sliding window: a decode row, or a speculative verify's chain.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+from tokenspeed_kernel_amd._triton import gl, gluon
+
+cdna5 = gl.amd.cdna5
+tdm = cdna5.tdm
+
+# Rows of one WMMA tile: the folded query rows a work-group owns.
+_BLOCK_M = 16
+# Pages a work-group keeps in flight: the next page's K and V load while the
+# current page computes.
+_NUM_STAGES = gl.constexpr(2)
+# Splits never exceed this many; the reduce loops over them at runtime.
+MAX_KV_SPLITS = 512
+# Work-groups a CU holds for the split grid (one wave each), measured with the
+# split floor below and the reduce shape on MI455X at Muse Spark TP4 shapes.
+_PROGRAMS_PER_CU = 4
+_LOG2E = 1.4426950408889634
+# Splits the reduce merges per step, and its waves.
+_REDUCE_BLOCK_S = 128
+_REDUCE_WARPS = 8
+# Fewest pages a split streams: below it the reduce's partials cost more than
+# the extra parallelism gains.
+_MIN_PAGES_PER_SPLIT = 4
+
+
+@gluon.constexpr_function
+def _mma_layout(IS_FP8):
+    instr_shape = [16, 16, 64] if IS_FP8 else [16, 16, 32]
+    return gl.amd.AMDWMMALayout(
+        3, transposed=True, warp_bases=[], instr_shape=instr_shape
+    )
+
+
+@gluon.constexpr_function
+def _operand_layout(index, IS_FP8):
+    return gl.DotOperandLayout(index, _mma_layout(IS_FP8), 16 if IS_FP8 else 8)
+
+
+@gluon.constexpr_function
+def _k_smem_layout(HEAD_DIM, BLOCK_N, IS_FP8):
+    return gl.PaddedSharedLayout.with_identity_for(
+        [[HEAD_DIM, 16 if IS_FP8 else 8]], [BLOCK_N, HEAD_DIM], [1, 0]
+    )
+
+
+@gluon.constexpr_function
+def _v_smem_layout(HEAD_DIM, BLOCK_N):
+    return gl.PaddedSharedLayout.with_identity_for(
+        [[HEAD_DIM, 16]], [BLOCK_N, HEAD_DIM], [1, 0]
+    )
+
+
+@gluon.jit
+def _issue_page(
+    k_ptr,
+    v_ptr,
+    page_table_ptr,
+    page_row,
+    page,
+    last_page,
+    kv_head,
+    stride_kp,
+    stride_kh,
+    stride_kn,
+    stride_vp,
+    stride_vh,
+    stride_vn,
+    k_slot,
+    v_slot,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    K_SMEM: gl.constexpr,
+    V_SMEM: gl.constexpr,
+):
+    """Start loading one logical page's K and V tiles of ``kv_head``.
+
+    A page past ``last_page`` reloads ``last_page`` so that every iteration
+    issues the same two loads and waits for the same count.
+    """
+    logical = gl.minimum(page, last_page)
+    physical = gl.load(page_table_ptr + page_row + logical).to(gl.int64)
+    k_desc = tdm.make_tensor_descriptor(
+        base=k_ptr + physical * stride_kp + kv_head * stride_kh,
+        shape=(BLOCK_N, HEAD_DIM),
+        strides=(stride_kn, 1),
+        block_shape=(BLOCK_N, HEAD_DIM),
+        layout=K_SMEM,
+    )
+    tdm.async_load(k_desc, [0, 0], k_slot)
+    v_desc = tdm.make_tensor_descriptor(
+        base=v_ptr + physical * stride_vp + kv_head * stride_vh,
+        shape=(BLOCK_N, HEAD_DIM),
+        strides=(stride_vn, 1),
+        block_shape=(BLOCK_N, HEAD_DIM),
+        layout=V_SMEM,
+    )
+    tdm.async_load(v_desc, [0, 0], v_slot)
+
+
+# Lengths and table widths reach these through strides and split counts; keep
+# them out of the specialization key so a growing context never recompiles.
+@gluon.jit(
+    do_not_specialize=[
+        "stride_page_table",
+        "stride_mid_ot",
+        "stride_mid_oh",
+        "stride_mid_lt",
+        "stride_mid_lh",
+    ]
+)
+def gluon_mha_decode_paged_gfx1250(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    page_table_ptr,
+    cache_seqlens_ptr,
+    mid_o_ptr,
+    mid_lse_ptr,
+    stride_qt,
+    stride_qh,
+    stride_kp,
+    stride_kh,
+    stride_kn,
+    stride_vp,
+    stride_vh,
+    stride_vn,
+    stride_page_table,
+    stride_mid_ot,
+    stride_mid_oh,
+    stride_mid_os,
+    stride_mid_lt,
+    stride_mid_lh,
+    sm_scale_log2,
+    SEQLEN_Q: gl.constexpr,
+    GROUP_SIZE: gl.constexpr,
+    ROW_BLOCKS: gl.constexpr,
+    WINDOW_LEFT: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    IS_FP8: gl.constexpr,
+):
+    """Store one key split's normalized partial and base-2 LSE per folded row.
+
+    Program ``(request, kv_head * ROW_BLOCKS + row_block, split)``. Rows that
+    see no key of the split store a zero partial and ``-inf``.
+    """
+    BLOCK_M: gl.constexpr = 16
+    MMA: gl.constexpr = _mma_layout(IS_FP8)
+    K_SMEM: gl.constexpr = _k_smem_layout(HEAD_DIM, BLOCK_N, IS_FP8)
+    V_SMEM: gl.constexpr = _v_smem_layout(HEAD_DIM, BLOCK_N)
+    Q_OP: gl.constexpr = _operand_layout(0, IS_FP8)
+    K_OP: gl.constexpr = _operand_layout(1, IS_FP8)
+    V_OP: gl.constexpr = _operand_layout(1, IS_FP8)
+    P_OP: gl.constexpr = _operand_layout(0, IS_FP8)
+    row_layout: gl.constexpr = gl.SliceLayout(1, MMA)
+    col_layout: gl.constexpr = gl.SliceLayout(0, MMA)
+
+    request = gl.program_id(0)
+    kv_head = gl.program_id(1) // ROW_BLOCKS
+    row_block = gl.program_id(1) % ROW_BLOCKS
+    split = gl.program_id(2)
+    num_splits = gl.num_programs(2)
+
+    # Key bounds of the request and of each row.
+    seq_len = gl.load(cache_seqlens_ptr + request)
+    first_end = gl.maximum(seq_len - (SEQLEN_Q - 1), 0)
+    if WINDOW_LEFT >= 0:
+        kv_lo = gl.maximum(first_end - (WINDOW_LEFT + 1), 0)
+    else:
+        kv_lo = 0
+    page_lo = kv_lo // BLOCK_N
+    num_pages = gl.cdiv(seq_len, BLOCK_N) - page_lo
+    pages_per_split = gl.cdiv(num_pages, num_splits)
+    page_begin = page_lo + split * pages_per_split
+    page_end = gl.minimum(page_begin + pages_per_split, page_lo + num_pages)
+    last_page = gl.maximum(page_lo + num_pages - 1, 0)
+
+    rows = row_block * BLOCK_M + gl.arange(0, BLOCK_M, layout=row_layout)
+    row_ok = rows < SEQLEN_Q * GROUP_SIZE
+    q_pos = rows // GROUP_SIZE
+    head = kv_head * GROUP_SIZE + rows % GROUP_SIZE
+    token = request.to(gl.int64) * SEQLEN_Q + q_pos
+    row_end = gl.maximum(seq_len - (SEQLEN_Q - 1 - q_pos), 0)
+    if WINDOW_LEFT >= 0:
+        row_start = gl.maximum(row_end - (WINDOW_LEFT + 1), 0)
+    else:
+        row_start = gl.zeros([BLOCK_M], gl.int32, layout=row_layout)
+
+    q_rows = gl.convert_layout(token, gl.SliceLayout(1, Q_OP))
+    q_heads = gl.convert_layout(head, gl.SliceLayout(1, Q_OP))
+    q_mask = gl.convert_layout(row_ok, gl.SliceLayout(1, Q_OP))
+    q_cols = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, Q_OP))
+    q = gl.load(
+        q_ptr
+        + q_rows[:, None] * stride_qt
+        + q_heads[:, None] * stride_qh
+        + q_cols[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
+    )
+
+    k_bufs = gl.allocate_shared_memory(
+        k_ptr.dtype.element_ty, [_NUM_STAGES, BLOCK_N, HEAD_DIM], K_SMEM
+    )
+    v_bufs = gl.allocate_shared_memory(
+        v_ptr.dtype.element_ty, [_NUM_STAGES, BLOCK_N, HEAD_DIM], V_SMEM
+    )
+
+    m_i = gl.full([BLOCK_M], float("-inf"), gl.float32, layout=row_layout)
+    l_i = gl.zeros([BLOCK_M], gl.float32, layout=row_layout)
+    acc = gl.zeros([BLOCK_M, HEAD_DIM], gl.float32, layout=MMA)
+
+    page_row = request.to(gl.int64) * stride_page_table
+    if page_begin < page_end:
+        _issue_page(
+            k_ptr, v_ptr, page_table_ptr, page_row, page_begin, last_page,
+            kv_head, stride_kp, stride_kh, stride_kn, stride_vp, stride_vh,
+            stride_vn, k_bufs.index(0), v_bufs.index(0),
+            HEAD_DIM, BLOCK_N, K_SMEM, V_SMEM,
+        )  # fmt: skip
+        for page in range(page_begin, page_end):
+            slot = (page - page_begin) % _NUM_STAGES
+            _issue_page(
+                k_ptr, v_ptr, page_table_ptr, page_row, page + 1, last_page,
+                kv_head, stride_kp, stride_kh, stride_kn, stride_vp, stride_vh,
+                stride_vn, k_bufs.index(1 - slot), v_bufs.index(1 - slot),
+                HEAD_DIM, BLOCK_N, K_SMEM, V_SMEM,
+            )  # fmt: skip
+            # The next page's two loads stay in flight.
+            tdm.async_wait(2)
+            k = k_bufs.index(slot).permute([1, 0]).load(layout=K_OP)
+            qk = cdna5.wmma(q, k, gl.zeros([BLOCK_M, BLOCK_N], gl.float32, MMA))
+            keys = page * BLOCK_N + gl.arange(0, BLOCK_N, layout=col_layout)
+            visible = (
+                row_ok[:, None]
+                & (keys[None, :] >= row_start[:, None])
+                & (keys[None, :] < row_end[:, None])
+            )
+            qk = gl.where(visible, qk * sm_scale_log2, float("-inf"))
+            m_new = gl.maximum(m_i, gl.max(qk, 1))
+            # A row that has seen no key yet keeps a -inf max; rescale from 0.
+            m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha = gl.exp2(m_i - m_safe)
+            p = gl.exp2(qk - m_safe[:, None])
+            l_i = l_i * alpha + gl.sum(p, 1)
+            m_i = m_new
+            acc = acc * alpha[:, None]
+            v = v_bufs.index(slot).load(layout=V_OP)
+            if IS_FP8:
+                p_op = p.to(v_ptr.dtype.element_ty, fp_downcast_rounding="rtne")
+            else:
+                p_op = p.to(v_ptr.dtype.element_ty)
+            acc = cdna5.wmma(gl.convert_layout(p_op, P_OP), v, acc)
+        # Drain the clamped load past the split before the LDS is released.
+        tdm.async_wait(0)
+
+    has_keys = l_i > 0.0
+    l_safe = gl.where(has_keys, l_i, 1.0)
+    out = acc / l_safe[:, None]
+    lse = gl.where(has_keys, m_i + gl.log2(l_safe), float("-inf"))
+
+    cols = gl.arange(0, HEAD_DIM, layout=col_layout)
+    mid_rows = token * stride_mid_ot + head.to(gl.int64) * stride_mid_oh
+    gl.store(
+        mid_o_ptr + mid_rows[:, None] + split * stride_mid_os + cols[None, :],
+        out,
+        mask=row_ok[:, None],
+    )
+    gl.store(
+        mid_lse_ptr + token * stride_mid_lt + head * stride_mid_lh + split,
+        lse,
+        mask=row_ok,
+    )
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "num_splits",
+        "stride_mid_ot",
+        "stride_mid_oh",
+        "stride_mid_lt",
+        "stride_mid_lh",
+    ]
+)
+def gluon_mha_decode_paged_reduce_gfx1250(
+    mid_o_ptr,
+    mid_lse_ptr,
+    out_ptr,
+    num_splits,
+    stride_mid_ot,
+    stride_mid_oh,
+    stride_mid_os,
+    stride_mid_lt,
+    stride_mid_lh,
+    stride_ot,
+    stride_oh,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_S: gl.constexpr,
+):
+    """Merge one (row, head)'s split partials by their base-2 LSE.
+
+    One pass over ``BLOCK_S`` splits at a time, rescaling the running sum to
+    each chunk's maximum. A row with no visible key writes 0.
+    """
+    token = gl.program_id(0).to(gl.int64)
+    head = gl.program_id(1)
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 4], [2, 16], [gl.num_warps(), 1], [1, 0]
+    )
+    split_layout: gl.constexpr = gl.SliceLayout(1, layout)
+    col_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    lse_base = mid_lse_ptr + token * stride_mid_lt + head * stride_mid_lh
+    o_base = mid_o_ptr + token * stride_mid_ot + head.to(gl.int64) * stride_mid_oh
+
+    cols = gl.arange(0, HEAD_DIM, layout=col_layout)
+    m = float("-inf")
+    total = 0.0
+    acc = gl.zeros([HEAD_DIM], gl.float32, layout=col_layout)
+    for start in range(0, num_splits, BLOCK_S):
+        splits = start + gl.arange(0, BLOCK_S, layout=split_layout)
+        in_range = splits < num_splits
+        lse = gl.load(lse_base + splits, mask=in_range, other=float("-inf"))
+        part = gl.load(
+            o_base + splits[:, None] * stride_mid_os + cols[None, :],
+            mask=in_range[:, None],
+            other=0.0,
+        )
+        m_new = gl.maximum(m, gl.max(lse, 0))
+        m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
+        scale = gl.exp2(m - m_safe)
+        weight = gl.exp2(lse - m_safe)
+        acc = acc * scale + gl.sum(part * weight[:, None], 0)
+        total = total * scale + gl.sum(weight, 0)
+        m = m_new
+    out = gl.where(total > 0.0, acc / gl.where(total > 0.0, total, 1.0), 0.0)
+    gl.store(
+        out_ptr + token * stride_ot + head * stride_oh + cols,
+        out.to(out_ptr.dtype.element_ty),
+    )
+
+
+def select_kv_splits(
+    num_requests: int, programs_per_split: int, max_pages: int, cu_count: int
+) -> int:
+    """Splits of the paged decode: enough work-groups to fill the CUs, at
+    least one page each. ``max_pages`` bounds the pages a request's rows see."""
+    target = _PROGRAMS_PER_CU * cu_count
+    splits = math.ceil(target / max(num_requests * programs_per_split, 1))
+    splits = min(splits, math.ceil(max_pages / _MIN_PAGES_PER_SPLIT))
+    return max(1, min(splits, max_pages, MAX_KV_SPLITS))
+
+
+def launch_gluon_mha_decode_paged_gfx1250(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_k: int,
+    max_seqlen_q: int,
+    window_left: int,
+    softmax_scale: float | None,
+) -> torch.Tensor:
+    """Paged causal decode of ``max_seqlen_q`` rows per request.
+
+    Args:
+        q: ``[requests * max_seqlen_q, num_q_heads, head_dim]`` queries, each
+            request's rows consecutive; BF16, FP16 or FP8 (E4M3 or E5M2, the
+            cache's dtype, with unit scales).
+        k_cache, v_cache: ``[pages, page_size, num_kv_heads, head_dim]``; page
+            size 64; the inner stride must be 1.
+        page_table: ``[requests, >= pages a request uses]`` int32 page ids.
+        cache_seqlens: ``[requests]`` int32 keys a request has, its query
+            rows included.
+        max_seqlen_k: Upper bound of ``cache_seqlens``; it only sizes the
+            split count, so it may change from call to call without a
+            recompile.
+        max_seqlen_q: Query rows per request.
+        window_left: Exclusive left sliding window, or -1 for full attention.
+        softmax_scale: Logit scale; ``head_dim ** -0.5`` when None.
+
+    Returns:
+        ``[requests * max_seqlen_q, num_q_heads, head_dim]`` output, BF16 for
+        FP8 inputs, else the input dtype.
+    """
+    total_rows, num_q_heads, head_dim = q.shape
+    num_pages, page_size, num_kv_heads, cache_head_dim = k_cache.shape
+    num_requests = cache_seqlens.shape[0]
+    if v_cache.shape != k_cache.shape:
+        raise ValueError("K and V caches must have the same shape")
+    if page_size != 64 or head_dim not in (64, 128) or cache_head_dim != head_dim:
+        raise ValueError(
+            f"paged decode takes page size 64 and head dim 64 or 128, got "
+            f"page size {page_size}, head dims {head_dim} and {cache_head_dim}"
+        )
+    if num_q_heads % num_kv_heads:
+        raise ValueError("num_q_heads must be a multiple of num_kv_heads")
+    if total_rows != num_requests * max_seqlen_q:
+        raise ValueError(
+            f"q has {total_rows} rows, expected {num_requests} requests x "
+            f"{max_seqlen_q} rows"
+        )
+    if q.dtype != k_cache.dtype or v_cache.dtype != k_cache.dtype:
+        raise TypeError("q, K and V must share a dtype")
+    if q.stride(2) != 1 or k_cache.stride(3) != 1 or v_cache.stride(3) != 1:
+        raise ValueError("q, K and V must have a unit inner stride")
+    if page_table.dtype != torch.int32 or cache_seqlens.dtype != torch.int32:
+        raise TypeError("page_table and cache_seqlens must be int32")
+    if page_table.stride(1) != 1:
+        raise ValueError("page_table rows must be contiguous")
+
+    is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    out_dtype = torch.bfloat16 if is_fp8 else q.dtype
+    output = torch.empty(q.shape, dtype=out_dtype, device=q.device)
+    if total_rows == 0:
+        return output
+    if softmax_scale is None:
+        softmax_scale = head_dim**-0.5
+
+    group_size = num_q_heads // num_kv_heads
+    row_blocks = math.ceil(max_seqlen_q * group_size / _BLOCK_M)
+    seen = max_seqlen_k if window_left < 0 else window_left + max_seqlen_q
+    max_pages = math.ceil(min(seen, max_seqlen_k) / page_size) + 1
+    cu_count = torch.cuda.get_device_properties(q.device).multi_processor_count
+    num_splits = select_kv_splits(
+        num_requests, num_kv_heads * row_blocks, max_pages, cu_count
+    )
+
+    mid_o = torch.empty(
+        (total_rows, num_q_heads, num_splits, head_dim),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    mid_lse = torch.empty(
+        (total_rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
+    )
+    gluon_mha_decode_paged_gfx1250[
+        (num_requests, num_kv_heads * row_blocks, num_splits)
+    ](
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        cache_seqlens,
+        mid_o,
+        mid_lse,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(2),
+        k_cache.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(2),
+        v_cache.stride(1),
+        page_table.stride(0),
+        mid_o.stride(0),
+        mid_o.stride(1),
+        mid_o.stride(2),
+        mid_lse.stride(0),
+        mid_lse.stride(1),
+        softmax_scale * _LOG2E,
+        SEQLEN_Q=max_seqlen_q,
+        GROUP_SIZE=group_size,
+        ROW_BLOCKS=row_blocks,
+        WINDOW_LEFT=window_left,
+        HEAD_DIM=head_dim,
+        BLOCK_N=page_size,
+        IS_FP8=is_fp8,
+        num_warps=1,
+    )
+    gluon_mha_decode_paged_reduce_gfx1250[(total_rows, num_q_heads)](
+        mid_o,
+        mid_lse,
+        output,
+        num_splits,
+        mid_o.stride(0),
+        mid_o.stride(1),
+        mid_o.stride(2),
+        mid_lse.stride(0),
+        mid_lse.stride(1),
+        output.stride(0),
+        output.stride(1),
+        HEAD_DIM=head_dim,
+        BLOCK_S=_REDUCE_BLOCK_S,
+        num_warps=_REDUCE_WARPS,
+    )
+    return output

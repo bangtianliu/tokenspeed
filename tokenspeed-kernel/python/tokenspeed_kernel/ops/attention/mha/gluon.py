@@ -54,6 +54,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.decode import (
         launch_gluon_mha_decode_gfx1250 as _decode_gfx1250_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
+        launch_gluon_mha_decode_paged_gfx1250 as _decode_paged_gfx1250_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.prefill import (
         launch_gluon_mha_prefill_gfx1250 as _prefill_gfx1250_impl,
     )
@@ -187,6 +190,80 @@ if current_platform().is_amd:
     )
     def gluon_mha_decode_gfx1250(*args, enable_pdl: bool = False, **kwargs):
         return _decode_gfx1250_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "mha_decode_with_kvcache",
+        name="gluon_mha_decode_paged_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures(
+            ("q", "k_cache", "v_cache"),
+            "dense",
+            {
+                torch.float16,
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+            },
+        ),
+        # Above gluon_mha_decode_gfx1250: runtime lengths and split counts,
+        # sliding windows and causal verify rows, and faster at every length
+        # measured.
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            "head_dim": frozenset({64, 128}),
+            "page_size": frozenset({64}),
+            "window_sink": frozenset({False}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({False}),
+            "sinks": frozenset({False}),
+            "sliding_window": frozenset({False, True}),
+        },
+    )
+    def gluon_mha_decode_paged_gfx1250(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        max_seqlen_k: int,
+        max_seqlen_q: int,
+        window_left: int,
+        logit_cap: float,
+        sinks: torch.Tensor | None,
+        return_lse: bool,
+        softmax_scale: float | None,
+        q_scale: torch.Tensor | None,
+        k_scale: torch.Tensor | None,
+        v_scale: torch.Tensor | None,
+        enable_pdl: bool = False,
+    ) -> torch.Tensor:
+        del enable_pdl  # no programmatic dependent launch on AMD
+        if logit_cap != 0.0 or sinks is not None or return_lse:
+            raise ValueError(
+                "gluon_mha_decode_paged_gfx1250 takes no logit cap, sinks or LSE"
+            )
+        if q_scale is not None or k_scale is not None or v_scale is not None:
+            raise ValueError(
+                "gluon_mha_decode_paged_gfx1250 takes unit-scale FP8, not block "
+                "scales"
+            )
+        return _decode_paged_gfx1250_impl(
+            q,
+            k_cache,
+            v_cache,
+            page_table,
+            cache_seqlens,
+            max_seqlen_k,
+            max_seqlen_q,
+            window_left,
+            softmax_scale,
+        )
 
     @register_kernel(
         "attention",
