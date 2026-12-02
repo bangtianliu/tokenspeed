@@ -168,6 +168,9 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
         MuseLamportBoundary,
     )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.route_scatter import (
+        MuseLamportRouteScatter,
+    )
 
     from tokenspeed.runtime.layers.attention.backends.base import DecodeKVView
 
@@ -1898,6 +1901,9 @@ class MuseSparkMoE(nn.Module):
         # Decode-sized batches route in the top-k kernel; each token count keeps its own GEMM workspace.
         self.prepared_routing: dict[int, PreparedNvfp4Routing] = {}
         self.iris_state: MuseIrisState | None = None
+        # gfx1250's one-launch route reduction and routed sum; bound by
+        # MuseSparkForConditionalGeneration._prepare_lamport_boundary.
+        self.route_scatter: MuseLamportRouteScatter | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
             if mapping.attn.tp_size > 1 and current_platform().is_nvidia
@@ -1958,6 +1964,29 @@ class MuseSparkMoE(nn.Module):
                 # instead of all-reducing every route.
                 return iris.reduce_scatter_routed_rmsnorm_sum_all_gather(
                     routes.reshape(num_tokens * self.topk, width),
+                    num_tokens,
+                    route_weights,
+                    norm.weight,
+                    norm.eps,
+                    norm.weight_offset,
+                )
+            if (
+                not owned_rows
+                and self.route_scatter is not None
+                and self.route_scatter.can_run(
+                    flat_routes := routes.reshape(-1, routes.shape[-1]),
+                    route_map,
+                    num_tokens,
+                    route_weights,
+                    norm.weight,
+                )
+            ):
+                # gfx1250: complete each row's routes on its owner and hand
+                # back the 8x narrower sums, instead of the route gather, the
+                # route all-reduce and the routed sum.
+                return self.route_scatter(
+                    flat_routes,
+                    route_map,
                     num_tokens,
                     route_weights,
                     norm.weight,
@@ -3295,6 +3324,18 @@ class MuseSparkModel(BaseTransformerModel):
                     MUSE_BOUNDARY_MAX_ROWS, mapping.attn.tp_size
                 ),
             )
+            if _route_scatter_applies(mapping, config):
+                from tokenspeed_kernel.ops.communication._iris.muse_spark.route_scatter import (
+                    MUSE_ROUTE_SCATTER_MAX_ROWS,
+                    MuseLamportRouteScatter,
+                )
+
+                reserve_iris_heap(
+                    "muse_spark_lamport_route_scatter",
+                    MuseLamportRouteScatter.heap_bytes(
+                        MUSE_ROUTE_SCATTER_MAX_ROWS, mapping.attn.tp_size
+                    ),
+                )
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
             if mapping.attn.tp_size > 1 and current_platform().is_nvidia
@@ -3848,6 +3889,25 @@ def _iris_unprepared(mapping: Mapping, backend, group) -> str | None:
     return None
 
 
+def _route_scatter_applies(mapping: Mapping, config: MuseSparkConfig) -> bool:
+    """Whether gfx1250 completes the MoE routes and their routed sum in one
+    Lamport launch: expert TP over the attention group, EP1, Muse's routes."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.route_scatter import (
+        MUSE_ROUTE_SCATTER_TOPK,
+        MUSE_ROUTE_SCATTER_WIDTH,
+        MuseLamportRouteScatter,
+    )
+
+    return (
+        _lamport_boundary_applies(mapping)
+        and mapping.moe.ep_size == 1
+        and mapping.moe.tp_size == mapping.attn.tp_size
+        and MuseLamportRouteScatter.supported(mapping.moe.tp_size)
+        and config.moe_hidden_size == MUSE_ROUTE_SCATTER_WIDTH
+        and config.num_experts_per_tok == MUSE_ROUTE_SCATTER_TOPK
+    )
+
+
 class MuseSparkForConditionalGeneration(BaseCausalLM):
     """Muse Spark conditional generation model with shared vision and audio towers."""
 
@@ -3866,7 +3926,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         )
 
     def _prepare_lamport_boundary(self, backend, group, max_num_tokens: int) -> None:
-        """Bind gfx1250's attention boundary push to every layer."""
+        """Bind gfx1250's attention boundary push to every layer, and its MoE
+        route scatter to every MoE where it applies."""
         from tokenspeed_kernel.ops.communication._iris.muse_spark import (
             prepare_muse_lamport_boundary,
         )
@@ -3897,6 +3958,35 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         )
         for layer in self.model.layers:
             layer.lamport_boundary = boundary
+        if not _route_scatter_applies(self.mapping, self.config):
+            return
+        from tokenspeed_kernel.ops.communication._iris.muse_spark import (
+            prepare_muse_lamport_route_scatter,
+        )
+        from tokenspeed_kernel.ops.communication._iris.muse_spark.route_scatter import (
+            MUSE_ROUTE_SCATTER_MAX_ROWS,
+            MUSE_ROUTE_SCATTER_WIDTH,
+        )
+
+        route_scatter = prepare_muse_lamport_route_scatter(
+            backend.iris.state(group, torch.bfloat16),
+            min(max_num_tokens, MUSE_ROUTE_SCATTER_MAX_ROWS),
+        )
+        moe_layers = [layer.mlp for layer in self.model.layers]
+        norm = moe_layers[0].post_expert_norm
+        # Every MoE layer shares the routed norm's eps and center.
+        route_scatter.warmup(
+            torch.empty(
+                (1, MUSE_ROUTE_SCATTER_WIDTH),
+                dtype=torch.bfloat16,
+                device=torch.device(f"cuda:{torch.cuda.current_device()}"),
+            ),
+            norm.weight,
+            norm.eps,
+            norm.weight_offset,
+        )
+        for moe in moe_layers:
+            moe.route_scatter = route_scatter
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare and bind Muse's TP4/TP8 state before cache sizing and capture."""

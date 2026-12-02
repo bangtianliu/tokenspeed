@@ -100,6 +100,27 @@ result mailbox, about 43 KB of symmetric memory per row of capacity against
 14 KB for HT: at 8192 rows the SM107 workspace holds 352 MB per rank, against
 117 MB for HT plus 44 MB for BT's 1024 rows elsewhere.
 
+### gfx1250 Muse expert-TP routes
+
+`MuseLamportRouteScatter` (`_iris/muse_spark/route_scatter.py`, gfx1250, 4
+or 8 ranks) replaces Muse Spark's route gather, the all-reduce of
+the partial routes (rows x 8 x 4096 BF16) and the routed RMSNorm sum with one
+Iris Lamport launch, for up to 64 rows. Up to 16 rows every rank pushes its
+routes to every peer and finishes every row itself (one hop); larger batches
+push each row's routes to its owner (`row % world_size`), which returns the 8x
+narrower sum (two hops, a quarter of the bytes). Each route is summed in FP32
+rank order and rounded to BF16, as the all-reduce does, so the result differs
+from the unfused path only in the order of the FP32 top-k sum; every rank
+returns the same bits. TP4 graph replay on MI455X, us:
+
+| rows | fused | gather + Iris all-reduce + routed norm |
+|-----:|------:|---------------------------------------:|
+| 1    | 11.9  | 13.5 |
+| 8    | 13.4  | 15.6 |
+| 16   | 14.4  | 19.6 |
+| 32   | 17.4  | 47.6 |
+| 64   | 21.0  | 56.0 |
+
 ## Paged-row all-gather
 
 `cute_dsl_paged_row_all_gather` (SM100 and SM103: GB200, GB300) all-gathers

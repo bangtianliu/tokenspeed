@@ -71,6 +71,9 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
     iris_columns_lamport_allgather_muse_moetail,
     iris_fused_gemv_lamport_allgather_muse_moetail,
 )
+from tokenspeed_kernel.ops.communication._iris.muse_spark.route_scatter import (
+    MuseLamportRouteScatter,
+)
 from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
     iris_fused_lamport_allreduce_routed_rmsnorm_sum,
     iris_fused_lamport_column_routed_rmsnorm_sum,
@@ -2570,6 +2573,20 @@ def prepare_muse_lamport_boundary(
     boundary = MuseLamportBoundary(all_reduce.peers, max_rows)
     all_reduce.peers.finish_prepare()
     return boundary
+
+
+def prepare_muse_lamport_route_scatter(
+    all_reduce: IrisAllReduce, max_rows: int
+) -> MuseLamportRouteScatter:
+    """Prepare the MoE route scatter's Lamport mailboxes on ``all_reduce``'s
+    heap, for a device whose other Muse fusions are not prepared (gfx1250).
+
+    The mailboxes must have been reserved (``MuseLamportRouteScatter.heap_bytes``)
+    before the heap existed. Every rank of the group calls it.
+    """
+    route_scatter = MuseLamportRouteScatter(all_reduce.peers, max_rows)
+    all_reduce.peers.finish_prepare()
+    return route_scatter
 
 
 def prepare_muse_communication(
