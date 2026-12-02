@@ -364,7 +364,7 @@ transposes the router weight once to `[N, K]`.
   matrix. Any `N` and `K` (tails are masked); `max(1024, N) * K < 2^31`.
 - `M <= 1024` runs the kernel; larger batches take `torch.addmm` with
   `multiplier` as alpha.
-- The K splits (up to 16, at least 512 values each) and the 64-value chunks
+- The K splits (up to 32, at least 256 values each) and the 64-value chunks
   depend only on `K`, so a row's logits are bitwise the same in every batch
   of up to 1024 rows, and repeat calls are bitwise stable.
 - One binary per (shape, multiplier, row-tile bucket): up to 16 rows, up to
@@ -375,23 +375,21 @@ transposes the router weight once to `[N, K]`.
 
 Program `pid` takes output tile `pid % tiles` (`BLOCK_M` rows, 16 outputs per
 wave) and K split `pid // tiles`, and runs `V_WMMA_F32_16X16X4_F32` over the
-split in 64-value chunks, all chunks' loads issued up front. At decode sizes
-one wave per program loads straight into the WMMA operand layouts; larger
-batches use two waves and load 16 bytes per lane along K, then convert. Each
-program stores its partial with `.cg` (device scope, since a tile's programs
-can run on different XCDs), waits for its stores, and bumps the tile's
-arrival counter with an acquiring atomic; the last to arrive sums the
-partials in split order, scales, writes the tile and rezeroes the counter.
-Its partial loads are ordinary `.cg` loads, ordered by that acquire, so all
-of them issue at once (volatile loads went one at a time and took 9.8 us
-at decode sizes).
+split in 64-value chunks. Up to 16 rows (`gluon_fp32_router_gemv_tdm_gfx1250`),
+the tensor data mover streams the row and weight chunks into a four-deep LDS
+ring: per-lane loads leave one wave per CU waiting on latency. Larger
+batches (`gluon_fp32_router_gemv_gfx1250`) issue all chunks' loads up front,
+16 bytes per lane along K, then convert. Both store FP32 partials, and
+`gluon_fp32_router_gemv_reduce_gfx1250` sums each tile's partials in split
+order, scales and writes it. At 32 splits this second launch beats a
+last-arrival reduce inside the GEMM at every size (4.95 against 6.4 us at 17
+rows, 30.7 against 78.8 at 1024).
 
-Measured on MI455X (HIP-graph replay over 64 weight copies, 8192 x 256 Muse
-Spark router), against hipBLASLt FP32 `addmm`: 1 or 8 rows 6.0 us (93 us),
-104 rows 10.7 us (95 us), 400 rows 25 us (102 us), 1024 rows 36 us (115 us).
-With cold caches (the kernel benchmark suite's Muse Spark router cases):
-24-200 rows 19-22 us, 400 rows 33 us, 1024 rows 52 us, where hipBLASLt takes
-about 208 us.
+Measured on MI455X (HIP-graph replay over 16 weight copies, 8192 x 256 Muse
+Spark router), both launches: 1 to 16 rows 3.5 us, 64 rows 5.0 us, 160 rows
+7.5 us, 512 rows 20.4 us, 1024 rows 30.9 us, against hipBLASLt FP32 `addmm`'s
+93-115 us and the earlier one-launch 16-split kernel's 5.0-5.7, 11.3, 29.7
+and 35.7 us.
 
 ### gfx950 FP32 router with a decode GEMM
 

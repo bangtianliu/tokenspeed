@@ -1662,9 +1662,6 @@ if platform.is_cdna5:
 
 if platform.is_cdna5:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
-        gluon_fp32_router_gemv_num_counters_gfx1250 as _fp32_router_gemv_gfx1250_counters,
-    )
-    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
         launch_gluon_fp32_router_gemv_gfx1250 as _fp32_router_gemv_gfx1250_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
@@ -1700,25 +1697,12 @@ if platform.is_cdna5:
         enable_pdl: bool,
     ) -> torch.Tensor:
         """Dispatch FP32 router projections to the gfx1250 split-K WMMA GEMM."""
-        # PDL is NVIDIA-only. The caller's counters are sized for the portable
-        # kernel's column blocks; the split-K GEMM counts arrivals per tile.
+        # PDL is NVIDIA-only. The caller's counters serve the portable
+        # kernel's last-arrival reduce; the split-K GEMM reduces in a second
+        # launch and needs none.
         del enable_pdl, counters
-        tile_counters = zeroed_state(
-            max(
-                1,
-                _fp32_router_gemv_gfx1250_counters(
-                    x.shape[0], weight.shape[0], x.shape[1]
-                ),
-            ),
-            dtype=torch.int32,
-            device=x.device,
-        )
         return _fp32_router_gemv_gfx1250_impl(
-            x,
-            weight,
-            multiplier,
-            tile_counters,
-            warm_variants=is_warming_up(),
+            x, weight, multiplier, warm_variants=is_warming_up()
         )
 
 

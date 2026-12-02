@@ -38,7 +38,8 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (  # noqa: E402
     MAX_ROWS,
     gluon_fp32_router_gemv_gfx1250,
-    gluon_fp32_router_gemv_num_counters_gfx1250,
+    gluon_fp32_router_gemv_reduce_gfx1250,
+    gluon_fp32_router_gemv_tdm_gfx1250,
     launch_gluon_fp32_router_gemv_gfx1250,
     transpose_fp32_router_weight_gfx1250,
 )
@@ -56,14 +57,16 @@ def _problem(rows: int, hidden: int, columns: int, seed: int):
     return x, weight
 
 
-def _counters(rows: int, columns: int, hidden: int) -> torch.Tensor:
-    numel = gluon_fp32_router_gemv_num_counters_gfx1250(rows, columns, hidden)
-    return torch.zeros(max(numel, 1), dtype=torch.int32, device="cuda")
+KERNELS = (
+    gluon_fp32_router_gemv_gfx1250,
+    gluon_fp32_router_gemv_tdm_gfx1250,
+    gluon_fp32_router_gemv_reduce_gfx1250,
+)
 
 
-def _launch(x: torch.Tensor, prepared: torch.Tensor, counters: torch.Tensor):
+def _launch(x: torch.Tensor, prepared: torch.Tensor):
     return launch_gluon_fp32_router_gemv_gfx1250(
-        x, prepared, MULTIPLIER, counters, warm_variants=False
+        x, prepared, MULTIPLIER, warm_variants=False
     )
 
 
@@ -82,16 +85,12 @@ def _tolerance(hidden: int) -> float:
 def test_router_matches_fp64_reference(rows: int, hidden: int, columns: int) -> None:
     x, weight = _problem(rows, hidden, columns, 20261202 + rows + hidden + columns)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
-    counters = _counters(rows, columns, hidden)
-    out = _launch(x, prepared, counters)
+    out = _launch(x, prepared)
     expected = (x.double() @ weight.double()) * MULTIPLIER
     torch.testing.assert_close(
         out.double(), expected, rtol=0, atol=_tolerance(hidden) * MULTIPLIER
     )
-    # The last program of every tile rezeroes its counter, so the next call
-    # reuses the buffer and sums the same partials bitwise.
-    assert not counters.any()
-    assert torch.equal(_launch(x, prepared, counters), out)
+    assert torch.equal(_launch(x, prepared), out)
 
 
 def test_logits_do_not_depend_on_the_batch() -> None:
@@ -101,18 +100,16 @@ def test_logits_do_not_depend_on_the_batch() -> None:
     hidden, columns = 8192, 256
     x, weight = _problem(MAX_ROWS, hidden, columns, 7)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
-    full = _launch(x, prepared, _counters(MAX_ROWS, columns, hidden))
+    full = _launch(x, prepared)
     for rows in (1, 5, 16, 17, 300, 512, 513, 1000):
-        part = _launch(
-            x[:rows].contiguous(), prepared, _counters(rows, columns, hidden)
-        )
+        part = _launch(x[:rows].contiguous(), prepared)
         assert torch.equal(part, full[:rows]), rows
 
 
 def test_batches_past_max_rows_take_scaled_matmul() -> None:
     x, weight = _problem(MAX_ROWS + 1, 8192, 256, 11)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
-    out = _launch(x, prepared, _counters(MAX_ROWS + 1, 256, 8192))
+    out = _launch(x, prepared)
     expected = torch.addmm(
         torch.empty_like(out), x, prepared.T, beta=0, alpha=MULTIPLIER
     )
@@ -124,23 +121,21 @@ def test_router_compiles_once_per_row_bucket() -> None:
     x, weight = _problem(MAX_ROWS, hidden, columns, 17)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
     for rows in (1, 17, 513):
-        _launch(x[:rows].contiguous(), prepared, _counters(rows, columns, hidden))
-    with assert_no_triton_compile(gluon_fp32_router_gemv_gfx1250):
+        _launch(x[:rows].contiguous(), prepared)
+    with assert_no_triton_compile(*KERNELS):
         for rows in (2, 3, 9, 16, 40, 104, 160, 400, 512, 600, 1000, MAX_ROWS):
-            _launch(x[:rows].contiguous(), prepared, _counters(rows, columns, hidden))
+            _launch(x[:rows].contiguous(), prepared)
 
 
 def test_warm_variants_compile_every_bucket() -> None:
     hidden, columns = 4096, 128
     x, weight = _problem(4, hidden, columns, 23)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
-    launch_gluon_fp32_router_gemv_gfx1250(
-        x, prepared, MULTIPLIER, _counters(4, columns, hidden), warm_variants=True
-    )
-    with assert_no_triton_compile(gluon_fp32_router_gemv_gfx1250):
+    launch_gluon_fp32_router_gemv_gfx1250(x, prepared, MULTIPLIER, warm_variants=True)
+    with assert_no_triton_compile(*KERNELS):
         for rows in (1, 100, 900):
             xs = torch.randn(rows, hidden, device="cuda")
-            _launch(xs, prepared, _counters(rows, columns, hidden))
+            _launch(xs, prepared)
 
 
 def test_planned_router_selects_gfx1250_and_replays_under_graph_capture() -> None:
