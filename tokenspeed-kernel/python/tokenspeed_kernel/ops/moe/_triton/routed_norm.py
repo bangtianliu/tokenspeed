@@ -242,6 +242,13 @@ ROUTED_SUM_SINGLE_PASS_MAX_BLOCK_CDNA4 = 8192
 # CDNA4, complete routes: one program per token wins from this many tokens.
 ROUTED_SUM_SINGLE_PASS_MIN_TOKENS_CDNA4 = 152
 
+# CDNA5, complete routes wider than this: two launches win below
+# ROUTED_SUM_SINGLE_PASS_MIN_TOKENS_CDNA5 tokens.
+ROUTED_SUM_SINGLE_PASS_MAX_BLOCK_CDNA5 = 4096
+
+# CDNA5, complete 8192-wide routes: one launch ties at 24-48 tokens.
+ROUTED_SUM_SINGLE_PASS_MIN_TOKENS_CDNA5 = 32
+
 # Blackwell, mapped routes: the widest block measured faster in one launch.
 ROUTED_SUM_SINGLE_PASS_MAX_BLOCK_BLACKWELL = 16384
 
@@ -260,6 +267,16 @@ def _routed_sum_single_pass(num_tokens: int, block: int, has_map: bool) -> bool:
         # each program reads all of its token's routes: one launch is slower
         # from 8 to 128 tokens, about even at 136-144 and faster from 152.
         return has_map or num_tokens >= ROUTED_SUM_SINGLE_PASS_MIN_TOKENS_CDNA4
+    if current_platform().is_cdna5 and block <= ROUTED_SUM_SINGLE_PASS_MAX_BLOCK_CDNA4:
+        # MI455X, top-8, graph replay: one launch is never slower with
+        # gathered routes or 4096-wide complete routes (8 tokens 2.8 vs 3.5 us
+        # gathered, 8192 tokens 52 vs 113 us complete), and complete 8192-wide
+        # routes are 0.3 us slower in one launch below 24 tokens.
+        return (
+            has_map
+            or block <= ROUTED_SUM_SINGLE_PASS_MAX_BLOCK_CDNA5
+            or num_tokens >= ROUTED_SUM_SINGLE_PASS_MIN_TOKENS_CDNA5
+        )
     # GB200, top-8 with 1/2-1/8 of the routes on this rank: one launch wins at 65-2048 tokens, widths 4096-16384.
     return (
         has_map
