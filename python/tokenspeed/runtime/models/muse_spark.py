@@ -3190,9 +3190,10 @@ class MuseSparkDecoderLayer(nn.Module):
             None if owned_global_rows is not None else sentinel,
             1,
         )
+        # AMD selects the Triton boundary, which skips the unused FP32 output.
         boundary = (
             post_norm_residual_pre_norm_bf16
-            if current_platform().is_cdna4
+            if current_platform().is_cdna4 or current_platform().is_cdna5
             else post_norm_residual_pre_norm
         )
         # The next layer's QKV, when it runs in FP8, reads the per-row FP8
