@@ -397,14 +397,16 @@ def _route_outputs(
         )
     elif (
         current_platform().is_cdna5
-        and num_tokens <= 16
+        and 4 <= num_tokens <= 16
         and intermediate_size % 128 == 0
         and hidden_size % 128 == 0
     ):
         # MI455X decode, Muse Spark's BF16 expert layers at TP4 (256 experts,
-        # hidden 4096, intermediate 1024, 8 tokens x top-8): wider column
-        # tiles and two to four programs a CU keep more weight in flight,
-        # 170 + 86 us -> 108 + 59 us. Rows and K order are unchanged.
+        # hidden 4096, intermediate 1024, top-8): wider column tiles and two
+        # to four programs a CU keep more weight in flight. Graph replay of
+        # both stages: 8 tokens 267 -> 174 us, 4 tokens 158 -> 123 us; at one
+        # or two tokens the generic tiles stay faster (92 against 107 us).
+        # Rows and K order are unchanged.
         stage1 = _StageTiles(16, 128, 64, 3, 8, 2)
         stage2 = _StageTiles(16, 128, 128, 2, 4, 4)
     else:
