@@ -395,6 +395,18 @@ def _route_outputs(
         stage1, stage2 = _hopper_tiles(
             route_count, num_experts, hidden_size, intermediate_size
         )
+    elif (
+        current_platform().is_cdna5
+        and num_tokens <= 16
+        and intermediate_size % 128 == 0
+        and hidden_size % 128 == 0
+    ):
+        # MI455X decode, Muse Spark's BF16 expert layers at TP4 (256 experts,
+        # hidden 4096, intermediate 1024, 8 tokens x top-8): wider column
+        # tiles and two to four programs a CU keep more weight in flight,
+        # 170 + 86 us -> 108 + 59 us. Rows and K order are unchanged.
+        stage1 = _StageTiles(16, 128, 64, 3, 8, 2)
+        stage2 = _StageTiles(16, 128, 128, 2, 4, 4)
     else:
         if intermediate_size % 128 == 0 and _deep_pipeline(x.device, 16):
             # Cold B300: deep 16-row tiles win up to 32 routes (counted over every rank) per local expert.
