@@ -55,9 +55,13 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
     iris_fused_a2a_transpose_qkvg_norm_rope,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
-    iris_fused_lamport_allreduce_muse_attntail,
     iris_fused_pull_allgather_muse_attntail,
     iris_fused_sliding_attention_twoshot_muse_attntail,
+)
+from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
+    MUSE_BOUNDARY_MAX_ROWS,
+    MUSE_BOUNDARY_WIDTH,
+    MuseLamportBoundary,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.column_split import (
     iris_column_routed_rmsnorm_sum_return,
@@ -101,13 +105,7 @@ if current_platform().is_cdna4:
         sorted_route_capacity,
     )
 
-_MUSE_BOUNDARY_MAX_ROWS = 26
-_MUSE_WEIGHTED_BOUNDARY_MAX_ROWS = 25
-_MUSE_BOUNDARY_WIDTH = 8192
-# Workgroups that push each small-boundary row; one more waits and normalizes.
-_MUSE_BOUNDARY_SENDERS = 8
-# From this many rows, staggering each sender's peer order spreads link load.
-_MUSE_BOUNDARY_ROTATE_MIN_ROWS = 5
+_MUSE_BOUNDARY_WIDTH = MUSE_BOUNDARY_WIDTH
 # Largest row count for the fused routed Lamport when the TP8 Lamport two-shot
 # is prepared; above it, the separate routed norm plus the two-shot is faster.
 _MUSE_ROUTED_LAMPORT_TWO_SHOT_MAX_ROWS = 32
@@ -182,16 +180,14 @@ class MuseIrisState:
         intermediate_gather_max_rows: int,
         int8_payloads: bool,
     ) -> int:
-        rows = min(max_numel // _MUSE_BOUNDARY_WIDTH, _MUSE_BOUNDARY_MAX_ROWS)
+        rows = min(max_numel // _MUSE_BOUNDARY_WIDTH, MUSE_BOUNDARY_MAX_ROWS)
         size = ProducerAllReduce.heap_bytes(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         ) + IrisAllGather.heap_bytes(world_size)
         if enable_lamport:
             size += IrisBroadcast.heap_bytes(max_numel)
         if rows:
-            size += allocation_bytes(
-                (3, world_size, rows, _MUSE_BOUNDARY_WIDTH), torch.bfloat16
-            )
+            size += MuseLamportBoundary.heap_bytes(rows, world_size)
         if max_numel >= _MUSE_ROW_BOUNDARY_MIN_ROWS * _MUSE_BOUNDARY_WIDTH:
             size += allocation_bytes(
                 (_MUSE_ROW_SCATTER_PROGRAMS, world_size), torch.uint32
@@ -328,6 +324,7 @@ class MuseIrisState:
         int8_payloads: bool,
     ):
         self._arch = iris_arch_policy()
+        self._warp_size = triton.runtime.driver.active.get_current_target().warp_size
         self.all_reduce = all_reduce
         self.world_size = all_reduce.world_size
         self.enable_lamport = enable_lamport
@@ -345,34 +342,15 @@ class MuseIrisState:
         peers = all_reduce.peers
         capacity = all_reduce.producer_direct_max_numel
         self.broadcast = IrisBroadcast(peers, capacity) if enable_lamport else None
-        self.boundary_max_rows = min(
-            capacity // _MUSE_BOUNDARY_WIDTH, _MUSE_BOUNDARY_MAX_ROWS
+        boundary_rows = min(capacity // _MUSE_BOUNDARY_WIDTH, MUSE_BOUNDARY_MAX_ROWS)
+        self.boundary = (
+            MuseLamportBoundary(peers, boundary_rows) if boundary_rows else None
         )
         self.row_boundary_supported = (
             capacity >= _MUSE_ROW_BOUNDARY_MIN_ROWS * _MUSE_BOUNDARY_WIDTH
             and all_reduce.producer_pull.scratch.numel()
             >= triton.cdiv(_MUSE_ROW_BOUNDARY_MIN_ROWS, self.world_size)
             * _MUSE_BOUNDARY_WIDTH
-        )
-        # Three rotating Lamport slots per row; 0x8000 (negative zero) marks empty.
-        self.boundary_mailbox = (
-            peers.ctx.empty(
-                (3, self.world_size, self.boundary_max_rows, _MUSE_BOUNDARY_WIDTH),
-                dtype=all_reduce.dtype,
-            )
-            if self.boundary_max_rows
-            else None
-        )
-        if self.boundary_mailbox is not None:
-            self.boundary_mailbox.view(torch.int16).fill_(-32768)
-        self.boundary_epochs = (
-            torch.zeros(
-                (self.boundary_max_rows, _MUSE_BOUNDARY_SENDERS + 1),
-                dtype=torch.int32,
-                device=peers.device,
-            )
-            if self.boundary_max_rows
-            else None
         )
         self.row_scatter_flags = (
             peers.ctx.zeros(
@@ -1398,50 +1376,37 @@ class MuseIrisState:
         pre_weight: torch.Tensor,
     ) -> bool:
         """Check the measured small push or large row-scatter boundary policy."""
-        max_rows = (
-            min(self.boundary_max_rows, _MUSE_WEIGHTED_BOUNDARY_MAX_ROWS)
-            if post_weight is not None
-            else self.boundary_max_rows
-        )
+        if not self.all_reduce.owns_outputs((branch,)):
+            return False
+        if self.boundary is not None and self.boundary.can_run(
+            branch, stream, post_weight, alpha, beta, pre_weight
+        ):
+            return True
         if (
-            branch.ndim != 2
-            or not (
-                0 < branch.shape[0] <= max_rows
-                or (
-                    self.row_boundary_supported
-                    and post_weight is None
-                    and branch.shape[0] >= _MUSE_ROW_BOUNDARY_MIN_ROWS
-                    and triton.cdiv(branch.shape[0], self.world_size)
-                    * _MUSE_BOUNDARY_WIDTH
-                    <= self.all_reduce.producer_pull.scratch.numel()
-                )
-            )
+            not self.row_boundary_supported
+            or post_weight is not None
+            or branch.ndim != 2
+            or branch.shape[0] < _MUSE_ROW_BOUNDARY_MIN_ROWS
+            or triton.cdiv(branch.shape[0], self.world_size) * _MUSE_BOUNDARY_WIDTH
+            > self.all_reduce.producer_pull.scratch.numel()
             or branch.shape[1] != _MUSE_BOUNDARY_WIDTH
             or branch.dtype != torch.bfloat16
-            or not self.all_reduce.owns_outputs((branch,))
             or stream.shape != branch.shape
             or stream.dtype != torch.float32
             or stream.device != branch.device
             or not stream.is_contiguous()
         ):
             return False
-        for value, dtype in (
-            (pre_weight, torch.bfloat16),
-            (alpha, torch.float32),
-            (beta, torch.float32),
-        ):
-            if (
-                value.shape != (_MUSE_BOUNDARY_WIDTH,)
-                or value.dtype != dtype
-                or value.device != branch.device
-                or not value.is_contiguous()
-            ):
-                return False
-        return post_weight is None or (
-            post_weight.shape == (_MUSE_BOUNDARY_WIDTH,)
-            and post_weight.dtype == torch.bfloat16
-            and post_weight.device == branch.device
-            and post_weight.is_contiguous()
+        return all(
+            value.shape == (_MUSE_BOUNDARY_WIDTH,)
+            and value.dtype == dtype
+            and value.device == branch.device
+            and value.is_contiguous()
+            for value, dtype in (
+                (pre_weight, torch.bfloat16),
+                (alpha, torch.float32),
+                (beta, torch.float32),
+            )
         )
 
     def all_reduce_symmetric_boundary(
@@ -1517,27 +1482,19 @@ class MuseIrisState:
                 WAIT_VMEM=self._arch.wait_vmem,
             )
             return out_stream, pre_fp32, pre_bf16
-        out_stream = torch.empty_like(stream)
-        pre_fp32 = torch.empty_like(stream)
-        pre_bf16 = torch.empty_like(branch)
-        self._launch_lamport_boundary(
+        assert self.boundary is not None
+        return self.boundary(
             branch,
             stream,
             post_weight,
             alpha,
             beta,
             pre_weight,
-            out_stream,
-            pre_fp32,
-            pre_bf16,
             post_eps,
             post_weight_offset,
             pre_eps,
             pre_weight_offset,
-            rotate_peers=rows >= _MUSE_BOUNDARY_ROTATE_MIN_ROWS,
-            compile_only=False,
         )
-        return out_stream, pre_fp32, pre_bf16
 
     def warmup_symmetric_boundary(
         self,
@@ -1549,106 +1506,25 @@ class MuseIrisState:
         pre_weight_offset: float,
     ) -> None:
         """Compile the small-boundary Lamport push for each peer order without
-        running it.
-
-        Rows pick the peer order at launch (staggered from
-        ``_MUSE_BOUNDARY_ROTATE_MIN_ROWS`` rows), and startup's warmup and
-        capture may reach only one side, so the first batch on the other side
-        would compile it while peers wait in the exchange.
-        """
+        running it (see ``MuseLamportBoundary.warmup``)."""
         if (
-            not self.boundary_max_rows
+            self.boundary is None
             or self.all_reduce.producer is None
             or self.all_reduce.producer.data is None
         ):
             return
-        device = self.all_reduce.device
         # The serving branch is the producer output view; its storage is part
         # of the specialization, so warm with the same view.
         branch = self.all_reduce.acquire_outputs(((1, _MUSE_BOUNDARY_WIDTH),))[0]
-        stream = torch.empty(branch.shape, dtype=torch.float32, device=device)
-        alpha = torch.empty((_MUSE_BOUNDARY_WIDTH,), dtype=torch.float32, device=device)
-        beta = torch.empty_like(alpha)
-        for rotate_peers in (
-            (False, True)
-            if self.boundary_max_rows >= _MUSE_BOUNDARY_ROTATE_MIN_ROWS
-            else (False,)
-        ):
-            self._launch_lamport_boundary(
-                branch,
-                stream,
-                post_weight,
-                alpha,
-                beta,
-                pre_weight,
-                torch.empty_like(stream),
-                torch.empty_like(stream),
-                torch.empty_like(branch),
-                post_eps,
-                post_weight_offset,
-                pre_eps,
-                pre_weight_offset,
-                rotate_peers=rotate_peers,
-                compile_only=True,
-            )
-
-    def _launch_lamport_boundary(
-        self,
-        branch: torch.Tensor,
-        stream: torch.Tensor,
-        post_weight: torch.Tensor | None,
-        alpha: torch.Tensor,
-        beta: torch.Tensor,
-        pre_weight: torch.Tensor,
-        out_stream: torch.Tensor,
-        pre_fp32: torch.Tensor,
-        pre_bf16: torch.Tensor,
-        post_eps: float,
-        post_weight_offset: float,
-        pre_eps: float,
-        pre_weight_offset: float,
-        *,
-        rotate_peers: bool,
-        compile_only: bool,
-    ) -> None:
-        assert self.boundary_mailbox is not None
-        assert self.boundary_epochs is not None
-        kernel = iris_fused_lamport_allreduce_muse_attntail
-        args = (
+        self.boundary.warmup(
             branch,
-            self.boundary_mailbox,
-            stream,
-            post_weight if post_weight is not None else branch,
-            alpha,
-            beta,
+            post_weight,
             pre_weight,
-            out_stream,
-            pre_fp32,
-            pre_bf16,
-            self.boundary_epochs,
-            self.all_reduce.peers.addresses[: self.world_size],
+            post_eps,
+            post_weight_offset,
+            pre_eps,
+            pre_weight_offset,
         )
-        options = dict(
-            RANK=self.all_reduce.rank_in_group,
-            WORLD_SIZE=self.all_reduce.world_size,
-            WIDTH=branch.shape[1],
-            MAX_ROWS=self.boundary_max_rows,
-            POST_EPS=post_eps,
-            POST_WEIGHT_OFFSET=post_weight_offset,
-            PRE_EPS=pre_eps,
-            PRE_WEIGHT_OFFSET=pre_weight_offset,
-            POST_HAS_WEIGHT=post_weight is not None,
-            SENDERS=_MUSE_BOUNDARY_SENDERS,
-            ROTATE_PEERS=rotate_peers,
-            ELEMENTS_PER_THREAD=8,
-            NUM_WARPS=16,
-            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
-            num_warps=16,
-        )
-        if compile_only:
-            kernel.warmup(*args, grid=(1,), **options)
-        else:
-            kernel[(branch.shape[0], _MUSE_BOUNDARY_SENDERS + 1)](*args, **options)
 
     def _sliding_attention_config(
         self,
@@ -2680,6 +2556,20 @@ class MuseIrisState:
             WAIT_STORES=self._arch.wait_stores,
         )
         return packed, scales
+
+
+def prepare_muse_lamport_boundary(
+    all_reduce: IrisAllReduce, max_rows: int
+) -> MuseLamportBoundary:
+    """Prepare only the attention boundary's Lamport push on ``all_reduce``'s
+    heap, for a device whose other Muse fusions are not prepared (gfx1250).
+
+    Its mailbox must have been reserved (``MuseLamportBoundary.heap_bytes``)
+    before the heap existed. Every rank of the group calls it.
+    """
+    boundary = MuseLamportBoundary(all_reduce.peers, max_rows)
+    all_reduce.peers.finish_prepare()
+    return boundary
 
 
 def prepare_muse_communication(

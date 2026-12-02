@@ -1583,7 +1583,7 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
     torch.manual_seed(11)
     beta = torch.sigmoid(torch.randn(8192, device=device))
     alpha = torch.sqrt(1 - beta.square())
-    row_counts = (1, 4, 5, 8, state.boundary_max_rows)
+    row_counts = (1, 4, 5, 8, state.boundary.max_rows)
     bases = [torch.randn(rows, 8192, device=device) for rows in row_counts]
     streams = [torch.randn_like(base) for base in bases]
 

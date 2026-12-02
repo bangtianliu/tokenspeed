@@ -638,6 +638,20 @@ def _iris_subgroup_any(flags):
     return mask != 0
 
 
+@gluon.jit
+def _iris_subgroup_any_wave32(flags):
+    """``_iris_subgroup_any`` for wave32 targets (gfx1250), whose compare
+    writes a 32-bit lane mask to one scalar register."""
+    mask = gl.inline_asm(
+        "v_cmp_ne_u32_e64 $0, 0, $1",
+        "=s,v,~{memory}",
+        [flags],
+        gl.int32,
+        is_pure=False,
+    )
+    return mask != 0
+
+
 @triton.jit
 def iris_pull_oneshot_staged(
     input_ptr,

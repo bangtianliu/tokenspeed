@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_sanitize_lamport_bf16,
     _iris_sanitize_lamport_bf16x2,
     _iris_subgroup_any,
+    _iris_subgroup_any_wave32,
     _iris_wait_lamport_slots,
     iris_lamport_twoshot_ag_push,
     iris_lamport_twoshot_rs_wait_reduce,
@@ -206,6 +207,7 @@ def _iris_muse_wait_mailbox(
     WORLD_SIZE: gl.constexpr,
     peer_stride,
     WORDS_PER_THREAD: gl.constexpr,
+    WARP_SIZE: gl.constexpr,
 ):
     """Reload peers' packed BF16 rows until no element holds the empty marker.
 
@@ -234,7 +236,10 @@ def _iris_muse_wait_mailbox(
             # exactly when its high half holds the marker.
             missing |= ((words >> 16) == 0x8000).to(gl.int32)
         received = loaded
-        waiting = _iris_subgroup_any(gl.max(missing, 1))
+        if WARP_SIZE == 64:
+            waiting = _iris_subgroup_any(gl.max(missing, 1))
+        else:
+            waiting = _iris_subgroup_any_wave32(gl.max(missing, 1))
     flat = ()
     for delta in gl.static_range(1, WORLD_SIZE):
         flat += (gl.reshape(received[delta - 1], [THREADS * WORDS_PER_THREAD]),)
@@ -266,14 +271,15 @@ def _iris_muse_lamport_reduce_row(
     POST_HAS_WEIGHT: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WARP_SIZE: gl.constexpr,
 ):
     """Wait for a row's peer contributions, then reduce and normalize it."""
     PAIRS: gl.constexpr = WIDTH // 2
     layout: gl.constexpr = gl.BlockedLayout(
-        [ELEMENTS_PER_THREAD], [64], [NUM_WARPS], [0]
+        [ELEMENTS_PER_THREAD], [WARP_SIZE], [NUM_WARPS], [0]
     )
     pairs: gl.constexpr = gl.BlockedLayout(
-        [ELEMENTS_PER_THREAD // 2], [64], [NUM_WARPS], [0]
+        [ELEMENTS_PER_THREAD // 2], [WARP_SIZE], [NUM_WARPS], [0]
     )
     pair = gl.arange(0, PAIRS, layout=pairs)
     local = _iris_sanitize_lamport_bf16x2(
@@ -293,6 +299,7 @@ def _iris_muse_lamport_reduce_row(
         WORLD_SIZE,
         MAX_ROWS * PAIRS,
         ELEMENTS_PER_THREAD // 2,
+        WARP_SIZE,
     )
     # Widening BF16 to FP32 places its bits in the high half of the word.
     for peer in gl.static_range(0, WORLD_SIZE):
@@ -348,6 +355,7 @@ def _iris_muse_lamport_send_chunk(
     SENDERS: gl.constexpr,
     ROTATE_PEERS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WARP_SIZE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """Push one column chunk of a row and clear its previously consumed slot."""
@@ -355,11 +363,11 @@ def _iris_muse_lamport_send_chunk(
     PEER_STRIDE: gl.constexpr = MAX_ROWS * PAIRS
     gl.static_assert(PAIRS % SENDERS == 0)
     CHUNK: gl.constexpr = PAIRS // SENDERS
-    THREADS: gl.constexpr = 64 * NUM_WARPS
+    THREADS: gl.constexpr = WARP_SIZE * NUM_WARPS
     # Chunks smaller than the workgroup leave the remaining threads idle.
     WORDS: gl.constexpr = max(CHUNK // THREADS, 1)
     gl.static_assert(CHUNK % (WORDS * THREADS) == 0 or CHUNK < THREADS)
-    layout: gl.constexpr = gl.BlockedLayout([WORDS], [64], [NUM_WARPS], [0])
+    layout: gl.constexpr = gl.BlockedLayout([WORDS], [WARP_SIZE], [NUM_WARPS], [0])
     index = gl.arange(0, WORDS * THREADS, layout=layout)
     valid = index < CHUNK
     pair = chunk * CHUNK + index
@@ -434,6 +442,7 @@ def iris_fused_lamport_allreduce_muse_attntail(
     ROTATE_PEERS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WARP_SIZE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """All-reduce TP4/TP8 attention rows, then apply Muse's residual update and norms.
@@ -481,6 +490,7 @@ def iris_fused_lamport_allreduce_muse_attntail(
             POST_HAS_WEIGHT,
             ELEMENTS_PER_THREAD,
             NUM_WARPS,
+            WARP_SIZE,
         )
     else:
         _iris_muse_lamport_send_chunk(
@@ -498,6 +508,7 @@ def iris_fused_lamport_allreduce_muse_attntail(
             SENDERS,
             ROTATE_PEERS,
             NUM_WARPS,
+            WARP_SIZE,
             PEER_SIGNAL_STORE_CACHE,
         )
     # A wave that loads the stage after this store would push into the next

@@ -165,6 +165,9 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
+        MuseLamportBoundary,
+    )
 
     from tokenspeed.runtime.layers.attention.backends.base import DecodeKVView
 
@@ -2857,6 +2860,8 @@ class MuseSparkDecoderLayer(nn.Module):
             config.hidden_size, self.residual_gate_temperature
         )
         self.iris_state: MuseIrisState | None = None
+        # gfx1250's attention boundary push (MuseIrisState holds it on gfx950).
+        self.lamport_boundary: MuseLamportBoundary | None = None
 
     def _sliding_attention_tail(
         self,
@@ -3033,26 +3038,31 @@ class MuseSparkDecoderLayer(nn.Module):
                 pre_norm = self.pre_feedforward_layernorm
                 post_norm = self.post_attention_layernorm
                 alpha, beta = self.post_attention_residual_gate._gate_coefficients()
-                if iris is not None and iris.can_all_reduce_symmetric_boundary(
+                boundary_args = (
                     attention_output,
                     hidden_states,
                     post_norm.weight,
                     alpha,
                     beta,
                     pre_norm.weight,
+                )
+                norm_args = (
+                    post_norm.eps,
+                    post_norm.weight_offset,
+                    pre_norm.eps,
+                    pre_norm.weight_offset,
+                )
+                if iris is not None and iris.can_all_reduce_symmetric_boundary(
+                    *boundary_args
                 ):
                     fused = iris.all_reduce_symmetric_boundary(
-                        attention_output,
-                        hidden_states,
-                        post_norm.weight,
-                        alpha,
-                        beta,
-                        pre_norm.weight,
-                        post_norm.eps,
-                        post_norm.weight_offset,
-                        pre_norm.eps,
-                        pre_norm.weight_offset,
+                        *boundary_args, *norm_args
                     )
+                elif (
+                    self.lamport_boundary is not None
+                    and self.lamport_boundary.can_run(*boundary_args)
+                ):
+                    fused = self.lamport_boundary(*boundary_args, *norm_args)
         if fused is not None:
             hidden_states, router_input, mlp_input = fused
         else:
@@ -3269,6 +3279,21 @@ class MuseSparkModel(BaseTransformerModel):
             weight_offset=OUTPUT_GAIN_OFFSET,
         )
         self.iris_state: MuseIrisState | None = None
+        if _lamport_boundary_applies(mapping):
+            # Muse's other Iris fusions are gfx950-only; gfx1250 prepares only
+            # the attention boundary's mailbox, reserved before the heap exists.
+            from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
+                MUSE_BOUNDARY_MAX_ROWS,
+                MuseLamportBoundary,
+            )
+            from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+
+            reserve_iris_heap(
+                "muse_spark_lamport_boundary",
+                MuseLamportBoundary.heap_bytes(
+                    MUSE_BOUNDARY_MAX_ROWS, mapping.attn.tp_size
+                ),
+            )
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
             if mapping.attn.tp_size > 1 and current_platform().is_nvidia
@@ -3788,6 +3813,22 @@ def shard_expert_projection(
     return loaded_weight.narrow(dim, tp_rank * width, width)
 
 
+def _lamport_boundary_applies(mapping: Mapping) -> bool:
+    """Whether gfx1250 runs the attention boundary as one Lamport push launch.
+
+    gfx950 runs the same kernel inside Muse's Iris state (_iris_unprepared).
+    """
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
+        MuseLamportBoundary,
+    )
+
+    return (
+        current_platform().is_cdna5
+        and MuseLamportBoundary.supported(mapping.attn.tp_size)
+        and mapping.pp_size == 1
+    )
+
+
 def _iris_unprepared(mapping: Mapping, backend, group) -> str | None:
     """Why Muse's Iris collectives cannot be prepared for ``group`` on
     ``backend``, or None when they can."""
@@ -3822,6 +3863,39 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             and not self.model._can_use_owned_rows(rows, ctx)
             and state.stores_taps(rows, ctx)
         )
+
+    def _prepare_lamport_boundary(self, backend, group, max_num_tokens: int) -> None:
+        """Bind gfx1250's attention boundary push to every layer."""
+        from tokenspeed_kernel.ops.communication._iris.muse_spark import (
+            prepare_muse_lamport_boundary,
+        )
+        from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
+            MUSE_BOUNDARY_MAX_ROWS,
+        )
+
+        boundary = prepare_muse_lamport_boundary(
+            backend.iris.state(group, torch.bfloat16),
+            min(max_num_tokens, MUSE_BOUNDARY_MAX_ROWS),
+        )
+        post_norm = self.model.layers[0].post_attention_layernorm
+        pre_norm = self.model.layers[0].pre_feedforward_layernorm
+        # Startup may reach only one of the push's peer orders; every layer
+        # shares the boundary's norms' eps and center.
+        boundary.warmup(
+            torch.empty(
+                (1, self.config.hidden_size),
+                dtype=torch.bfloat16,
+                device=torch.device(f"cuda:{torch.cuda.current_device()}"),
+            ),
+            post_norm.weight,
+            pre_norm.weight,
+            post_norm.eps,
+            post_norm.weight_offset,
+            pre_norm.eps,
+            pre_norm.weight_offset,
+        )
+        for layer in self.model.layers:
+            layer.lamport_boundary = boundary
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare and bind Muse's TP4/TP8 state before cache sizing and capture."""
@@ -3869,6 +3943,10 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             # copy; free it before the KV cache is sized.
             for layer in self.model.layers:
                 layer.mlp.down_columns = None
+            if _lamport_boundary_applies(
+                mapping
+            ) and backend.prepare_all_reduce_runtime(group, torch.bfloat16):
+                self._prepare_lamport_boundary(backend, group, max_num_tokens)
             return False
         from tokenspeed_kernel.ops.communication._iris.muse_spark import (
             prepare_muse_communication,
