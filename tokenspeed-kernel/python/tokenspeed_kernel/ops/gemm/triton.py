@@ -37,7 +37,12 @@ from tokenspeed_kernel.ops.gemm._triton.gemv import (
     triton_rowcta_gemm_fp32,
     triton_rowcta_gemv,
 )
+from tokenspeed_kernel.ops.gemm._triton.gemv_a16w8 import (
+    A16W8_MAX_M,
+    triton_gemv_a16w8,
+)
 from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4
+from tokenspeed_kernel.ops.gemm.native import MV_FP8_WEIGHT_SIGNATURES
 from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, Platform
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -550,3 +555,20 @@ register_kernel(
     },
     priority=Priority.SPECIALIZED,
 )(grouped_bf16_projection_rowcta)
+
+
+# Weight-only FP8 decode projections (DFlash drafts with fp8_weight_only)
+# where no vendor GEMV is registered, such as gfx1250: reads the E4M3 weight
+# once instead of the reference's FP32 upcast. MI455X, 8 rows: 8192 x 8192
+# 13.6 us, 28672 x 8192 31 us against 0.55 and 1.9 ms for the reference.
+# Tuned and measured on AMD only.
+register_kernel(
+    "gemm",
+    "mv_fp8_weight",
+    name="triton_gemv_a16w8",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd"})),
+    signatures=MV_FP8_WEIGHT_SIGNATURES,
+    traits={"m": frozenset(range(1, A16W8_MAX_M + 1))},
+    priority=Priority.PERFORMANT,
+)(triton_gemv_a16w8)

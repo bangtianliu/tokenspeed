@@ -117,6 +117,11 @@ load. Activations stay 16-bit, so the only roundings past the weight's are
 the FP32 sums' and the output's. The `("gemm", "mv_fp8_weight")` operation
 takes up to `MV_FP8_WEIGHT_MAX_M` rows a launch, larger calls run in chunks of
 that many, and the Torch reference upcasts the weight a chunk at a time.
+Where no vendor GEMV is registered (AMD other than gfx950),
+`triton_gemv_a16w8` reads the E4M3 weight once and converts it in registers
+for the 16-bit dot. Narrow outputs split K across programs; the last program
+to arrive at a column tile sums the FP32 partials in split order, so the
+result does not depend on arrival order.
 
 `mv_weightless_rmsnorm_gated_sigmoid` normalizes, gates and projects one row
 through the `("gemm", "mv_weightless_rmsnorm_gated_sigmoid")` operation. A
