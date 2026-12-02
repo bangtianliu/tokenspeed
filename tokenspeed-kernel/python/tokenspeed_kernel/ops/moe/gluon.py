@@ -876,10 +876,14 @@ if platform.is_amd:
         "apply",
         name="gluon_bf16_routes_moe_apply",
         solution="gluon",
+        # Above gfx950 (gfx1201, gfx1250) no Gluon route kernel is registered
+        # yet, so the facade selects the portable Triton routes. Registering
+        # this apply there keeps layers that defer their finalize selectable
+        # under --moe-backend gluon (Muse Spark's BF16 first and last layers).
         capability=CapabilityRequirement(
             vendors=frozenset({"amd"}),
             min_arch_version=ArchVersion(9, 5),
-            max_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(12, 5),
         ),
         signatures=format_signatures("x", "dense", {torch.bfloat16}),
         traits={

@@ -77,9 +77,7 @@ def _module(raw: dict[str, torch.Tensor]) -> torch.nn.Module:
         ("w2_weight", "w2_weight"),
         ("w2_weight_scale", "w2_scale"),
     ):
-        setattr(
-            module, name, torch.nn.Parameter(raw[key].clone(), requires_grad=False)
-        )
+        setattr(module, name, torch.nn.Parameter(raw[key].clone(), requires_grad=False))
     return module
 
 
