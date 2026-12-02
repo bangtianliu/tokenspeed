@@ -129,6 +129,56 @@ interval.
 `--prefill-decode-interval` needs a `tokenspeed-scheduler` release that
 includes the prefill/decode interval. With an older scheduler, leave it at 0.
 
+### gfx1250 MXFP4
+
+On four gfx1250 GPUs, attention TP4 with MoE TP4 and EP1 holds the same
+[AMD Quark MXFP4](https://huggingface.co/amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4)
+checkpoint: each GPU keeps all 256 experts, split over their intermediate
+dimension. The launch below adds the DFlash2 draft and an FP8 KV cache, as on
+MI355X:
+
+```bash
+NCCL_GRAPH_REGISTER=0 ts serve \
+    --model amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+    --served-model-name muse-spark \
+    --tp 4 \
+    --moe-tp-size 4 \
+    --ep-size 1 \
+    --dtype bfloat16 \
+    --quantization mxfp4 \
+    --moe-backend gluon \
+    --kv-cache-dtype fp8_e4m3 \
+    --max-model-len 32768 \
+    --max-num-seqs 8 \
+    --max-prefill-tokens 8192 \
+    --chunked-prefill-size 8192 \
+    --cudagraph-capture-sizes 1 2 3 4 5 6 8 \
+    --max-cudagraph-capture-size 8 \
+    --disable-prefill-graph \
+    --gpu-memory-utilization 0.85 \
+    --sampling-backend triton \
+    --disable-kvstore \
+    --kvstore-ratio 0.0 \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+    --speculative-draft-model-quantization fp8_weight_only \
+    --speculative-num-steps 7 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 8 \
+    --enable-speculative-sampling \
+    --host 127.0.0.1 \
+    --port 8000
+```
+
+`NCCL_GRAPH_REGISTER=0` is required with decode CUDA graphs. Otherwise RCCL's
+user-buffer registration fails while capturing the all-gather of the
+vocabulary-sharded logits (`hipErrorInvalidValue` during startup). TokenSpeed
+does not set it itself.
+
+The FP8 KV cache uses unit scales: a per-tensor scaled FP8 cache has no gfx1250
+kernel yet. Drop the five `--speculative-*` flags and
+`--enable-speculative-sampling` to serve without the draft.
+
 ### Blackwell NVFP4
 
 The NVFP4 checkpoint quantizes the experts of all but the first and last
