@@ -322,11 +322,17 @@ def gluon_mha_decode_paged_gfx1250(
 
     has_keys = l_i > 0.0
     l_safe = gl.where(has_keys, l_i, 1.0)
-    out = acc / l_safe[:, None]
+    # One reciprocal a row: a per-element division sinks into each masked
+    # store's branch (32 branches a wave).
+    out = acc * (1.0 / l_safe)[:, None]
     lse = gl.where(has_keys, m_i + gl.log2(l_safe), float("-inf"))
 
     cols = gl.arange(0, HEAD_DIM, layout=col_layout)
     mid_rows = token * stride_mid_ot + head.to(gl.int64) * stride_mid_oh
+    # The launcher's partials are contiguous with HEAD_DIM innermost, so each
+    # row starts HEAD_DIM-aligned: with the strides unspecialized, saying so
+    # keeps the stores vectorized (one masked branch per element otherwise).
+    mid_rows = gl.multiple_of(mid_rows, HEAD_DIM)
     gl.store(
         mid_o_ptr + mid_rows[:, None] + split * stride_mid_os + cols[None, :],
         out,
