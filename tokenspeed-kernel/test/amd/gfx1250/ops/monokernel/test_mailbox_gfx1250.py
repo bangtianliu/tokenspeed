@@ -345,7 +345,8 @@ if is_cdna5():
         (line,) = stuck.decode(t, lambda layer: [plan] if layer == 3 else [])
         assert (
             # Pair 37 is lane 5 of wave 1 on wave32.
-            "rank 3 CTA 1 wave 1: stage s waited for region want row 1 pair 37" in line
+            "rank 3 CTA 1 wave 1: stage s waited for region want row 1 pair 37"
+            in line
         )
         assert "step 4 layer 3" in line and "step 5 layer 3" in line
 

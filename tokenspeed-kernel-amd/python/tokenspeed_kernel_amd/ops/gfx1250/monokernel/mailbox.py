@@ -76,9 +76,9 @@ from __future__ import annotations
 from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import LAYER_SLOTS as _SLOTS
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import POLL_TIMEOUT_MANTISSA
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import trace
 
 LAYER_SLOTS = gl.constexpr(_SLOTS)  # the device copy of plan.LAYER_SLOTS
 # int64 words of a wave's stuck-poll record: expected tag, observed pair, stale
@@ -342,7 +342,9 @@ def _flag_stuck_asm(outputs, inputs):
     ptrs, failed, (tag,), (start,), (now,), (rec,), (slot,) = inputs
     # Reload once after timeout: atomic_poll returns only success bits.
     lines = [f"s_mov_b64 {saved_exec}, exec"]
-    lines += [f"global_load_b64 {p}, {a}, off scope:SCOPE_SYS" for p, a in zip(pairs, ptrs)]
+    lines += [
+        f"global_load_b64 {p}, {a}, off scope:SCOPE_SYS" for p, a in zip(pairs, ptrs)
+    ]
     lines += ["s_wait_loadcnt 0x0"]
     lines += _stuck_record(
         pairs, ptrs, tmp, lane, mask, tag, start, now, rec, slot, failed

@@ -60,8 +60,8 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
 
 N = gl.constexpr(8192)  # values each rank contributes
 SLICE = gl.constexpr(64)  # values per task

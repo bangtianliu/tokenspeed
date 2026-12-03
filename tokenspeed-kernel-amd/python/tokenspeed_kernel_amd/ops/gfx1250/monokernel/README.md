@@ -11,6 +11,7 @@ only what differs on gfx1250.
 | --- | --- |
 | `mailbox.py` | The tagged-pair mailbox: the gfx950 protocol with gfx12 memory instructions and 32-lane waves. |
 | `trace.py` | Per-wave LDS event stamps, read from the gfx12 realtime clock. |
+| `gemv.py` | BF16 decode GEMV: TDM streams row-major weight tiles through an LDS ring, and WMMA multiplies up to 16 rows. |
 
 `plan.py`, `schedule.py` and `stuck.py` don't depend on the architecture.
 Kernels import them from `ops/gfx950/monokernel`.
@@ -38,6 +39,21 @@ Kernels import them from `ops/gfx950/monokernel`.
     `depctr_vm_vsrc(0)`.
 
   Without these waits the stuck-poll record stores went to a stale address.
+
+## GEMV
+
+The gfx950 GEMVs read weights that the host packs in MFMA lane order. On
+gfx1250 the TDM reads `[BN, BK]` tiles of the row-major weight in place, so
+no packed copy is needed.
+
+A stage calls `prefetch` before it polls its inputs, so the first
+`BUFFERS - 1` tiles stream during the wait. It then stores its rows to LDS,
+meets at a barrier, and runs `gemv`.
+
+Measured on one MI455X with cold weights at 8 rows (>1 GiB of rotating
+copies). One task per CU reads at 8.0-8.6 TB/s and 512 tasks at up to
+10 TB/s, on a par with `gemm/fp16/mm.py`. Rings deeper than 4-6 tiles did not
+help.
 
 ## Tests
 

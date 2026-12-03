@@ -42,12 +42,12 @@ if not is_cdna5():
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
     Stage,
     placement,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace  # noqa: E402
 
 K = gl.constexpr(4096)
 TASKS = gl.constexpr(4)
@@ -154,7 +154,11 @@ def test_example_monokernel_computes_each_rows_dot_product(rows, traced):
         out = torch.zeros(rows, device="cuda")
         trace_buf = (
             torch.zeros(
-                plan.grid, int(trace.EVENTS), NUM_WARPS, dtype=torch.int64, device="cuda"
+                plan.grid,
+                int(trace.EVENTS),
+                NUM_WARPS,
+                dtype=torch.int64,
+                device="cuda",
             )
             if traced
             else None
