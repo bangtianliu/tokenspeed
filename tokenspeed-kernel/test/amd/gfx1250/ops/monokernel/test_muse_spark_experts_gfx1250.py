@@ -1,0 +1,256 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Muse Spark MXFP4 experts across the 4 ranks of a gfx1250 TP4 group, on
+the regular path's preprocessed expert weights."""
+
+from __future__ import annotations
+
+import socket
+from datetime import timedelta
+
+import muse_spark_reference as ref
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from utils import is_cdna5
+
+if not is_cdna5():
+    pytest.skip("gfx1250 is required", allow_module_level=True)
+
+from monokernel_testing import fill, payloads  # noqa: E402
+from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+    IrisGroup,
+    get_or_create_context,
+)
+from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+    Plan,
+    launch_tag,
+)
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
+    _swizzle_mxfp4,
+)
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
+    dims,
+    moe_experts,
+)
+
+# 64 experts; random picks come from the first 24, so the rows share many
+# and the slot lanes run several slots. Picks of a set number of distinct
+# experts (_picks) cover up to 16 slots a lane.
+WORLD, POOLED, INTER, EXPERTS, TOP_K = 4, 4096, 1024, 128, 8
+OWNED = POOLED // WORLD
+RANDOM_EXPERTS = 24
+
+
+@gluon.jit
+def experts_kernel(
+    scratch,
+    step,
+    bases,
+    w13,
+    s13,
+    w2,
+    s2,
+    s13_we,
+    s13_wn,
+    s13_se,
+    s13_sn,
+    s2_we,
+    s2_wn,
+    s2_se,
+    s2_sn,
+    pre_gain,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+):
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    task, active = schedule.stage_task(PLAN, "slt")
+    if active:
+        moe_experts.slot_table_stage(mb, "slt")
+    task, active = schedule.stage_task(PLAN, "xq")
+    if active:
+        moe_experts.xq_stage(mb, task, pre_gain, "xq")
+    task, active = schedule.stage_task(PLAN, "ex1")
+    if active:
+        moe_experts.ex1_stage(mb, task, w13, s13, s13_we, s13_wn, s13_se, s13_sn, "ex1")
+    task, active = schedule.stage_task(PLAN, "ex2")
+    if active:
+        moe_experts.ex2_stage(mb, task, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2")
+
+
+def _raw_experts(rank: int, device: torch.device):
+    """Random MXFP4 expert shards of ``rank``, made on ``device``: w13 rows
+    interleave gate / up."""
+    g = torch.Generator(device).manual_seed(500 + rank)
+    kw = dict(dtype=torch.uint8, generator=g, device=device)
+    w13 = torch.randint(0, 256, (EXPERTS, 2 * INTER, POOLED // 2), **kw)
+    s13 = torch.randint(122, 127, (EXPERTS, 2 * INTER, POOLED // 32), **kw)
+    w2 = torch.randint(0, 256, (EXPERTS, POOLED, INTER // 2), **kw)
+    s2 = torch.randint(118, 123, (EXPERTS, POOLED, INTER // 32), **kw)
+    return w13, s13, w2, s2
+
+
+def _picks(g: torch.Generator, rows: int, distinct: int | None) -> torch.Tensor:
+    """Each row's 8 picks, ``int32 [rows, 8]``: random among the first
+    ``RANDOM_EXPERTS`` experts, or exactly ``distinct`` experts dealt to the
+    rows' picks in turn (each row's 8 differ)."""
+    if distinct is None:
+        return torch.stack(
+            [torch.randperm(RANDOM_EXPERTS, generator=g)[:TOP_K] for _ in range(rows)]
+        ).to(torch.int32)
+    chosen = torch.randperm(EXPERTS, generator=g)[:distinct]
+    deal = torch.arange(rows * TOP_K).view(rows, TOP_K) % distinct
+    order = torch.argsort(torch.rand(rows, TOP_K, generator=g), dim=1)
+    return chosen[deal.gather(1, order)].to(torch.int32)
+
+
+def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
+    torch.cuda.set_device(me)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=me,
+        world_size=WORLD,
+        timeout=timedelta(seconds=600),
+    )
+    try:
+        device = torch.device(f"cuda:{me}")
+        ctx = get_or_create_context(heap_size=512 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, me, device)
+        plan = Plan(
+            grid=256,
+            stages=moe_experts.stages(
+                {"slt": 255, "xq": 224, "ex1": 0, "ex2": 0}, rows
+            ),
+            regions=(("route", 2 * TOP_K), ("cg", POOLED // 2)) + moe_experts.regions(),
+            rows=rows,
+            chain=rows,
+            external=("route", "cg"),
+            world=WORLD,
+            peers=("cg",) + moe_experts.PEERS,
+        )
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        w13, s13 = _swizzle_mxfp4(*_raw_experts(me, device)[:2])
+        w2, s2 = _swizzle_mxfp4(*_raw_experts(me, device)[2:])
+        group.finish_prepare()
+        own = slice(me * OWNED, (me + 1) * OWNED)
+        for launch in range(2):
+            step = 10 + launch
+            tag = launch_tag(step, 0)
+            g = torch.Generator().manual_seed(77 + launch)
+            pooled = torch.randn(rows, POOLED, generator=g).to(torch.bfloat16)
+            gain = 1.0 + 0.1 * torch.randn(POOLED, generator=g)
+            gain = gain.to(torch.bfloat16).float()
+            ids = _picks(g, rows, distinct)
+            if distinct is not None:
+                assert ids.unique().numel() == distinct
+            for row in range(rows):
+                route = torch.cat(
+                    [ids[row], torch.full((TOP_K,), 0.125).view(torch.int32)]
+                )
+                fill(scratch, plan, "route", route.to(device), tag, row=row)
+                fill(
+                    scratch,
+                    plan,
+                    "cg",
+                    pooled[row].view(torch.int32).to(device),
+                    tag,
+                    copy=step & 1,
+                    row=row,
+                )
+            experts_kernel[(plan.grid,)](
+                scratch,
+                torch.full((1,), step, dtype=torch.int32, device=device),
+                group.bases,
+                w13,
+                s13,
+                w2,
+                s2,
+                w13.stride(0),
+                w13.stride(2),
+                s13.stride(0),
+                s13.stride(2),
+                w2.stride(0),
+                w2.stride(2),
+                s2.stride(0),
+                s2.stride(2),
+                gain.to(device),
+                plan.key,
+                me,
+                num_warps=dims.NUM_WARPS,
+                **extern_compile_options(),
+            )
+            torch.cuda.synchronize()
+            dist.barrier()
+            # Each source rank's partials in FP64 and a bound on the
+            # kernel's (ref.expert_partials_bounded).
+            want = [
+                tuple(
+                    t.cpu()
+                    for t in ref.expert_partials_bounded(
+                        _raw_experts(src, device),
+                        pooled.to(device),
+                        gain.to(device),
+                        ids.long().to(device),
+                        own,
+                    )
+                )
+                for src in range(WORLD)
+            ]
+            for row in range(rows):
+                got = payloads(
+                    scratch,
+                    plan,
+                    "rr",
+                    WORLD * TOP_K * OWNED // 2,
+                    tag,
+                    row=row,
+                    copy=step & 1,
+                )
+                got = got.view(torch.bfloat16).view(WORLD, TOP_K, OWNED).cpu()
+                for src in range(WORLD):
+                    exact, bound = want[src]
+                    err = (got[src].double() - exact[row]).abs()
+                    assert torch.all(err <= bound[row]), (
+                        src,
+                        float((err / bound[row]).max()),
+                    )
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "rows, distinct",
+    [(1, None), (3, None), (8, None), (16, None), (8, 64), (16, 128)],
+)
+def test_experts_match_reference(rows: int, distinct: int | None):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_worker, args=(port, rows, distinct), nprocs=WORLD, join=True)

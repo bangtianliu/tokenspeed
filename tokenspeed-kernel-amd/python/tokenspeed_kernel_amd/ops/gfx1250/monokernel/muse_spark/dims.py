@@ -39,6 +39,7 @@ GATE_ROW = gl.constexpr(V_ROW + KV)
 QKVG = gl.constexpr(GATE_ROW + Q)
 POOLED = gl.constexpr(4096)  # the pooled (pre-expert) width
 EXPERTS = gl.constexpr(256)  # routed experts
+INTER = gl.constexpr(4096 // 4)  # a rank's intermediate values of an expert
 
 # Every launch runs 8 waves a CTA; a GEMV task covers 16 rows a wave.
 NUM_WARPS = 8

@@ -140,6 +140,12 @@ def _in_flight(buffers, steps):
     return min(buffers - 1, steps)
 
 
+@gluon.constexpr_function
+def _later(t, ahead, steps):
+    """Steps issued after step ``t`` when step ``t`` is due."""
+    return min(t + ahead, steps) - t - 1
+
+
 @gluon.jit
 def _issue(w_desc, s_desc, w_ring, s_ring, n0, k0, t):
     BKB: gl.constexpr = w_desc.block_shape[1]
@@ -158,7 +164,10 @@ def _issue(w_desc, s_desc, w_ring, s_ring, n0, k0, t):
 def prefetch(w_desc, s_desc, w_ring, s_ring, n0, k0, STEPS: gl.constexpr):
     """Issue the first steps of the task at weight rows ``n0``, K offset
     ``k0`` (``STEPS`` steps). Call it once, before :func:`gemv` of the same
-    arguments; nothing waits here."""
+    arguments. It meets the CTA at a barrier first, so it may follow an
+    earlier :func:`gemv` on the same rings (a slot loop): every wave has
+    read the buffers it overwrites."""
+    gl.barrier()
     for t in gl.static_range(_in_flight(w_ring.shape[0], STEPS)):
         _issue(w_desc, s_desc, w_ring, s_ring, n0, k0, t)
 
@@ -187,13 +196,14 @@ def gemv(x_smem, xs_smem, w_desc, s_desc, w_ring, s_ring, n0, k0):
     bs_layout: gl.constexpr = cdna5.get_wmma_scale_layout(b_layout, [BN, BKS])
     acc = gl.zeros((ROWS, BN), gl.float32, layout)
     for t in gl.static_range(STEPS):
+        # Steps t .. t + AHEAD - 1 are in flight, two loads each; each wave
+        # waits for its part of step t, then the barrier makes every wave's
+        # part visible and ends every wave's reads of step t - 1.
+        cdna5.tdm.async_wait(2 * _later(t, AHEAD, STEPS))
+        gl.barrier()
         if t + AHEAD < STEPS:
-            # This buffer held step t - 1, which the WMMAs already consumed.
+            # Into step t - 1's buffer.
             _issue(w_desc, s_desc, w_ring, s_ring, n0, k0, t + AHEAD)
-            # Step t's two loads are the oldest of those in flight.
-            cdna5.tdm.async_wait(2 * AHEAD)
-        else:
-            cdna5.tdm.async_wait(2 * (STEPS - 1 - t))
         b = t % BUFFERS
         a = x_smem.slice(t * ROWS, ROWS, 0).load(layout=a_layout)
         a_s = xs_smem.slice(t * ROWS, ROWS, 0).load(layout=as_layout)

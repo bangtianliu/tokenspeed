@@ -13,7 +13,7 @@ only what differs on gfx1250.
 | `trace.py` | Per-wave LDS event stamps, read from the gfx12 realtime clock. |
 | `gemv.py` | BF16 decode GEMV: TDM streams row-major weight tiles through an LDS ring, and WMMA multiplies up to 16 rows. |
 | `mxgemv.py` | MXFP4 decode GEMV: the same ring over the regular path's gfx1250 expert weights (E2M1 bytes and preshuffled E8M0 scales), times up to 16 MXFP4 rows with scaled WMMA. |
-| `muse_spark/` | Muse Spark stages at TP4 (`dims.py`): `qkvg.py` (q, k, v and gate projection), `attn_tail.py` (`o_proj` reduce-scatter and the post-attention norms), `moe_route.py` (router and top-8; one int64 max per pass in place of gfx950's wave64 DPP asm) and `moe_pool.py` (the pooler, K-split with a reduce hop on the GPU). Each follows its gfx950 module, with tasks sized for 128-row GEMV tiles. |
+| `muse_spark/` | Muse Spark stages at TP4 (`dims.py`): `qkvg.py` (q, k, v and gate projection), `attn_tail.py` (`o_proj` reduce-scatter and the post-attention norms), `moe_route.py` (router and top-8; one int64 max per pass in place of gfx950's wave64 DPP asm), `moe_pool.py` (the pooler, K-split with a reduce hop on the GPU) and `moe_experts.py` (MXFP4 experts on `mxgemv.py`; the K-half combine runs in the second half's tasks instead of a separate exr stage). Each follows its gfx950 module, with tasks sized for 128-row GEMV tiles. |
 
 `plan.py`, `schedule.py` and `stuck.py` don't depend on the architecture.
 Kernels import them from `ops/gfx950/monokernel`.

@@ -194,37 +194,15 @@ def _mxfp4_row_layout(block_m, block_n, num_warps):
 
 
 @gluon.jit
-def store_mxfp4_tile_gfx1250(
-    out,
-    Y,
-    stride_y_m,
-    YMxScale,
-    stride_y_mx_m,
-    row_start,
-    valid_rows,
-    col_start,
-    valid_cols,
-    NUM_WARPS: gl.constexpr,
-):
-    """Quantize an FP32 ``[BLOCK_M, BLOCK_N]`` tile to MXFP4 and store it.
+def mxfp4_codes_gfx1250(x):
+    """MXFP4 codes of FP32 ``x [M, BLOCKS, 32]``, one 32-value block a row
+    of the last axis, by the rule of ``_mxfp4_quantize_blocks``.
 
-    The values and scales match ``_mxfp4_quantize_blocks`` on the same FP32
-    values. ``row_start``/``col_start`` locate the tile in value units and
-    only rows below ``valid_rows`` and 32-value blocks below ``valid_cols`` are
-    written.
+    Returns:
+        ``(packed, scale_byte)``: E2M1 bytes ``[M, BLOCKS, 16]`` (value
+        ``2 j`` in byte ``j``'s low nibble) and the blocks' biased E8M0
+        exponents ``[M, BLOCKS]`` (uint8), in layouts derived from ``x``'s.
     """
-    VALUES: gl.constexpr = _BLOCK_VALUES
-    BLOCK_M: gl.constexpr = out.shape[0]
-    BLOCK_N: gl.constexpr = out.shape[1]
-    BLOCKS: gl.constexpr = BLOCK_N // VALUES
-    gl.static_assert(BLOCK_N % VALUES == 0)
-    ROW_LAYOUT: gl.constexpr = _mxfp4_row_layout(BLOCK_M, BLOCK_N, NUM_WARPS)
-    X_LAYOUT: gl.constexpr = _mxfp4_tile_layout(BLOCK_M, BLOCK_N, NUM_WARPS, False)
-    P_LAYOUT: gl.constexpr = _mxfp4_tile_layout(BLOCK_M, BLOCK_N, NUM_WARPS, True)
-
-    x = gl.convert_layout(out, ROW_LAYOUT)
-    x = gl.convert_layout(gl.reshape(x, [BLOCK_M, BLOCKS, VALUES]), X_LAYOUT)
-
     max_normal: gl.constexpr = 6
     min_normal: gl.constexpr = 1
     amax = gl.max(gl.abs(x), axis=2)
@@ -260,15 +238,51 @@ def store_mxfp4_tile_gfx1250(
     normal_x = normal_x >> (23 - 1)
     normal_x = normal_x.to(gl.uint8)
 
-    e2m1 = gl.full(x.shape, 0x7, gl.uint8, X_LAYOUT)
+    e2m1 = gl.full(x.shape, 0x7, gl.uint8, x.type.layout)
     e2m1 = gl.where(normal_mask, normal_x, e2m1)
     e2m1 = gl.where(denormal_mask, denormal_x, e2m1)
     sign_lp = sign >> (23 + 8 - 1 - 2)
     sign_lp = sign_lp.to(gl.uint8)
     e2m1 = e2m1 | sign_lp
-    e2m1 = gl.reshape(e2m1, [BLOCK_M, BLOCKS, VALUES // 2, 2])
+    e2m1 = gl.reshape(e2m1, [x.shape[0], x.shape[1], x.shape[2] // 2, 2])
     evens, odds = gl.split(e2m1)
-    packed = gl.convert_layout(evens | (odds << 4), P_LAYOUT)
+    return evens | (odds << 4), scale_byte
+
+
+@gluon.jit
+def store_mxfp4_tile_gfx1250(
+    out,
+    Y,
+    stride_y_m,
+    YMxScale,
+    stride_y_mx_m,
+    row_start,
+    valid_rows,
+    col_start,
+    valid_cols,
+    NUM_WARPS: gl.constexpr,
+):
+    """Quantize an FP32 ``[BLOCK_M, BLOCK_N]`` tile to MXFP4 and store it.
+
+    The values and scales match ``_mxfp4_quantize_blocks`` on the same FP32
+    values. ``row_start``/``col_start`` locate the tile in value units and
+    only rows below ``valid_rows`` and 32-value blocks below ``valid_cols`` are
+    written.
+    """
+    VALUES: gl.constexpr = _BLOCK_VALUES
+    BLOCK_M: gl.constexpr = out.shape[0]
+    BLOCK_N: gl.constexpr = out.shape[1]
+    BLOCKS: gl.constexpr = BLOCK_N // VALUES
+    gl.static_assert(BLOCK_N % VALUES == 0)
+    ROW_LAYOUT: gl.constexpr = _mxfp4_row_layout(BLOCK_M, BLOCK_N, NUM_WARPS)
+    X_LAYOUT: gl.constexpr = _mxfp4_tile_layout(BLOCK_M, BLOCK_N, NUM_WARPS, False)
+    P_LAYOUT: gl.constexpr = _mxfp4_tile_layout(BLOCK_M, BLOCK_N, NUM_WARPS, True)
+
+    x = gl.convert_layout(out, ROW_LAYOUT)
+    x = gl.convert_layout(gl.reshape(x, [BLOCK_M, BLOCKS, VALUES]), X_LAYOUT)
+
+    packed, scale_byte = mxfp4_codes_gfx1250(x)
+    packed = gl.convert_layout(packed, P_LAYOUT)
 
     row_start = row_start.to(gl.int64)
     S_LAYOUT: gl.constexpr = gl.SliceLayout(2, X_LAYOUT)
