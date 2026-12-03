@@ -427,9 +427,12 @@ def launch_gluon_mha_extend_paged_gfx1250(
         num_warps=waves,
     )
     if split:
+        # The decode merge without its output gate: extend leaves the gate
+        # to its caller.
         gluon_mha_decode_paged_reduce_gfx1250[(total_q, num_q_heads)](
             mid_o,
             mid_lse,
+            output,
             output,
             num_splits,
             mid_o.stride(0),
@@ -439,8 +442,12 @@ def launch_gluon_mha_extend_paged_gfx1250(
             mid_lse.stride(1),
             output.stride(0),
             output.stride(1),
+            0,
             HEAD_DIM=head_dim,
             BLOCK_S=_REDUCE_BLOCK_S,
+            GATED=False,
+            NUM_Q_HEADS=0,
+            GATE_EPS=0.0,
             num_warps=_REDUCE_WARPS,
         )
     return output
