@@ -79,3 +79,12 @@ entry:
   call void @llvm.amdgcn.s.wait.storecnt(i16 0)
   ret i32 0
 }
+
+; gfx12 and gfx1250: the same wait after a workgroup-scope release fence, so
+; no earlier store moves below it in the IR (see release_wait_vmem).
+define i32 @__tokenspeed_sync_release_wait_stores() alwaysinline {
+entry:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.wait.storecnt(i16 0)
+  ret i32 0
+}

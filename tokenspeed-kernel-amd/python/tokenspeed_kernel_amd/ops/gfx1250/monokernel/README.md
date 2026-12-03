@@ -1,0 +1,50 @@
+# gfx1250 decode monokernels
+
+The gfx1250 (CDNA5, wave32) port of the decode monokernels. The design is
+in `docs/design/monokernel.md`. The building blocks and the rules for
+writing a stage are in `../../gfx950/monokernel/README.md`. This file lists
+only what differs on gfx1250.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `mailbox.py` | The tagged-pair mailbox: the gfx950 protocol with gfx12 memory instructions and 32-lane waves. |
+| `trace.py` | Per-wave LDS event stamps, read from the gfx12 realtime clock. |
+
+`plan.py`, `schedule.py` and `stuck.py` don't depend on the architecture.
+Kernels import them from `ops/gfx950/monokernel`.
+
+## Differences from gfx950
+
+- **Lanes.** A wave has 32 lanes. `lane_layout`, the one-element-per-thread
+  types and the stuck-record wave slot all count 32 lanes. A compare writes
+  `VCC_LO` only. The poll and stuck-record asm clear `VCC_HI` once, so their
+  64-bit lane-mask arithmetic stays as on gfx950.
+- **Scopes.** Polls load at `scope:SCOPE_DEV`, or `scope:SCOPE_SYS` for a
+  peer region. These replace gfx950's `sc1` and `sc0 sc1`. Word stores
+  (`.wt`) and loads (`.cv`) lower to `SCOPE_SYS` bypass accesses.
+- **Clock.** `s_memrealtime` is gone. The realtime clock is
+  `s_sendmsg_rtn_b64 ..., sendmsg(MSG_RTN_GET_REALTIME)`, followed by a
+  `s_wait_kmcnt` wait. It still ticks at 100 MHz.
+- **Counters.** Loads and stores have separate counters. A poll waits on
+  `s_wait_loadcnt`. A flag publish waits for its stores with
+  `_extern.release_wait_stores` (`s_wait_storecnt`).
+- **Hazards inside asm.** gfx1250 does not interlock two hazards that the
+  gfx950 asm relied on, so the asm waits with `s_wait_alu` before each:
+  - a VMEM or LDS access that reads a VGPR the VALU just wrote waits with
+    `depctr_va_vdst(0)`;
+  - a VALU write to a VGPR that an issued store has yet to read waits with
+    `depctr_vm_vsrc(0)`.
+
+  Without these waits the stuck-poll record stores went to a stale address.
+
+## Tests
+
+`tokenspeed-kernel/test/amd/gfx1250/ops/monokernel/` holds three tests:
+
+- the two-stage example, plain and traced;
+- the gfx950 mailbox tests, ported to wave32: fail-stop, stuck records and
+  parity;
+- the peer exchange at world 2 and 4, through tagged pairs and through
+  words under flags.

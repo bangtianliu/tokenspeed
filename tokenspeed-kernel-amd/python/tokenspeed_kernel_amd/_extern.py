@@ -242,6 +242,16 @@ def wait_stores(_semantic):
     return _wait("wait_stores", _semantic)
 
 
+@tl.core.extern
+def release_wait_stores(_semantic):
+    """:func:`wait_stores` that also keeps this wave's earlier stores above
+    the wait (a workgroup-scope release fence first). Use it on gfx12 targets
+    before publishing those stores with a flag. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _wait("release_wait_stores", _semantic)
+
+
 # Wave-level operations (_wave.ll).
 
 

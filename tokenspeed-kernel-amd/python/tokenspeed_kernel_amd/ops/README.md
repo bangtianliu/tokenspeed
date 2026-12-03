@@ -61,6 +61,10 @@ only where neither exists, and follow these rules:
   transcendental result, or an SGPR that a VALU instruction just wrote). Pass
   it through a compiler-visible op first.
 - Don't pad with `s_nop`.
+- On gfx1250 the hardware does not interlock a VMEM or LDS read of a VGPR
+  that the VALU just wrote, nor a VALU overwrite of a store's source VGPR.
+  Wait with `s_wait_alu depctr_va_vdst(0)` and `depctr_vm_vsrc(0)` (see
+  `gfx1250/monokernel/README.md`).
 
 `tokenspeed-kernel/test/amd/gfx950/ops/test_inline_asm_gfx950.py` lists the
 allowed helpers and checks these rules on the compiled kernels.
