@@ -186,7 +186,9 @@ def _rel_rms(got, want):
     return float((got - want).pow(2).mean().sqrt() / want.pow(2).mean().sqrt())
 
 
-def _worker(me: int, port: int, full: bool, rows: int, length: int) -> None:
+def _worker(
+    me: int, port: int, full: bool, rows: int, length: int, whole: bool
+) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -219,7 +221,7 @@ def _worker(me: int, port: int, full: bool, rows: int, length: int) -> None:
             k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
             positions = torch.arange(length - 1, end)
             slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
-            h_next = torch.empty(rows, OWNED, device=dev)
+            h_next = torch.empty(rows, HIDDEN if whole else OWNED, device=dev)
             a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
             attn_ops = (
                 w["w_qkvg"].to(dev),
@@ -265,6 +267,7 @@ def _worker(me: int, port: int, full: bool, rows: int, length: int) -> None:
                 attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
                 window,
                 not full,
+                whole,
                 num_warps=dims.NUM_WARPS,
                 **extern_compile_options(),
             )
@@ -302,9 +305,17 @@ def _worker(me: int, port: int, full: bool, rows: int, length: int) -> None:
             )
             ids = route[:, :TOP_K].long()
             route_w = route[:, TOP_K:].contiguous().view(torch.float32)
-            outs = [torch.empty(rows, OWNED) for _ in range(WORLD)]
-            dist.all_gather(outs, h_next.cpu())
-            kernel_h2 = torch.cat(outs, dim=1)
+            if whole:
+                # Whole rows: every rank holds the same rows, equal to the
+                # owned columns the owners store.
+                kernel_h2 = h_next.cpu()
+                rows_of = [torch.empty_like(kernel_h2) for _ in range(WORLD)]
+                dist.all_gather(rows_of, kernel_h2)
+                assert all(torch.equal(rows_of[0], r) for r in rows_of)
+            else:
+                outs = [torch.empty(rows, OWNED) for _ in range(WORLD)]
+                dist.all_gather(outs, h_next.cpu())
+                kernel_h2 = torch.cat(outs, dim=1)
 
             # The reference.
             b = torch.zeros(rows, HIDDEN)
@@ -372,12 +383,18 @@ def _worker(me: int, port: int, full: bool, rows: int, length: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "full, rows, length", [(False, 1, 3000), (True, 1, 3000), (False, 8, 3000)]
+    "full, rows, length, whole",
+    [
+        (False, 1, 3000, False),
+        (True, 1, 3000, False),
+        (False, 8, 3000, False),
+        (True, 8, 3000, True),
+    ],
 )
-def test_layer_matches_the_reference(full: bool, rows: int, length: int):
+def test_layer_matches_the_reference(full: bool, rows: int, length: int, whole: bool):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, full, rows, length), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(port, full, rows, length, whole), nprocs=WORLD, join=True)

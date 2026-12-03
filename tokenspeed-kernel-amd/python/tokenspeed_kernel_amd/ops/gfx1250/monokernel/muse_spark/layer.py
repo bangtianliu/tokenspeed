@@ -156,6 +156,7 @@ def gluon_muse_spark_layer_gfx1250(
     SPLITS: gl.constexpr,
     WIN: gl.constexpr,
     ROPE: gl.constexpr,
+    WHOLE_ROWS: gl.constexpr,
 ):
     """One decode step of one layer on rank ``RANK``.
 
@@ -167,8 +168,10 @@ def gluon_muse_spark_layer_gfx1250(
     ``moe_ops``: (router weight, router bias, pooler rows, pre-expert gain,
     post-expert gain, post-expert projection rows, post-FFN gain, FFN gate
     ``alpha`` (owned), ``beta`` (all 8192 columns), next input gain (all
-    8192 columns), residual output FP32 ``[rows, 2048]``, next attention
-    input BF16 ``[rows, 8192]``).
+    8192 columns), residual output, next attention input BF16 ``[rows,
+    8192]``). ``WHOLE_ROWS``: the residual output holds whole FP32 rows
+    ``[rows, 8192]`` (after the last monokernel layer, or before a layer a
+    draft taps), else the owned columns ``[rows, 2048]``.
     ``expert_ops``: (w13, w13 scales, w2, w2 scales, then the 8 strides:
     w13's expert and row strides, its scales', then w2's and its scales').
     Each stage's own docstring gives its tensors' layouts.
@@ -304,5 +307,5 @@ def gluon_muse_spark_layer_gfx1250(
     task, active = schedule.stage_task(PLAN, "out")
     if active:
         moe_tail.out_stage(
-            mb, task, post_gain, beta2, in_gain, a_out, h_next, RANK, "out"
+            mb, task, post_gain, beta2, in_gain, a_out, h_next, RANK, WHOLE_ROWS, "out"
         )

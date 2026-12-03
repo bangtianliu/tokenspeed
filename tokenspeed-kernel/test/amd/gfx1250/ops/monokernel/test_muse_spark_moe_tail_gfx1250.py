@@ -88,7 +88,7 @@ def moe_tail_kernel(
     task, active = schedule.stage_task(PLAN, "out")
     if active:
         moe_tail.out_stage(
-            mb, task, post_gain, beta, in_gain, a_out, h_next, RANK, "out"
+            mb, task, post_gain, beta, in_gain, a_out, h_next, RANK, False, "out"
         )
 
 

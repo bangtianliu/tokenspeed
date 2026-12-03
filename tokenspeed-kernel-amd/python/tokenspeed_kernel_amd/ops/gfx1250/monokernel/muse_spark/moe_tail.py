@@ -319,12 +319,16 @@ def out_stage(
     a_out,
     h_next,
     RANK: gl.constexpr,
+    WHOLE_ROWS: gl.constexpr,
     STAGE: gl.constexpr,
 ):
     """Out task ``task``: next attention input values ``512 (task % 16) ..``
     of row ``task // 16`` to ``a_out`` (BF16 ``[rows, 8192]``), from every
-    rank's ``ffn``; the tasks of the rank's owned columns also store the
-    residual ``h''`` to ``h_next`` (FP32 ``[rows, 2048]``).
+    rank's ``ffn``. The residual ``h''`` goes to ``h_next``: with
+    ``WHOLE_ROWS`` every task stores its columns, FP32 ``[rows, 8192]`` (each
+    rank then holds whole rows, for a next layer on the regular path or a
+    draft tap), else the tasks of the rank's owned columns store those, FP32
+    ``[rows, 2048]``.
 
     Args:
         post_gain: FP32 ``bf16(w + 1)`` of the post-FFN norm, all 8192
@@ -363,7 +367,13 @@ def out_stage(
         a_out.to(gl.pointer_type(gl.int32), bitcast=True) + row * (HIDDEN // 2) + i,
         word,
     )
-    if task // (OUT_TASKS // WORLD) == RANK:
+    if WHOLE_ROWS:
+        # The same arithmetic on every rank as on the owner of the columns:
+        # the whole rows match a gather of every rank's owned columns.
+        at = h_next + row * HIDDEN + c
+        gl.store(at, h_lo)
+        gl.store(at + 1, h_hi)
+    if not WHOLE_ROWS and task // (OUT_TASKS // WORLD) == RANK:
         # The owned columns of the residual output.
         at = h_next + row * OWNED + c - RANK * OWNED
         gl.store(at, h_lo)
