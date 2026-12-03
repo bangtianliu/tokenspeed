@@ -224,3 +224,31 @@ def _poll_group(tiles, bk, num_warps):
     while tiles % group:
         group -= 1
     return group
+
+
+@gluon.jit
+def store_word_rows(x_smem, mb, region: gl.constexpr, k0):
+    """:func:`store_pair_rows` of rows a producer stored as plain words
+    (``Mailbox.store_words``: word ``k / 2`` of a row holds BF16 values
+    ``k, k + 1``), loaded past the caches. The caller polls the words'
+    flags and meets at a barrier first, so no load issues early."""
+    TILES: gl.constexpr = _tiles(x_smem)
+    BK: gl.constexpr = x_smem.shape[1]
+    R: gl.constexpr = schedule.rows(mb.plan)
+    stride: gl.constexpr = schedule.row_pairs(mb.plan)
+    GROUP: gl.constexpr = _poll_group(TILES, BK, gl.num_warps())
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 4], [1, 2, 16], [1, gl.num_warps(), 1], [2, 1, 0]
+    )
+    t = gl.arange(0, GROUP, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
+    r = gl.arange(0, ROWS, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
+    p = gl.arange(0, BK // 2, gl.SliceLayout(0, gl.SliceLayout(1, layout)))
+    row = (2 * gl.minimum(r, R - 1) * stride)[None, :, None]
+    live = (r < R)[None, :, None]
+    for g in gl.static_range(TILES // GROUP):
+        word = k0 // 2 + ((g * GROUP + t) * (BK // 2))[:, None, None] + p[None, None, :]
+        got = gl.where(live, mb.load_words(region, row + word), 0)
+        lo = (got << 16).to(gl.float32, bitcast=True).to(gl.bfloat16)
+        hi = (got & -65536).to(gl.float32, bitcast=True).to(gl.bfloat16)
+        values = gl.reshape(gl.join(lo, hi), [GROUP * ROWS, BK])
+        x_smem.slice(g * GROUP * ROWS, GROUP * ROWS, 0).store(values)
