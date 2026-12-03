@@ -1,0 +1,41 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Model dimensions of one rank of four (TP4), and the launch shape."""
+
+from tokenspeed_kernel_amd._triton import gl
+
+WORLD = gl.constexpr(4)
+HIDDEN = gl.constexpr(8192)
+OWNED = gl.constexpr(HIDDEN // WORLD)  # hidden columns a rank owns
+HEAD_DIM = gl.constexpr(64)
+Q_HEADS = gl.constexpr(32)  # 128 / 4
+KV_HEADS = gl.constexpr(4)  # 16 / 4
+Q = gl.constexpr(Q_HEADS * HEAD_DIM)  # the q, output gate and attention widths
+KV = gl.constexpr(KV_HEADS * HEAD_DIM)
+# The fused projection's rows, in QKVOGateParallelLinear's order: q | k | v | gate.
+K_ROW = gl.constexpr(Q)
+V_ROW = gl.constexpr(K_ROW + KV)
+GATE_ROW = gl.constexpr(V_ROW + KV)
+QKVG = gl.constexpr(GATE_ROW + Q)
+EXPERTS = gl.constexpr(256)  # routed experts
+
+# Every launch runs 8 waves a CTA; a GEMV task covers 16 rows a wave.
+NUM_WARPS = 8
+GEMV_ROWS = gl.constexpr(16 * NUM_WARPS)
