@@ -21,6 +21,9 @@
 
 from tokenspeed_kernel_amd._triton import gl
 
+POST_EPS = gl.constexpr(1e-8)
+PRE_EPS = gl.constexpr(1e-5)
+
 WORLD = gl.constexpr(4)
 HIDDEN = gl.constexpr(8192)
 OWNED = gl.constexpr(HIDDEN // WORLD)  # hidden columns a rank owns

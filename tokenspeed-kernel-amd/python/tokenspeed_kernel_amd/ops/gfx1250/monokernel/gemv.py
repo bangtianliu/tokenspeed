@@ -37,6 +37,7 @@ its own activation row, and the K order is fixed by ``TILES`` and ``BK``.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 
 cdna5 = gl.amd.cdna5
 ROWS = gl.constexpr(16)  # WMMA rows: a task's activation rows, zero padded
@@ -87,10 +88,16 @@ def weight_ring(desc, BUFFERS: gl.constexpr):
 
 @gluon.jit
 def row_buffer(BK: gl.constexpr, TILES: gl.constexpr):
-    """LDS ``[16, TILES, BK]`` BF16 activation rows of one task's K range."""
+    """LDS BF16 activation rows of one task's K range, tile-major: rows
+    ``16 t ..`` hold K tile ``t`` of the 16 rows (``[16 TILES, BK]``)."""
     return gl.allocate_shared_memory(
-        gl.bfloat16, [TILES, ROWS, BK], tile_layout(ROWS, BK)
+        gl.bfloat16, [TILES * ROWS, BK], tile_layout(TILES * ROWS, BK)
     )
+
+
+@gluon.jit
+def _tiles(x_smem):
+    return x_smem.shape[0] // ROWS
 
 
 @gluon.constexpr_function
@@ -113,8 +120,8 @@ def store_rows(x_smem, x, rows, stride, k0):
     """Store activation rows ``x[r, k0 ..]`` (BF16, row stride ``stride``,
     ``r < rows``) to ``x_smem`` from :func:`row_buffer`, zeros past
     ``rows``. The caller meets at a barrier before :func:`gemv`."""
-    TILES: gl.constexpr = x_smem.shape[0]
-    BK: gl.constexpr = x_smem.shape[2]
+    TILES: gl.constexpr = _tiles(x_smem)
+    BK: gl.constexpr = x_smem.shape[1]
     layout: gl.constexpr = gl.BlockedLayout(
         [1, 8], [1, 32], [1, gl.num_warps()], [1, 0]
     )
@@ -126,7 +133,7 @@ def store_rows(x_smem, x, rows, stride, k0):
             mask=(r < rows)[:, None],
             other=0.0,
         )
-        x_smem.index(t).store(values)
+        x_smem.slice(t * ROWS, ROWS, 0).store(values)
 
 
 @gluon.jit
@@ -137,7 +144,7 @@ def gemv(x_smem, desc, ring, n0, k0):
     ``prefetch(desc, ring, n0, k0, TILES)`` must have run first. On return
     every weight load has landed and the ring is free.
     """
-    TILES: gl.constexpr = x_smem.shape[0]
+    TILES: gl.constexpr = _tiles(x_smem)
     BN: gl.constexpr = desc.block_shape[0]
     BK: gl.constexpr = desc.block_shape[1]
     BUFFERS: gl.constexpr = ring.shape[0]
@@ -163,7 +170,8 @@ def gemv(x_smem, desc, ring, n0, k0):
             cdna5.tdm.async_wait(TILES - 1 - t)
         w = ring.index(t % BUFFERS)
         for h in gl.static_range(BK // 32):
-            a = x_smem.index(t).slice(h * 32, 32, 1).load(layout=a_layout)
+            rows = x_smem.slice(t * ROWS, ROWS, 0)
+            a = rows.slice(h * 32, 32, 1).load(layout=a_layout)
             b = w.slice(h * 32, 32, 1).permute([1, 0]).load(layout=b_layout)
             acc = cdna5.wmma(a, b, acc)
     return acc
@@ -176,3 +184,43 @@ def result_indices(acc):
     r = gl.arange(0, ROWS, gl.SliceLayout(1, layout))
     c = gl.arange(0, acc.shape[1], gl.SliceLayout(0, layout))
     return r, c
+
+
+@gluon.jit
+def store_pair_rows(x_smem, mb, region: gl.constexpr, k0):
+    """Poll the launch's BF16 rows, values ``k0 ..`` (``k0`` even), from
+    mailbox ``region``, which holds each row as BF16 pairs (element 0 in a
+    payload's low half), into ``x_smem`` from :func:`row_buffer`; zeros
+    past the launch's rows. One poll covers several K tiles of all 16 rows
+    (at most 16 pairs a thread), so a wide K takes few round trips. The
+    caller meets at a barrier before :func:`gemv`."""
+    TILES: gl.constexpr = _tiles(x_smem)
+    BK: gl.constexpr = x_smem.shape[1]
+    R: gl.constexpr = schedule.rows(mb.plan)
+    GROUP: gl.constexpr = _poll_group(TILES, BK, gl.num_warps())
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 4], [1, 2, 16], [1, gl.num_warps(), 1], [2, 1, 0]
+    )
+    t = gl.arange(0, GROUP, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
+    r = gl.arange(0, ROWS, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
+    p = gl.arange(0, BK // 2, gl.SliceLayout(0, gl.SliceLayout(1, layout)))
+    # Rows past the launch's poll the last row's pairs and keep zeros.
+    row = mb.row_offset(gl.minimum(r, R - 1))[None, :, None]
+    live = (r < R)[None, :, None]
+    for g in gl.static_range(TILES // GROUP):
+        pair = k0 // 2 + ((g * GROUP + t) * (BK // 2))[:, None, None] + p[None, None, :]
+        got = gl.where(live, mb.poll(region, row + pair), 0)
+        lo = (got << 16).to(gl.float32, bitcast=True).to(gl.bfloat16)
+        hi = (got & -65536).to(gl.float32, bitcast=True).to(gl.bfloat16)
+        values = gl.reshape(gl.join(lo, hi), [GROUP * ROWS, BK])
+        x_smem.slice(g * GROUP * ROWS, GROUP * ROWS, 0).store(values)
+
+
+@gluon.constexpr_function
+def _poll_group(tiles, bk, num_warps):
+    """K tiles a poll of :func:`store_pair_rows` covers: 16 pairs a thread
+    at most, and a divisor of ``tiles``."""
+    group = max(1, min(tiles, 16 * 32 * num_warps // (ROWS.value * bk // 2)))
+    while tiles % group:
+        group -= 1
+    return group

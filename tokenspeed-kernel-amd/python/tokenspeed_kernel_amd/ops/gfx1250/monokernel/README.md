@@ -12,6 +12,7 @@ only what differs on gfx1250.
 | `mailbox.py` | The tagged-pair mailbox: the gfx950 protocol with gfx12 memory instructions and 32-lane waves. |
 | `trace.py` | Per-wave LDS event stamps, read from the gfx12 realtime clock. |
 | `gemv.py` | BF16 decode GEMV: TDM streams row-major weight tiles through an LDS ring, and WMMA multiplies up to 16 rows. |
+| `muse_spark/` | Muse Spark stages at TP4 (`dims.py`): `qkvg.py` (q, k, v and gate projection) and `attn_tail.py` (`o_proj` reduce-scatter and the post-attention norms). Each follows its gfx950 module, with tasks sized for 128-row GEMV tiles. |
 
 `plan.py`, `schedule.py` and `stuck.py` don't depend on the architecture.
 Kernels import them from `ops/gfx950/monokernel`.
