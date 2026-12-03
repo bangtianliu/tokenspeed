@@ -12,6 +12,7 @@ only what differs on gfx1250.
 | `mailbox.py` | The tagged-pair mailbox: the gfx950 protocol with gfx12 memory instructions and 32-lane waves. |
 | `trace.py` | Per-wave LDS event stamps, read from the gfx12 realtime clock. |
 | `gemv.py` | BF16 decode GEMV: TDM streams row-major weight tiles through an LDS ring, and WMMA multiplies up to 16 rows. |
+| `mxgemv.py` | MXFP4 decode GEMV: the same ring over the regular path's gfx1250 expert weights (E2M1 bytes and preshuffled E8M0 scales), times up to 16 MXFP4 rows with scaled WMMA. |
 | `muse_spark/` | Muse Spark stages at TP4 (`dims.py`): `qkvg.py` (q, k, v and gate projection), `attn_tail.py` (`o_proj` reduce-scatter and the post-attention norms), `moe_route.py` (router and top-8; one int64 max per pass in place of gfx950's wave64 DPP asm) and `moe_pool.py` (the pooler, K-split with a reduce hop on the GPU). Each follows its gfx950 module, with tasks sized for 128-row GEMV tiles. |
 
 `plan.py`, `schedule.py` and `stuck.py` don't depend on the architecture.
@@ -55,6 +56,14 @@ Measured on one MI455X with cold weights at 8 rows (>1 GiB of rotating
 copies). One task per CU reads at 8.0-8.6 TB/s and 512 tasks at up to
 10 TB/s, on a par with `gemm/fp16/mm.py`. Rings deeper than 4-6 tiles did not
 help.
+
+`mxgemv.py` reads the regular MoE path's preprocessed expert weights in
+place (`preprocess_gluon_mxfp4_gfx1250_moe_weights`), so the experts need
+no second copy. Each step loads a `[BN, BK / 2]` byte tile and its
+preshuffled scale row. The step un-shuffles the scales in LDS as
+`moe/mxfp4/_common.py` does. Measured the same way, 256 tasks of 128 rows
+over 2048 K values (BK 512) read 7.9 TB/s, including launch; BK 256 drops
+to 6.2 TB/s.
 
 ## Tests
 
