@@ -119,24 +119,40 @@ def weight_ring(w_desc, s_desc, BUFFERS: gl.constexpr):
 
 
 @gluon.jit
+def rings(BN: gl.constexpr, BK: gl.constexpr, BUFFERS: gl.constexpr):
+    """:func:`weight_ring` by tile shape, for a caller that allocates the
+    rings before it knows which weight they will stream."""
+    SR: gl.constexpr = BN // PRESHUFFLE
+    SC: gl.constexpr = BK // SCALE_BLOCK * PRESHUFFLE
+    w_ring = gl.allocate_shared_memory(
+        gl.uint8, [BUFFERS, BN, BK // 2], _bytes_layout(BN, BK // 2)
+    )
+    s_ring = gl.allocate_shared_memory(
+        gl.uint8, [BUFFERS, SR, SC], _scales_layout(SR, SC)
+    )
+    return w_ring, s_ring
+
+
+@gluon.jit
 def row_buffers(BK: gl.constexpr, STEPS: gl.constexpr):
-    """LDS MXFP4 activation rows of one task's K range, step-major: rows
-    ``16 t ..`` hold step ``t`` of the 16 rows. E2M1 bytes ``[16 STEPS, BK
-    / 2]`` (value ``2 j`` in byte ``j``'s low nibble) and E8M0 scales ``[16
-    STEPS, BK / 32]``."""
+    """LDS MXFP4 activation rows of one task's K range: ``.index(t)`` holds
+    step ``t`` of the 16 rows. E2M1 bytes ``[STEPS, 16, BK / 2]`` (value
+    ``2 j`` in byte ``j``'s low nibble) and E8M0 scales ``[STEPS, 16, BK /
+    32]``."""
     x = gl.allocate_shared_memory(
-        gl.uint8, [STEPS * ROWS, BK // 2], _bytes_layout(STEPS * ROWS, BK // 2)
+        gl.uint8, [STEPS, ROWS, BK // 2], _bytes_layout(ROWS, BK // 2)
     )
     xs = gl.allocate_shared_memory(
         gl.uint8,
-        [STEPS * ROWS, BK // SCALE_BLOCK],
-        _scales_layout(STEPS * ROWS, BK // SCALE_BLOCK),
+        [STEPS, ROWS, BK // SCALE_BLOCK],
+        _scales_layout(ROWS, BK // SCALE_BLOCK),
     )
     return x, xs
 
 
 @gluon.constexpr_function
-def _in_flight(buffers, steps):
+def in_flight(buffers, steps):
+    """Steps a ring of ``buffers`` keeps in flight over ``steps`` steps."""
     return min(buffers - 1, steps)
 
 
@@ -147,29 +163,77 @@ def _later(t, ahead, steps):
 
 
 @gluon.jit
-def _issue(w_desc, s_desc, w_ring, s_ring, n0, k0, t):
-    BKB: gl.constexpr = w_desc.block_shape[1]
-    SC: gl.constexpr = s_desc.block_shape[1]
-    BUFFERS: gl.constexpr = w_ring.shape[0]
-    b = t % BUFFERS
-    cdna5.tdm.async_load(w_desc, [n0, k0 // 2 + t * BKB], w_ring.index(b))
+def issue_step(w_desc, s_desc, w_ring, s_ring, n0, k, buf):
+    """Issue the step at weight rows ``n0``, K offset ``k`` (values) into
+    ring buffer ``buf``: two TDM loads."""
+    cdna5.tdm.async_load(w_desc, [n0, k // 2], w_ring.index(buf))
     cdna5.tdm.async_load(
         s_desc,
-        [n0 // PRESHUFFLE, k0 // SCALE_BLOCK * PRESHUFFLE + t * SC],
-        s_ring.index(b),
+        [n0 // PRESHUFFLE, k // SCALE_BLOCK * PRESHUFFLE],
+        s_ring.index(buf),
     )
+
+
+@gluon.jit
+def wait_step(later, AHEAD: gl.constexpr):
+    """Wait for this wave's part of the due step when ``later`` (at most
+    ``AHEAD - 1``, a runtime value) steps were issued after it, then meet
+    at a barrier: every wave's part has landed and every wave is done with
+    the previous step's buffer, which the caller may now issue into."""
+    if later >= AHEAD - 1:
+        cdna5.tdm.async_wait(2 * (AHEAD - 1))
+    else:
+        for d in gl.static_range(AHEAD - 1):
+            if later == d:
+                cdna5.tdm.async_wait(2 * d)
+    gl.barrier()
+
+
+@gluon.jit
+def mma_step(acc, x_smem, xs_smem, w_ring, s_ring, t, buf):
+    """``acc`` plus step ``t`` of the rows (``x_smem.index(t)``) times ring
+    buffer ``buf``."""
+    BN: gl.constexpr = w_ring.shape[1]
+    BKS: gl.constexpr = w_ring.shape[2] * 2 // SCALE_BLOCK
+    KW: gl.constexpr = 4 if BKS >= 4 else BKS
+    nw: gl.constexpr = gl.num_warps()
+    a_layout: gl.constexpr = _operand_layout(0, nw, BN)
+    b_layout: gl.constexpr = _operand_layout(1, nw, BN)
+    as_layout: gl.constexpr = cdna5.get_wmma_scale_layout(a_layout, [ROWS, BKS])
+    bs_layout: gl.constexpr = cdna5.get_wmma_scale_layout(b_layout, [BN, BKS])
+    a = x_smem.index(t).load(layout=a_layout)
+    a_s = xs_smem.index(t).load(layout=as_layout)
+    w = w_ring.index(buf).permute([1, 0]).load(layout=b_layout)
+    # The GFX1250 preshuffled scale row back to [BN, BK / 32], as
+    # MoEProgramBase.issue_local_loads reads it.
+    w_s = (
+        s_ring.index(buf)
+        .reshape((BN // PRESHUFFLE, BKS // KW, PRESHUFFLE // 4, 4, KW))
+        .permute((0, 3, 2, 1, 4))
+        .reshape((BN, BKS))
+        .load(layout=bs_layout)
+    )
+    return cdna5.wmma_scaled(a, a_s, "e2m1", w, w_s, "e2m1", acc)
+
+
+@gluon.jit
+def zeros(w_ring):
+    """A zero ``[16, BN]`` FP32 accumulator in :func:`gemv`'s layout."""
+    BN: gl.constexpr = w_ring.shape[1]
+    return gl.zeros((ROWS, BN), gl.float32, acc_layout(gl.num_warps(), BN))
 
 
 @gluon.jit
 def prefetch(w_desc, s_desc, w_ring, s_ring, n0, k0, STEPS: gl.constexpr):
     """Issue the first steps of the task at weight rows ``n0``, K offset
-    ``k0`` (``STEPS`` steps). Call it once, before :func:`gemv` of the same
-    arguments. It meets the CTA at a barrier first, so it may follow an
-    earlier :func:`gemv` on the same rings (a slot loop): every wave has
-    read the buffers it overwrites."""
+    ``k0`` (``STEPS`` steps) into buffers ``0 ..``. Call it once, before
+    :func:`gemv` of the same arguments. It meets the CTA at a barrier first,
+    so it may follow an earlier :func:`gemv` on the same rings: every wave
+    has read the buffers it overwrites."""
+    BK: gl.constexpr = w_desc.block_shape[1] * 2
     gl.barrier()
-    for t in gl.static_range(_in_flight(w_ring.shape[0], STEPS)):
-        _issue(w_desc, s_desc, w_ring, s_ring, n0, k0, t)
+    for t in gl.static_range(in_flight(w_ring.shape[0], STEPS)):
+        issue_step(w_desc, s_desc, w_ring, s_ring, n0, k0 + t * BK, t)
 
 
 @gluon.jit
@@ -179,45 +243,31 @@ def gemv(x_smem, xs_smem, w_desc, s_desc, w_ring, s_ring, n0, k0):
     zero (zero bytes).
 
     ``prefetch`` of the same arguments must have run first. On return every
-    weight load has landed and the rings are free.
+    weight load has landed. A stage that streams several weights back to
+    back (:mod:`.muse_spark.moe_experts`) drives :func:`issue_step`,
+    :func:`wait_step` and :func:`mma_step` itself instead.
     """
-    STEPS: gl.constexpr = x_smem.shape[0] // ROWS
-    BN: gl.constexpr = w_desc.block_shape[0]
-    BKB: gl.constexpr = w_desc.block_shape[1]
-    BKS: gl.constexpr = BKB * 2 // SCALE_BLOCK
-    KW: gl.constexpr = 4 if BKS >= 4 else BKS
+    STEPS: gl.constexpr = x_smem.shape[0]
+    BK: gl.constexpr = w_desc.block_shape[1] * 2
     BUFFERS: gl.constexpr = w_ring.shape[0]
-    AHEAD: gl.constexpr = _in_flight(BUFFERS, STEPS)
-    nw: gl.constexpr = gl.num_warps()
-    layout: gl.constexpr = acc_layout(nw, BN)
-    a_layout: gl.constexpr = _operand_layout(0, nw, BN)
-    b_layout: gl.constexpr = _operand_layout(1, nw, BN)
-    as_layout: gl.constexpr = cdna5.get_wmma_scale_layout(a_layout, [ROWS, BKS])
-    bs_layout: gl.constexpr = cdna5.get_wmma_scale_layout(b_layout, [BN, BKS])
-    acc = gl.zeros((ROWS, BN), gl.float32, layout)
+    AHEAD: gl.constexpr = in_flight(BUFFERS, STEPS)
+    acc = zeros(w_ring)
     for t in gl.static_range(STEPS):
-        # Steps t .. t + AHEAD - 1 are in flight, two loads each; each wave
-        # waits for its part of step t, then the barrier makes every wave's
-        # part visible and ends every wave's reads of step t - 1.
+        # Steps t .. t + AHEAD - 1 are in flight, two loads each.
         cdna5.tdm.async_wait(2 * _later(t, AHEAD, STEPS))
         gl.barrier()
         if t + AHEAD < STEPS:
             # Into step t - 1's buffer.
-            _issue(w_desc, s_desc, w_ring, s_ring, n0, k0, t + AHEAD)
-        b = t % BUFFERS
-        a = x_smem.slice(t * ROWS, ROWS, 0).load(layout=a_layout)
-        a_s = xs_smem.slice(t * ROWS, ROWS, 0).load(layout=as_layout)
-        w = w_ring.index(b).permute([1, 0]).load(layout=b_layout)
-        # The GFX1250 preshuffled scale row back to [BN, BK / 32], as
-        # MoEProgramBase.issue_local_loads reads it.
-        w_s = (
-            s_ring.index(b)
-            .reshape((BN // PRESHUFFLE, BKS // KW, PRESHUFFLE // 4, 4, KW))
-            .permute((0, 3, 2, 1, 4))
-            .reshape((BN, BKS))
-            .load(layout=bs_layout)
-        )
-        acc = cdna5.wmma_scaled(a, a_s, "e2m1", w, w_s, "e2m1", acc)
+            issue_step(
+                w_desc,
+                s_desc,
+                w_ring,
+                s_ring,
+                n0,
+                k0 + (t + AHEAD) * BK,
+                (t + AHEAD) % BUFFERS,
+            )
+        acc = mma_step(acc, x_smem, xs_smem, w_ring, s_ring, t, t % BUFFERS)
     return acc
 
 

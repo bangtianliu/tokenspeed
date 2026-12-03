@@ -82,10 +82,10 @@ def mxgemv_kernel(
     for t in gl.static_range(STEPS):
         kb = k0 // 2 + t * (BK // 2)
         v = gl.load(x + r * (K // 2) + kb + c, mask=(r < rows) & (c >= 0), other=0)
-        x_smem.slice(t * 16, 16, 0).store(v)
+        x_smem.index(t).store(v)
         ks = k0 // 32 + t * (BK // 32)
         v = gl.load(xs + r * (K // 32) + ks + cs, mask=(r < rows) & (cs >= 0), other=0)
-        xs_smem.slice(t * 16, 16, 0).store(v)
+        xs_smem.index(t).store(v)
     gl.barrier()
     acc = mxgemv.gemv(x_smem, xs_smem, w_desc, s_desc, w_ring, s_ring, n0, k0)
     ri, ci = mxgemv.result_indices(acc)
