@@ -199,6 +199,7 @@ if current_platform().is_amd:
         "mha_decode_with_kvcache",
         name="gluon_mha_decode_paged_gfx1250",
         solution="gluon",
+        features={"rmsnorm_output_gate"},
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
             max_arch_version=ArchVersion(12, 5),
@@ -245,6 +246,8 @@ if current_platform().is_amd:
         k_scale: torch.Tensor | None,
         v_scale: torch.Tensor | None,
         enable_pdl: bool = False,
+        output_gate: torch.Tensor | None = None,
+        output_gate_eps: float | None = None,
     ) -> torch.Tensor:
         del enable_pdl  # no programmatic dependent launch on AMD
         if logit_cap != 0.0 or sinks is not None or return_lse:
@@ -266,6 +269,8 @@ if current_platform().is_amd:
             max_seqlen_q,
             window_left,
             softmax_scale,
+            output_gate,
+            output_gate_eps,
         )
 
     @register_kernel(

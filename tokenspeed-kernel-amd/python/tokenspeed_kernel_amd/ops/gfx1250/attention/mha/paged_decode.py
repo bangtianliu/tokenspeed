@@ -345,6 +345,36 @@ def gluon_mha_decode_paged_gfx1250(
     )
 
 
+@gluon.constexpr_function
+def _gate_values_per_lane(NUM_Q_HEADS, HEAD_DIM):
+    """Values of a head each lane holds in the Triton
+    ``weightless_rmsnorm_gated_sigmoid`` kernel, whose per-head sum of squares
+    the gated store must reproduce.
+
+    That kernel runs 4 waves of 32 lanes over one ``[next_power_of_2(heads),
+    head_dim]`` BF16 tile per token, and Triton's default layout spreads the
+    tile evenly over the lanes, at most one 16-byte vector (8 BF16 values) a
+    lane: 4 values at 8 heads, 8 from 16 up (64-wide heads).
+    """
+    separate_op_lanes = 4 * 32  # its num_warps times the gfx1250 wave size
+    vector_values = 8  # 16 bytes of BF16
+    per_lane = triton.next_power_of_2(NUM_Q_HEADS) * HEAD_DIM // separate_op_lanes
+    return max(1, min(per_lane, vector_values))
+
+
+@gluon.constexpr_function
+def _output_gate_layout(NUM_Q_HEADS, HEAD_DIM, NUM_WARPS):
+    """The layout the gated store normalizes a head in: that of the separate
+    op's tile (``_gate_values_per_lane`` values a lane, the rest of the head
+    across lanes), so a head's sum of squares reduces in the same order. Each
+    reduce program holds one head; the other lanes of a wave replicate it."""
+    per_lane = _gate_values_per_lane(NUM_Q_HEADS, HEAD_DIM)
+    head_lanes = HEAD_DIM // per_lane
+    return gl.BlockedLayout(
+        [1, per_lane], [32 // head_lanes, head_lanes], [NUM_WARPS, 1], [1, 0]
+    )
+
+
 @gluon.jit(
     do_not_specialize=[
         "num_splits",
@@ -352,12 +382,14 @@ def gluon_mha_decode_paged_gfx1250(
         "stride_mid_oh",
         "stride_mid_lt",
         "stride_mid_lh",
+        "gate_stride",
     ]
 )
 def gluon_mha_decode_paged_reduce_gfx1250(
     mid_o_ptr,
     mid_lse_ptr,
     out_ptr,
+    gate_ptr,
     num_splits,
     stride_mid_ot,
     stride_mid_oh,
@@ -366,13 +398,25 @@ def gluon_mha_decode_paged_reduce_gfx1250(
     stride_mid_lh,
     stride_ot,
     stride_oh,
+    gate_stride,
     HEAD_DIM: gl.constexpr,
     BLOCK_S: gl.constexpr,
+    GATED: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    GATE_EPS: gl.constexpr,
 ):
     """Merge one (row, head)'s split partials by their base-2 LSE.
 
     One pass over ``BLOCK_S`` splits at a time, rescaling the running sum to
     each chunk's maximum. A row with no visible key writes 0.
+
+    ``GATED`` stores ``rmsnorm(o) * sigmoid(gate)`` instead, with the BF16 gate
+    row ``gate_ptr[row * gate_stride + head * HEAD_DIM]``: weightless RMSNorm
+    over the head of the output rounded to the output dtype, then the sigmoid
+    gate. Bitwise equal to storing the output and running
+    ``weightless_rmsnorm_gated_sigmoid`` on its ``NUM_Q_HEADS`` heads with
+    ``GATE_EPS``: same layout (``_output_gate_layout``), same arithmetic,
+    ``tl.sigmoid`` written out.
     """
     token = gl.program_id(0).to(gl.int64)
     head = gl.program_id(1)
@@ -405,10 +449,30 @@ def gluon_mha_decode_paged_reduce_gfx1250(
         total = total * scale + gl.sum(weight, 0)
         m = m_new
     out = gl.where(total > 0.0, acc / gl.where(total > 0.0, total, 1.0), 0.0)
-    gl.store(
-        out_ptr + token * stride_ot + head * stride_oh + cols,
-        out.to(out_ptr.dtype.element_ty),
-    )
+    if GATED:
+        gate_layout: gl.constexpr = _output_gate_layout(
+            NUM_Q_HEADS, HEAD_DIM, gl.num_warps()
+        )
+        gate_cols = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, gate_layout))
+        values = gl.convert_layout(
+            out.to(out_ptr.dtype.element_ty), gl.SliceLayout(0, gate_layout)
+        )
+        values = gl.expand_dims(values, 0).to(gl.float32)
+        gate = gl.load(gate_ptr + token * gate_stride + head * HEAD_DIM + gate_cols)
+        gate = gl.expand_dims(gate, 0).to(gl.float32)
+        variance = gl.sum(values * values, axis=1) / HEAD_DIM
+        gated = (
+            values * gl.rsqrt(variance[:, None] + GATE_EPS) * (1 / (1 + gl.exp(-gate)))
+        )
+        gl.store(
+            out_ptr + token * stride_ot + head * stride_oh + gate_cols[None, :],
+            gated.to(out_ptr.dtype.element_ty),
+        )
+    else:
+        gl.store(
+            out_ptr + token * stride_ot + head * stride_oh + cols,
+            out.to(out_ptr.dtype.element_ty),
+        )
 
 
 def select_waves(folded_rows: int, batch_pages: int) -> int:
@@ -446,6 +510,8 @@ def launch_gluon_mha_decode_paged_gfx1250(
     max_seqlen_q: int,
     window_left: int,
     softmax_scale: float | None,
+    output_gate: torch.Tensor | None = None,
+    output_gate_eps: float | None = None,
 ) -> torch.Tensor:
     """Paged causal decode of ``max_seqlen_q`` rows per request.
 
@@ -464,6 +530,12 @@ def launch_gluon_mha_decode_paged_gfx1250(
         max_seqlen_q: Query rows per request.
         window_left: Exclusive left sliding window, or -1 for full attention.
         softmax_scale: Logit scale; ``head_dim ** -0.5`` when None.
+        output_gate: Optional BF16 gate logits ``[rows, num_q_heads *
+            head_dim]`` with a unit inner stride; the output is then
+            ``weightless_rmsnorm_gated_sigmoid(output, output_gate)`` with the
+            same bits, computed in the merge's store.
+        output_gate_eps: The gated RMSNorm's epsilon; given exactly with
+            ``output_gate``.
 
     Returns:
         ``[requests * max_seqlen_q, num_q_heads, head_dim]`` output, BF16 for
@@ -494,6 +566,18 @@ def launch_gluon_mha_decode_paged_gfx1250(
         raise TypeError("page_table and cache_seqlens must be int32")
     if page_table.stride(1) != 1:
         raise ValueError("page_table rows must be contiguous")
+    if (output_gate is None) != (output_gate_eps is None):
+        raise ValueError("output_gate and output_gate_eps come together")
+    if output_gate is not None and (
+        output_gate.shape != (total_rows, num_q_heads * head_dim)
+        or output_gate.dtype != torch.bfloat16
+        or output_gate.stride(1) != 1
+        or q.dtype == torch.float16
+    ):
+        raise ValueError(
+            f"output_gate must be BF16 [{total_rows}, {num_q_heads * head_dim}] "
+            f"with a unit inner stride, for a BF16 output"
+        )
 
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     out_dtype = torch.bfloat16 if is_fp8 else q.dtype
@@ -558,10 +642,12 @@ def launch_gluon_mha_decode_paged_gfx1250(
         NUM_STAGES=NUM_STAGES,
         num_warps=waves,
     )
+    gated = output_gate is not None
     gluon_mha_decode_paged_reduce_gfx1250[(total_rows, num_q_heads)](
         mid_o,
         mid_lse,
         output,
+        output_gate if gated else output,
         num_splits,
         mid_o.stride(0),
         mid_o.stride(1),
@@ -570,8 +656,12 @@ def launch_gluon_mha_decode_paged_gfx1250(
         mid_lse.stride(1),
         output.stride(0),
         output.stride(1),
+        output_gate.stride(0) if gated else 0,
         HEAD_DIM=head_dim,
         BLOCK_S=_REDUCE_BLOCK_S,
+        GATED=gated,
+        NUM_Q_HEADS=num_q_heads if gated else 0,
+        GATE_EPS=output_gate_eps if gated else 0.0,
         num_warps=_REDUCE_WARPS,
     )
     return output

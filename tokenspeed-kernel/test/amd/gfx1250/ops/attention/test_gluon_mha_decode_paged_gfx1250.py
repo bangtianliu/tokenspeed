@@ -309,3 +309,115 @@ def test_unsupported_arguments_are_rejected():
         impl(**{**common, "logit_cap": 30.0})
     with pytest.raises(ValueError, match="block"):
         impl(**{**common, "logit_cap": 0.0, "k_scale": torch.ones(1, device="cuda")})
+
+
+def _gate(rows, num_q_heads, head_dim, seed):
+    """BF16 gate logits as a strided view: the gate columns of a fused
+    QKV-gate projection."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    width = num_q_heads * head_dim
+    fused = torch.randn(rows, 3 * width, device="cuda", generator=generator)
+    return fused.bfloat16()[:, width : 2 * width]
+
+
+# Per-rank heads of a 128-head model over TP16 / TP8 / TP4 / TP2: the separate
+# op's Triton layout holds 4 / 8 / 8 / 8 values of a head a lane. Muse Spark
+# sliding and full layers, one decode row and a verify chain of 8; 64 requests
+# of 8 rows check 4k to 32k heads, since a head's sum of squares rounds
+# differently in another order only rarely.
+@pytest.mark.parametrize("num_q_heads", [8, 16, 32, 64])
+@pytest.mark.parametrize(
+    "seq_lens,q_len,window_left",
+    [
+        pytest.param([5000, 1234] * 32, 8, 2047, id="sliding-q8"),
+        pytest.param([9000, 65] * 32, 8, -1, id="full-q8"),
+        pytest.param([3000] * 64, 1, -1, id="full-q1"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_output_gate_is_bitwise_to_the_separate_gated_norm(
+    num_q_heads, seq_lens, q_len, window_left, dtype
+):
+    """With output_gate, the merge stores weightless_rmsnorm_gated_sigmoid of
+    the decode output bit for bit, and stores the same bits on every run."""
+    from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
+
+    q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_len, num_q_heads, num_q_heads // 8, 64, dtype, seed=num_q_heads
+    )
+    rows = q.shape[0]
+    gate = _gate(rows, num_q_heads, 64, seed=q_len)
+    args = (q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len, window_left)
+    plain = launch_gluon_mha_decode_paged_gfx1250(*args, None)
+    expected = weightless_rmsnorm_gated_sigmoid(
+        plain.view(rows, -1), gate, num_q_heads, 64, 1e-5, False
+    )
+    gated = launch_gluon_mha_decode_paged_gfx1250(*args, None, gate, 1e-5)
+    assert gated.dtype == torch.bfloat16
+    assert torch.equal(gated.view(rows, -1), expected)
+    for _ in range(3):
+        again = launch_gluon_mha_decode_paged_gfx1250(*args, None, gate, 1e-5)
+        assert torch.equal(gated, again)
+
+
+def test_decode_api_gates_in_the_paged_merge():
+    """Muse Spark's verify call with its output gate runs no separate gated
+    norm through the public API, and matches the ungated call followed by it."""
+    from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
+    from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
+    from torch.profiler import ProfilerActivity, profile
+
+    q, k_cache, v_cache, page_table, lens = _make(
+        [4000, 2500], 8, 32, 4, 64, torch.float8_e4m3fn, seed=13
+    )
+    rows = q.shape[0]
+    gate = _gate(rows, 32, 64, seed=14)
+    common = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=lens,
+        max_seqlen_k=4000,
+        max_seqlen_q=8,
+        window_left=2047,
+        block_draft=False,
+    )
+    expected = weightless_rmsnorm_gated_sigmoid(
+        mha_decode_with_kvcache(**common).reshape(rows, -1), gate, 32, 64, 1e-6, False
+    )
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        gated = mha_decode_with_kvcache(
+            **common, output_gate=gate, output_gate_eps=1e-6
+        )
+        torch.cuda.synchronize()
+    assert torch.equal(gated.reshape(rows, -1), expected)
+    names = [event.name for event in prof.events()]
+    assert any("gluon_mha_decode_paged_reduce_gfx1250" in name for name in names)
+    assert not any("gated_sigmoid" in name for name in names)
+
+
+def test_gate_strides_do_not_recompile():
+    q, k_cache, v_cache, page_table, lens = _make(
+        [3000, 100], 8, 32, 4, 64, torch.bfloat16, seed=5
+    )
+    args = (q, k_cache, v_cache, page_table, lens, 3000, 8, 2047, None)
+    launch_gluon_mha_decode_paged_gfx1250(*args, _gate(16, 32, 64, seed=1), 1e-5)
+    with assert_no_triton_compile(paged_decode.gluon_mha_decode_paged_reduce_gfx1250):
+        wide = torch.randn(16, 5 * 32 * 64, device="cuda").bfloat16()[:, 7 * 64 :][
+            :, : 32 * 64
+        ]
+        launch_gluon_mha_decode_paged_gfx1250(*args, wide, 1e-5)
+
+
+def test_malformed_output_gate_is_rejected():
+    q, k_cache, v_cache, page_table, lens = _make(
+        [100], 1, 32, 4, 64, torch.bfloat16, seed=1
+    )
+    args = (q, k_cache, v_cache, page_table, lens, 100, 1, -1, None)
+    with pytest.raises(ValueError, match="come together"):
+        launch_gluon_mha_decode_paged_gfx1250(*args, _gate(1, 32, 64, seed=2), None)
+    with pytest.raises(ValueError, match="output_gate must be BF16"):
+        launch_gluon_mha_decode_paged_gfx1250(
+            *args, _gate(1, 32, 64, seed=2).float(), 1e-5
+        )

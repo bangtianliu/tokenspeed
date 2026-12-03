@@ -2445,6 +2445,11 @@ request, in BF16, FP16 or unit-scale FP8.
 - Lengths, the page-table row stride and the split count are runtime
   values, so one binary serves every length, and a graph captured at one
   `max_seqlen_k` stays correct at any other.
+- With `output_gate` (BF16 `[rows, heads * head_dim]`, unit inner stride),
+  the merge stores `weightless_rmsnorm_gated_sigmoid` of the output with the
+  same bits (the `rmsnorm_output_gate` feature): it normalizes each head in
+  the separate op's Triton layout on 32-lane waves, so the head's sum of
+  squares reduces in the same order, and saves that op's launch.
 
 #### Algorithm
 
