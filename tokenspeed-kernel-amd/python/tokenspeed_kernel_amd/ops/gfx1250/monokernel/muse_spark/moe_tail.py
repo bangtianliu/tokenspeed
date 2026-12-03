@@ -55,7 +55,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
     norm_scales,
     sums_index,
@@ -227,6 +227,15 @@ def unpool_stage(mb, task, w, STAGE: gl.constexpr):
     ring = gemv.weight_ring(desc, UBUFFERS)
     gemv.prefetch(desc, ring, n0, k0, UK // UBK)
     xs = gemv.row_buffer(UBK, UK // UBK)
+    # Throttle: the 256 unpool CTAs wait here for most of the expert work,
+    # and all their waves spinning on the system-scope pairs of cmb delay
+    # the peers' stores into this rank by milliseconds (at one row). Wave 0
+    # waits first, on the last pair of each of the part's two comb tasks,
+    # in the last row.
+    lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
+    mb.row(R - 1).pre_poll(
+        "cmb", k0 // 2 + (lanes % 2) * (COMB_COLS // 2) + COMB_COLS // 2 - 1
+    )
     gemv.store_pair_rows(xs, mb, "cmb", k0)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
