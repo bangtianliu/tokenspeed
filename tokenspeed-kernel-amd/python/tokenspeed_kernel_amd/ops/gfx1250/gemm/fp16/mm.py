@@ -61,6 +61,7 @@ _WARP_BASES_N4 = ((0, 1), (0, 2))
 # Narrow-N, long-K decode tiles; see _use_wide_split_tiles.
 _WIDE_BLOCK_N = 64
 _WIDE_BUFFERS = 6
+_WIDE_MIN_K = 8192
 _LARGEM_SHAPES = {
     (512, 3072),
     (768, 7168),
@@ -478,9 +479,16 @@ def _use_wide_split_tiles(n: int, k: int) -> bool:
     quarter of the CUs, measured on MI455X (8 rows, us): 4096 x 8192 8.06 ->
     6.97, 2048 x 8192 6.25 -> ~5.6, 1152 x 8192 5.84 -> ~4.7, 4608 x 8192
     8.15 -> 7.80. Wide-N weights (32-column tiles from 192 tiles) already
-    fill the CUs and stay as they are.
+    fill the CUs and stay as they are. Below K = 8192 the split's partials
+    and reduce cost more than the shorter panel saves: 4096 x 4096 1 / 8 rows
+    5.27 / 5.58 against 4.72 / 5.36, 2048 x 7168 16 rows 6.90 against 6.40.
     """
-    if n % _WIDE_BLOCK_N or k % 256 or (n % 32 == 0 and n // 32 >= 192):
+    if (
+        n % _WIDE_BLOCK_N
+        or k < _WIDE_MIN_K
+        or k % 256
+        or (n % 32 == 0 and n // 32 >= 192)
+    ):
         return False
     tiles = n // _WIDE_BLOCK_N
     split = _dense_split_k(n, _WIDE_BLOCK_N, k // 256, _WIDE_BUFFERS)

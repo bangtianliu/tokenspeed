@@ -122,10 +122,12 @@ def test_dense_short_k_drains_tdm(k):
         (4096, 8192, True),
         (2048, 8192, True),
         (1152, 8192, True),
-        # Wide N fills the CUs with 32-column tiles; short K splits too few
-        # tiles to fill a quarter of them.
+        # Wide N fills the CUs with 32-column tiles.
         (8192, 4096, False),
         (1024, 2048, False),
+        # Shorter K loses more to the split than the panel saves.
+        (4096, 4096, False),
+        (2048, 7168, False),
     ],
 )
 def test_dense_narrow_long_k_decode_rows_match_and_reuse_compilation(n, k, wide):

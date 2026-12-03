@@ -859,7 +859,7 @@ up-projection add3 shapes.
   4, or 8 and divide the K tiles. A split greater than 1 must also leave each
   split at least one full TDM pipeline.
 - With `split_k=None`, up to 16 rows of a narrow-N weight (fewer than 192
-  32-column tiles) with `K` divisible by 256 take 64-column, four-wave tiles
+  32-column tiles) with `K` at least 8192 and divisible by 256 take 64-column, four-wave tiles
   split along K by the same rule, when tiles times split cover at least a
   quarter of the CUs (`_use_wide_split_tiles`). One or two waves per CU
   streaming a long K panel leave HBM latency exposed: on MI455X at 8 / 16
