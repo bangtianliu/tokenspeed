@@ -1,0 +1,308 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""One Muse Spark decode layer (MXFP4 experts) of one TP4 rank as one
+persistent launch on gfx1250.
+
+Rank ``r`` owns hidden columns ``2048 r ..``: it keeps that slice of the
+FP32 residual, and every rank keeps the whole BF16 attention input. The
+stages, in the order a CTA runs its tasks (see each module):
+
+* attention: qkvg, gate, head, attn, merge (``qkvg``, ``attention``);
+* output projection and attention tail: oproj, tail1, tail2 (``attn_tail``);
+* routing and pooler: router, topk, pool, pred (``moe_route``, ``moe_pool``);
+* experts: slt, xq, ex1, ex2 (``moe_experts``); a CTA issues its ex2 task's
+  first weights after its pooler tasks, before its slot table and ex1;
+* combine, post-expert projection and boundary: comb1, comb2, unpool, unr,
+  out (``moe_tail``).
+
+Every task polls only stages earlier in that order, on any CTA of any rank,
+so the grid cannot deadlock whatever the placement; the placement decides
+how long a task's CTA waits behind its earlier tasks. The peer regions'
+copy of a launch is ``layer & 1``, so consecutive layers alternate copies.
+
+This first composition places the stages for one decode row; the
+gfx950 layer's measured placements (``BASES`` there), the next-layer
+projection (qnext), the weight and code warm stages and the draft tap are
+not ported yet.
+"""
+
+from __future__ import annotations
+
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
+    attention,
+    attn_tail,
+    moe_experts,
+    moe_pool,
+    moe_route,
+    moe_tail,
+    qkvg,
+)
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
+    HIDDEN,
+    WORLD,
+)
+
+GRID = 256
+WAVES = 8
+MAX_ROWS = 16
+WINDOW = attention.WINDOW
+
+BASES = {
+    "qkvg": 0,
+    "gate": 80,
+    "head": 144,
+    "attn": 0,
+    "merge": 160,
+    "oproj": 0,
+    "tail": 64,
+    "router": 96,
+    "topk": 128,
+    "pool": 144,
+    "pred": 208,
+    "slt": 255,
+    "xq": 224,
+    "ex1": 0,
+    "ex2": 0,
+    "comb": 128,
+    "unpool": 0,
+    "unr": 0,
+    "out": 64,
+}
+
+
+def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:
+    """The plan of a full-attention (``full``) or sliding-window layer for
+    ``rows`` token rows: requests of ``chain`` tokens each, 1 for decode,
+    ``k + 1`` for a speculative verify of ``k`` draft tokens."""
+    if not 1 <= rows <= MAX_ROWS or rows % chain:
+        raise ValueError(
+            f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
+        )
+    splits = attention.FULL_SPLITS if full else attention.SLIDING_SPLITS
+    # Both kinds of layer lay the regions out alike (sized for the full
+    # layer's splits): consecutive launches of either kind share a scratch.
+    regions = (
+        qkvg.REGIONS
+        + attention.regions(attention.FULL_SPLITS)
+        + attn_tail.regions()
+        + moe_route.regions()
+        + moe_pool.regions()
+        + moe_experts.regions()
+        + moe_tail.regions()
+    )
+    b = BASES
+    stages = (
+        qkvg.stages({k: b[k] for k in ("qkvg", "gate")})
+        + attention.stages(
+            {k: b[k] for k in ("head", "attn", "merge")}, splits, rows, chain
+        )
+        + attn_tail.stages({k: b[k] for k in ("oproj", "tail")}, rows)
+        + moe_route.stages({k: b[k] for k in ("router", "topk")}, rows)
+        + moe_pool.stages({k: b[k] for k in ("pool", "pred")}, rows)
+        + moe_experts.stages({k: b[k] for k in ("slt", "xq", "ex1", "ex2")}, rows)
+        + moe_tail.stages({k: b[k] for k in ("comb", "unpool", "unr", "out")}, rows)
+    )
+    return Plan(
+        grid=GRID,
+        stages=stages,
+        regions=regions,
+        rows=rows,
+        chain=chain,
+        world=int(WORLD),
+        peers=attn_tail.PEERS
+        + moe_route.PEERS
+        + moe_pool.PEERS
+        + moe_experts.PEERS
+        + moe_tail.PEERS,
+        flags=attn_tail.FLAGS,
+    )
+
+
+# The layer index changes every launch, and the page-table row stride with
+# the request lengths: runtime values, so they never compile a new binary.
+@gluon.jit(do_not_specialize=("layer", "table_stride"))
+def gluon_muse_spark_layer_gfx1250(
+    scratch,
+    step,
+    layer,
+    bases,
+    attn_ops,
+    table_stride,
+    moe_ops,
+    expert_ops,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+    SPLITS: gl.constexpr,
+    WIN: gl.constexpr,
+    ROPE: gl.constexpr,
+):
+    """One decode step of one layer on rank ``RANK``.
+
+    ``attn_ops``: (QKVG weight BF16 ``[4608, 8192]``, attention input ``a``
+    BF16 ``[rows, 8192]``, ``seq_len``, KV write slot, page table, K cache,
+    V cache, cos / sin, o_proj weight, residual slice ``h`` FP32 ``[rows,
+    2048]``, attention gate ``alpha`` (owned), ``beta``, pre-FFN gain).
+    ``table_stride``: the page-table row stride.
+    ``moe_ops``: (router weight, router bias, pooler rows, pre-expert gain,
+    post-expert gain, post-expert projection rows, post-FFN gain, FFN gate
+    ``alpha`` (owned), ``beta`` (all 8192 columns), next input gain (all
+    8192 columns), residual output FP32 ``[rows, 2048]``, next attention
+    input BF16 ``[rows, 8192]``).
+    ``expert_ops``: (w13, w13 scales, w2, w2 scales, then the 8 strides:
+    w13's expert and row strides, its scales', then w2's and its scales').
+    Each stage's own docstring gives its tensors' layouts.
+    """
+    peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, None, peers)
+    (
+        w_qkvg,
+        a_in,
+        seq_len,
+        slot,
+        page_table,
+        k_cache,
+        v_cache,
+        cos_sin,
+        w_o,
+        h_in,
+        alpha1,
+        beta1,
+        pre_gain,
+    ) = attn_ops
+    (
+        router_w,
+        router_bias,
+        w_pool,
+        pre_exp_gain,
+        pen_gain,
+        w_post,
+        post_gain,
+        alpha2,
+        beta2,
+        in_gain,
+        h_next,
+        a_out,
+    ) = moe_ops
+    (
+        w13,
+        s13,
+        w2,
+        s2,
+        s13_we,
+        s13_wn,
+        s13_se,
+        s13_sn,
+        s2_we,
+        s2_wn,
+        s2_se,
+        s2_sn,
+    ) = expert_ops
+
+    task, active = schedule.stage_task(PLAN, "qkvg")
+    if active:
+        qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
+    task, active = schedule.stage_task(PLAN, "gate")
+    if active:
+        qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN, "gate")
+    task, active = schedule.stage_task(PLAN, "head")
+    if active:
+        attention.head_stage(
+            mb, task, seq_len, slot, k_cache, v_cache, cos_sin, ROPE, "head"
+        )
+    # Several requests' attention tasks may outnumber the CTAs: rounds.
+    G: gl.constexpr = schedule.grid(PLAN)
+    attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
+    for i in range(attn_rounds):
+        attention.attn_stage(
+            mb,
+            attn_task + i * G,
+            seq_len,
+            page_table,
+            table_stride,
+            k_cache,
+            v_cache,
+            cos_sin,
+            ROPE,
+            SPLITS,
+            WIN,
+            "attn",
+        )
+    merge_task, merge_rounds = schedule.stage_rounds(PLAN, "merge")
+    for i in range(merge_rounds):
+        attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
+    task, active = schedule.stage_task(PLAN, "oproj")
+    if active:
+        attn_tail.oproj_stage(mb, task, w_o, RANK, "oproj")
+    task, active = schedule.stage_task(PLAN, "tail1")
+    if active:
+        attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, RANK)
+    task, active = schedule.stage_task(PLAN, "router")
+    if active:
+        moe_route.router_stage(
+            mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK, "router"
+        )
+    task, active = schedule.stage_task(PLAN, "topk")
+    if active:
+        moe_route.topk_stage(mb, task, router_bias, "topk")
+    task, active = schedule.stage_task(PLAN, "pool")
+    if active:
+        moe_pool.pool_stage(mb, task, w_pool, "pool")
+    task, active = schedule.stage_task(PLAN, "pred")
+    if active:
+        moe_pool.pred_stage(mb, task, RANK, "pred")
+    # ex2's first weights stream once routing names row 0's picks, ahead of
+    # the CTA's slot table and ex1 task.
+    task2, active2 = schedule.stage_task(PLAN, "ex2")
+    w_ring, s_ring = moe_experts.ex2_rings()
+    if active2:
+        moe_experts.ex2_issue(
+            mb, task2, w_ring, s_ring, w2, s2, s2_we, s2_wn, s2_se, s2_sn
+        )
+    task, active = schedule.stage_task(PLAN, "slt")
+    if active:
+        moe_experts.slot_table_stage(mb, "slt")
+    task, active = schedule.stage_task(PLAN, "xq")
+    if active:
+        moe_experts.xq_stage(mb, task, pre_exp_gain, "xq")
+    task, active = schedule.stage_task(PLAN, "ex1")
+    if active:
+        moe_experts.ex1_stage(mb, task, w13, s13, s13_we, s13_wn, s13_se, s13_sn, "ex1")
+    if active2:
+        moe_experts.ex2_stage(
+            mb, task2, w_ring, s_ring, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2"
+        )
+    task, active = schedule.stage_task(PLAN, "comb1")
+    if active:
+        moe_tail.comb_stages(mb, task, pen_gain, RANK)
+    task, active = schedule.stage_task(PLAN, "unpool")
+    if active:
+        moe_tail.unpool_stage(mb, task, w_post, "unpool")
+    task, active = schedule.stage_task(PLAN, "unr")
+    if active:
+        moe_tail.unr_stage(mb, task, post_gain, alpha2, beta2, RANK, "unr")
+    task, active = schedule.stage_task(PLAN, "out")
+    if active:
+        moe_tail.out_stage(
+            mb, task, post_gain, beta2, in_gain, a_out, h_next, RANK, "out"
+        )
