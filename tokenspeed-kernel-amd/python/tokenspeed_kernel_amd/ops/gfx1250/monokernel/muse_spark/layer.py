@@ -46,7 +46,7 @@ not ported yet.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, stuck
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
@@ -66,6 +66,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
 GRID = 256
 WAVES = 8
 MAX_ROWS = 16
+# Rows of a launch's stuck-poll record buffer: a record per wave of the
+# layer's CTAs, then the header.
+STUCK_ROWS = stuck.buffer_rows(GRID, WAVES)
 WINDOW = attention.WINDOW
 
 BASES = {
@@ -157,6 +160,7 @@ def gluon_muse_spark_layer_gfx1250(
     WIN: gl.constexpr,
     ROPE: gl.constexpr,
     WHOLE_ROWS: gl.constexpr,
+    stuck_rec=None,
 ):
     """One decode step of one layer on rank ``RANK``.
 
@@ -172,12 +176,17 @@ def gluon_muse_spark_layer_gfx1250(
     8192]``). ``WHOLE_ROWS``: the residual output holds whole FP32 rows
     ``[rows, 8192]`` (after the last monokernel layer, or before a layer a
     draft taps), else the owned columns ``[rows, 2048]``.
+    ``stuck_rec``: None, or a host-visible ``int64 [STUCK_ROWS,
+    mailbox.STUCK_WORDS]`` stuck-poll record buffer (``stuck.stuck_buffer``):
+    a poll that gives up records what it waited for there before the trap.
     ``expert_ops``: (w13, w13 scales, w2, w2 scales, then the 8 strides:
     w13's expert and row strides, its scales', then w2's and its scales').
     Each stage's own docstring gives its tensors' layouts.
     """
     peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
-    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, None, peers)
+    mb = mailbox.Mailbox(
+        scratch, mailbox.launch_tag(step, layer), PLAN, None, peers, stuck_rec
+    )
     (
         w_qkvg,
         a_in,

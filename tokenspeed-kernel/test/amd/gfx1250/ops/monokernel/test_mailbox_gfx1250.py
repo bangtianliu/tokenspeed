@@ -495,7 +495,9 @@ if is_cdna5():
         assert rec["payload"] == 0
         pair = (rec["address"] - head["scratch_ptr"]) // 8
         assert stuck.locate(plan, pair) == ("flag", 1, 37, 0)
-        assert rec["trap"] - rec["start"] >= POLL_TIMEOUT_MANTISSA << 10
+        # The current tag with another payload is no flag that a producer
+        # writes: the poll stops at once instead of waiting out its bound.
+        assert rec["trap"] >= rec["start"]
 
     # Mailbox.check_parity: a launch fails stop when its peer-region parity
     # repeats the last launch's (the copies must alternate, see Peers).

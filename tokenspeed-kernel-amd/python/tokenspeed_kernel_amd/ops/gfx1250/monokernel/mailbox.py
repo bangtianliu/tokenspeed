@@ -37,6 +37,9 @@ Memory rules on gfx950 (coarse-grained VRAM):
   ``sc1`` load flood starves the producers' stores and the grid livelocks.
   :func:`pre_poll` lets one wave spin on one hint pair per producer before the
   payload :func:`poll`. The poll then usually succeeds on its first load.
+  Every poll, flags included, sleeps between retries: on gfx1250 the
+  waves that wait on a flag at one row (hundreds) otherwise starve the
+  producers, and a launch takes seconds or traps.
 
 Across ranks (a plan of ``world`` > 1 on Iris's symmetric heap), a stage
 puts into another rank's copy of a peer region (:meth:`Mailbox.put_peer`):
@@ -331,16 +334,10 @@ def _stuck_record(pairs, ptrs, tmp, lane, mask, tag, start, now, rec, slot, fail
 
 
 @gluon.constexpr_function
-def _poll_timeout_ns(plan):
-    """The compiled plan's tagged-poll time bound, in ns, for flag polls."""
-    return (POLL_TIMEOUT_MANTISSA << plan.plan.poll_timeout_shift) * trace.TICK_NS
-
-
-@gluon.constexpr_function
 def _flag_stuck_asm(outputs, inputs):
     pairs, (tmp,), (lane,), (mask,), (saved_exec,) = outputs
     ptrs, failed, (tag,), (start,), (now,), (rec,), (slot,) = inputs
-    # Reload once after timeout: atomic_poll returns only success bits.
+    # Reload the pairs to record what the failed lanes saw.
     lines = [f"s_mov_b64 {saved_exec}, exec"]
     lines += [
         f"global_load_b64 {p}, {a}, off scope:SCOPE_SYS" for p, a in zip(pairs, ptrs)
@@ -924,26 +921,42 @@ class Mailbox:
             or schedule.is_flag(self.plan, region),
             "poll_flags on a peer region needs it declared in Plan.flags",
         )
+        # Throttled: wave 0 alone spins on its flags in the tagged poll's
+        # loop (which sleeps between retries) while the other waves wait at
+        # the barrier; then every wave polls its own, usually at once. At one
+        # row hundreds of waves wait on a flag, and their spinning starves
+        # the producers' stores: launches then take milliseconds to seconds,
+        # or trap. Then check the whole pair: a flag's payload is 1, and a
+        # pair of the current tag with another payload is no flag.
         ptrs = self.scratch + self._base(region) + indices
-        expected = (self.tag.to(gl.int64) << 32) | 1
-        # The clock reads serve only the stuck record: a mailbox without a
-        # stuck buffer skips them.
-        if self.stuck is not None:
-            start = trace.now()
-        ready = gl.atomic_poll(
-            ptrs,
-            expected,
-            sem="relaxed",
-            scope="sys" if schedule.is_peer(self.plan, region) else "gpu",
-            timeout_ns=gl.full((), _poll_timeout_ns(self.plan), gl.int64),
+        lanes = gl.arange(0, 32 * gl.num_warps(), lane_layout(gl.num_warps()))
+        _poll_n(
+            self.scratch + self._base(region),
+            (indices,),
+            self.tag,
+            (lanes < 32).to(gl.int32),
+            _scope(self.plan, region),
+            self.stuck,
+            self.plan,
         )
-        failed = (~ready).to(gl.int32)
+        gl.barrier()
+        (pairs,) = _poll_n(
+            self.scratch + self._base(region),
+            (indices,),
+            self.tag,
+            _spin_all(),
+            _scope(self.plan, region),
+            self.stuck,
+            self.plan,
+        )
+        wrong = pairs != ((self.tag.to(gl.int64) & 0xFFFFFFFF) << 32) | 1
+        failed = wrong.to(gl.int32)
         for _ in gl.static_range(len(indices.shape)):
             failed = gl.sum(failed, 0)
         if failed != 0:
             if self.stuck is not None:
                 now = trace.now()
-                _record_flag_timeout(ptrs, ~ready, self.tag, start, now, self.stuck)
+                _record_flag_timeout(ptrs, wrong, self.tag, now, now, self.stuck)
             _trap()
 
     @gluon.jit

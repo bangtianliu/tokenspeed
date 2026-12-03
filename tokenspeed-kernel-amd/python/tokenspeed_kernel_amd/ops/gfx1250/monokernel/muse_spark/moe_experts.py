@@ -141,7 +141,13 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
             reads=("slt", "sltf", "xq", "xqf"),
             writes=("p1", "h1"),
         ),
-        Stage("ex2", int(EX2_TASKS), ex2, reads=("slt", "sltf", "h1"), writes=("rr",)),
+        Stage(
+            "ex2",
+            int(EX2_TASKS),
+            ex2,
+            reads=("route", "slt", "sltf", "h1"),
+            writes=("rr",),
+        ),
     )
 
 
