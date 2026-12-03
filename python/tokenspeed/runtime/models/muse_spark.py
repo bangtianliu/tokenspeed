@@ -4032,22 +4032,32 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             # flag that would never apply.
             raise RuntimeError(_payload_refusal(f"Iris is not prepared: {unprepared}"))
         if unprepared is not None:
-            if self.model.config.decode_monokernel:
-                # The launches' mailbox scratch lives on the Iris heap that
-                # this prepares: without it no layer could launch.
-                raise RuntimeError(
-                    f"--decode-monokernel: Muse Spark's Iris collectives are "
-                    f"not prepared ({unprepared}), and the decode monokernels "
-                    "need their heap. Serve without --decode-monokernel."
-                )
             # Only the Iris intermediate exchange uses the column-split down
             # copy; free it before the KV cache is sized.
             for layer in self.model.layers:
                 layer.mlp.down_columns = None
-            if _lamport_boundary_applies(
+            lamport = _lamport_boundary_applies(
                 mapping
-            ) and backend.prepare_all_reduce_runtime(group, torch.bfloat16):
+            ) and backend.prepare_all_reduce_runtime(group, torch.bfloat16)
+            if lamport:
                 self._prepare_lamport_boundary(backend, group, max_num_tokens)
+            if self.model.config.decode_monokernel:
+                if not lamport:
+                    # The launches' mailbox scratch lives on the Iris heap:
+                    # without it no layer could launch.
+                    raise RuntimeError(
+                        f"--decode-monokernel: Muse Spark's Iris collectives are "
+                        f"not prepared ({unprepared}), nor gfx1250's Lamport "
+                        "boundary, and the decode monokernels need their heap. "
+                        "Serve without --decode-monokernel."
+                    )
+                # gfx1250: the scratch is on the heap the boundary prepared.
+                prepare_monokernel_state(
+                    self.model,
+                    process_group_manager.get_device_process_group(group),
+                    process_group_manager.get_process_group("gloo", group),
+                    group.index(dist.get_rank()),
+                )
             return False
         from tokenspeed_kernel.ops.communication._iris.muse_spark import (
             prepare_muse_communication,

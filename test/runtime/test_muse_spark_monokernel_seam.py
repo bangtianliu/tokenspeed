@@ -50,7 +50,8 @@ from tokenspeed.runtime.models import muse_spark  # noqa: E402
 from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     HIDDEN,
     MAX_ROWS,
-    NOT_TP8,
+    NO_WHOLE_ROWS,
+    NOT_ONE_GROUP,
     OTHER_CONSTANTS,
     OTHER_KV,
     OTHER_SHAPES,
@@ -60,6 +61,7 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     enable_decode_monokernels,
     hands_whole_rows,
     kv_reasons,
+    layer_features,
     model_reasons,
     projection_hand_off,
     reserve_monokernel_heap,
@@ -163,7 +165,7 @@ def test_the_served_drafts_taps_are_stored_by_the_launches() -> None:
     taps layers 2, 17, 31, 45 and 60. Each follows a launching layer, so the
     launches store all five taps (one slot each, in layer order) and the
     launches before them keep the owned-columns hand-off."""
-    fused = dict.fromkeys(range(1, 61))
+    fused = {i: _fused(_GFX950_FEATURES) for i in range(1, 61)}
     taps = [2, 17, 31, 45, 60]
     slots = MuseSparkMonokernelState.store_tap_slots(fused, taps)
     assert slots == {2: 0, 17: 1, 31: 2, 45: 3, 60: 4}
@@ -178,7 +180,7 @@ def test_a_tap_after_a_regular_layer_leaves_every_tap_to_the_capture() -> None:
     """Layer 1's entering residual comes from regular layer 0, which no launch
     stores: then the model's regular capture serves every tap, and the
     launches before the other tapped layers gather whole rows for it."""
-    fused = dict.fromkeys(range(1, 61))
+    fused = {i: _fused(_GFX950_FEATURES) for i in range(1, 61)}
     taps = [1, 17, 31]
     assert MuseSparkMonokernelState.store_tap_slots(fused, taps) == {}
     assert hands_whole_rows(16, set(fused), frozenset(taps), False)
@@ -260,38 +262,122 @@ def _config(**overrides) -> MuseSparkConfig:
     )
 
 
-def _mapping(moe_tp: int, moe_ep: int) -> Mapping:
+def _mapping(moe_tp: int, moe_ep: int, tp: int = 8) -> Mapping:
     return Mapping(
         rank=0,
-        world_size=8,
-        attn_tp_size=8,
+        world_size=tp,
+        attn_tp_size=tp,
         attn_dp_size=1,
-        dense_tp_size=8,
+        dense_tp_size=tp,
         dense_dp_size=1,
         moe_tp_size=moe_tp,
         moe_ep_size=moe_ep,
         moe_dp_size=1,
         vision_tp_size=1,
-        vision_dp_size=8,
-        linear_attn_tp_size=8,
+        vision_dp_size=tp,
+        linear_attn_tp_size=tp,
         pp_size=1,
         pp_layer_partition=None,
-        nprocs_per_node=8,
+        nprocs_per_node=tp,
         nnodes=1,
         base_gpu_id=0,
         gpu_id_step=1,
     )
 
 
-def test_muse_spark_open_at_tp8_ep1_has_monokernels() -> None:
-    assert model_reasons(_config(), _mapping(8, 1)) == []
+@pytest.mark.parametrize("tp", [8, 4])
+def test_muse_spark_open_at_tp_ep1_has_monokernels(tp) -> None:
+    """MoE TP / EP1 over the attention group is served at TP8 (gfx950) and
+    TP4 (gfx1250); which group sizes a platform's kernel serves is the kernel
+    boundary's to refuse."""
+    assert model_reasons(_config(), _mapping(tp, 1, tp)) == []
 
 
 @pytest.mark.parametrize("moe_tp, moe_ep", [(1, 8), (4, 2), (2, 4)])
 def test_other_moe_splits_keep_the_regular_path(moe_tp, moe_ep) -> None:
-    """Only MoE TP8 / EP1 is served: on a TP1 / EP8 server a rank holds whole
-    experts, not the slice of every expert that the kernel reads."""
-    assert model_reasons(_config(), _mapping(moe_tp, moe_ep)) == [NOT_TP8]
+    """Only MoE TP / EP1 over the attention group is served: on a TP1 / EP8
+    server a rank holds whole experts, not the slice of every expert that the
+    kernel reads."""
+    assert model_reasons(_config(), _mapping(moe_tp, moe_ep)) == [NOT_ONE_GROUP]
+
+
+# The optional operands each platform's layer kernel registers.
+_GFX950_FEATURES = frozenset(
+    {"whole_rows", "draft_tap", "projection_hand_off", "warm_next"}
+)
+_GFX1250_FEATURES = frozenset({"whole_rows"})
+
+
+def _fused(features: frozenset[str], scratch_pairs: int = 4096):
+    from tokenspeed_kernel.ops.model.muse_spark.monokernel import FusedDecodeLayer
+
+    return FusedDecodeLayer(
+        decode=None,
+        weights=None,
+        scratch_pairs=scratch_pairs,
+        late_weights=None,
+        features=features,
+    )
+
+
+def test_the_launches_store_the_taps_only_where_the_kernel_does() -> None:
+    """A kernel without the draft tap (gfx1250) leaves every tap to the
+    regular capture, which reads the whole rows the launch before each
+    tapped layer stores."""
+    fused = {i: _fused(_GFX950_FEATURES) for i in range(1, 61)}
+    taps = [2, 31, 58]
+    assert MuseSparkMonokernelState.store_tap_slots(fused, taps) == {
+        2: 0,
+        31: 1,
+        58: 2,
+    }
+    fused = {i: _fused(_GFX1250_FEATURES) for i in range(1, 61)}
+    assert MuseSparkMonokernelState.store_tap_slots(fused, taps) == {}
+    assert layer_features(fused) == _GFX1250_FEATURES
+    # Owned columns between two launches; whole rows before tapped layer 31
+    # and before the regular layer 61.
+    assert not hands_whole_rows(29, fused, frozenset(taps), store_taps=False)
+    assert hands_whole_rows(30, fused, frozenset(taps), store_taps=False)
+    assert hands_whole_rows(60, fused, frozenset(taps), store_taps=False)
+
+
+@pytest.mark.parametrize("features", [_GFX1250_FEATURES, frozenset()])
+def test_a_layer_kernel_must_hand_whole_rows_to_the_regular_layer(
+    monkeypatch, features
+) -> None:
+    """The regular last layer reads the whole residual rows of the last
+    launch: a layer kernel that cannot store them fails startup, naming the
+    layers; one that can is served (TP4, as on gfx1250)."""
+    from tokenspeed_kernel.ops.communication import _iris
+
+    from tokenspeed.runtime.models import muse_spark_monokernel
+
+    model = torch.nn.Module()
+    model.config = _config()
+    model.mapping = _mapping(4, 1, 4)
+    model.layers = torch.nn.ModuleList(_UnpackedLayer() for _ in range(4))
+
+    def prepare(model, index):
+        if index in (0, len(model.layers) - 1):
+            return [muse_spark_monokernel.BOUNDARY_LAYER]
+        return _fused(features)
+
+    monkeypatch.setattr(muse_spark_monokernel, "prepare_layer", prepare)
+    monkeypatch.setattr(_iris, "_reserved", {})
+    if "whole_rows" not in features:
+        with pytest.raises(
+            ValueError, match=re.escape(f"{NO_WHOLE_ROWS}: layers 1, 2")
+        ):
+            enable_decode_monokernels(model)
+        return
+    enable_decode_monokernels(model)
+    assert [layer.fused is not None for layer in model.layers] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    assert "muse_spark_monokernel" in _iris._reserved
 
 
 class _UnpackedLayer(torch.nn.Module):
@@ -311,7 +397,9 @@ def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
     model.config = _config()
     model.mapping = _mapping(4, 2)
     model.layers = torch.nn.ModuleList(_UnpackedLayer() for _ in range(4))
-    with pytest.raises(ValueError, match=re.escape(f"{NOT_TP8}: layers 0, 1, 2, 3")):
+    with pytest.raises(
+        ValueError, match=re.escape(f"{NOT_ONE_GROUP}: layers 0, 1, 2, 3")
+    ):
         enable_decode_monokernels(model)
 
 
@@ -341,7 +429,11 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
     # Sliding and full layers' plans differ in size; the largest serves all.
     for index in range(1, 61):
         model.layers[index].fused = FusedDecodeLayer(
-            decode=None, weights=None, scratch_pairs=4096 + index, late_weights=None
+            decode=None,
+            weights=None,
+            scratch_pairs=4096 + index,
+            late_weights=None,
+            features=_GFX950_FEATURES,
         )
     model.layers_to_capture = taps
     monkeypatch.setattr(_iris, "_reserved", {})

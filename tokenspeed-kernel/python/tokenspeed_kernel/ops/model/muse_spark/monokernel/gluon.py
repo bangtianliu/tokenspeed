@@ -48,6 +48,16 @@ except ImportError:
     _muse_spark_layer = None
 
 try:
+    from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
+        launch as _muse_spark_launch_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
+        weights as _muse_spark_weights_gfx1250,
+    )
+except ImportError:
+    _muse_spark_launch_gfx1250 = None
+
+try:
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
         draft_context as _muse_spark_draft_context,
     )
@@ -61,6 +71,16 @@ except ImportError:
     _muse_spark_draft_context = None
     _muse_spark_draft_head = None
     _muse_spark_draft_layer = None
+
+
+def _moe_preprocessor(experts_kernel: str) -> Any:
+    """The weight preprocessor of the registered MoE apply kernel
+    ``experts_kernel``: the layout of the expert tensors it prepared."""
+    spec = KernelRegistry.get().get_by_name(experts_kernel)
+    preprocessor = None if spec is None else spec.weight_preprocessor
+    if isinstance(preprocessor, tuple):
+        preprocessor = preprocessor[1]
+    return preprocessor
 
 
 if _muse_spark_layer is not None:
@@ -93,12 +113,14 @@ if _muse_spark_layer is not None:
         from tokenspeed_kernel.ops.moe.gluon import gluon_mxfp4_gfx950_moe_weights
 
         tensors = dict(tensors)
+        world = tensors.pop("world")
+        if world != int(_muse_spark_weights.WORLD):
+            raise ValueError(
+                f"the gfx950 kernel serves a TP{int(_muse_spark_weights.WORLD)} "
+                f"group, not TP{world}"
+            )
         experts_kernel = tensors.pop("experts_kernel")
-        spec = KernelRegistry.get().get_by_name(experts_kernel)
-        preprocessor = None if spec is None else spec.weight_preprocessor
-        if isinstance(preprocessor, tuple):
-            preprocessor = preprocessor[1]
-        if preprocessor is not gluon_mxfp4_gfx950_moe_weights:
+        if _moe_preprocessor(experts_kernel) is not gluon_mxfp4_gfx950_moe_weights:
             raise ValueError(
                 f"experts: the monokernel reads the gfx950 gluon MXFP4 layout, "
                 f"not {experts_kernel}'s"
@@ -139,6 +161,7 @@ if _muse_spark_layer is not None:
         signatures=format_signatures("h", "dense", {torch.bfloat16}),
         priority=Priority.SPECIALIZED,
         traits=_MUSE_TRAITS,
+        features={"whole_rows", "draft_tap", "projection_hand_off", "warm_next"},
     )
     def gluon_muse_spark_layer_gfx950(
         *,
@@ -420,6 +443,111 @@ if _muse_spark_draft_layer is not None:
             step=step,
             peer_bases=peer_bases,
             trace_buf=None,
+            compile_only=compile_only,
+            **operands,
+        )
+
+
+if _muse_spark_launch_gfx1250 is not None:
+    _MUSE_GFX1250 = CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 5),
+        max_arch_version=ArchVersion(12, 5),
+        vendors=frozenset({"amd"}),
+    )
+    # One request's decode or verify (up to 8 rows), or two requests' (up to
+    # 16), a compile-time row count.
+    _MUSE_GFX1250_TRAITS = {
+        "rows": frozenset(range(1, _muse_spark_launch_gfx1250.MAX_ROWS + 1))
+    }
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_layer_prepare",
+        name="gluon_muse_spark_layer_prepare_gfx1250",
+        solution="gluon",
+        capability=_MUSE_GFX1250,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_MUSE_GFX1250_TRAITS,
+    )
+    def gluon_muse_spark_layer_prepare_gfx1250(
+        *, tensors: dict[str, Any], max_rows: int
+    ) -> tuple[Any, int, None]:
+        # The routed experts as the regular gfx1250 gluon MXFP4 MoE prepared
+        # them (gate and up rows interleaved, then K-packed and swizzled): the
+        # kernel reads them in place, so it serves only the MoE kernels whose
+        # weight preprocessor is that one. Imported here: that module defines
+        # it only on AMD platforms.
+        from tokenspeed_kernel.ops.moe.gluon import gluon_mxfp4_gfx1250_moe_weights
+
+        tensors = dict(tensors)
+        experts_kernel = tensors.pop("experts_kernel")
+        if _moe_preprocessor(experts_kernel) is not gluon_mxfp4_gfx1250_moe_weights:
+            raise ValueError(
+                f"experts: the monokernel reads the gfx1250 gluon MXFP4 layout, "
+                f"not {experts_kernel}'s"
+            )
+        weights = _muse_spark_weights_gfx1250.pack_layer(**tensors)
+        # One scratch serves launches of every row count up to max_rows.
+        scratch_pairs = _muse_spark_launch_gfx1250.scratch_pairs(weights.full, max_rows)
+        return weights, scratch_pairs, None
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_layer_decode",
+        name="gluon_muse_spark_layer_gfx1250",
+        solution="gluon",
+        capability=_MUSE_GFX1250,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_MUSE_GFX1250_TRAITS,
+        features={"whole_rows"},
+    )
+    def gluon_muse_spark_layer_gfx1250(
+        *,
+        weights: Any,
+        scratch: torch.Tensor,
+        step: torch.Tensor,
+        peer_bases: torch.Tensor,
+        layer_index: int,
+        chain: int,
+        whole_rows: bool,
+        tap: torch.Tensor | None,
+        tap_slot: int | None,
+        warm_next: Any,
+        proj_in: torch.Tensor | None,
+        proj_out: torch.Tensor | None,
+        stuck_rec: torch.Tensor | None,
+        compile_only: bool,
+        **operands: torch.Tensor,
+    ) -> None:
+        # The gfx1250 layer has no draft tap, next-layer projection hand-off,
+        # weight warm or stuck-poll record yet (its features say so): refuse
+        # them rather than drop them.
+        unsupported = [
+            name
+            for name, value in (
+                ("tap", tap),
+                ("tap_slot", tap_slot),
+                ("warm_next", warm_next),
+                ("proj_in", proj_in),
+                ("proj_out", proj_out),
+                ("stuck_rec", stuck_rec),
+            )
+            if value is not None and value is not False
+        ]
+        if unsupported:
+            raise ValueError(
+                f"the gfx1250 Muse Spark layer does not take {', '.join(unsupported)}"
+            )
+        _muse_spark_launch_gfx1250.launch_gluon_muse_spark_layer_gfx1250(
+            weights,
+            scratch=scratch,
+            step=step,
+            peer_bases=peer_bases,
+            layer_index=layer_index,
+            chain=chain,
+            whole_rows=whole_rows,
             compile_only=compile_only,
             **operands,
         )

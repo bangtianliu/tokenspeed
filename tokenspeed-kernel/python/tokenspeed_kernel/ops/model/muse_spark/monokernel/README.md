@@ -9,12 +9,23 @@ model are in the
 [Qwen4-Exp ops' README](../../qwen4_exp/monokernel/README.md). The gfx950
 kernels, their stages, and their placement are in
 [`gfx950/monokernel/muse_spark/README.md`](../../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/monokernel/muse_spark/README.md).
+gfx1250 has the target's layer kernel only (`gfx1250/monokernel/muse_spark/`).
 
 ## The ops
 
-Every launch runs on all 8 ranks of the TP8 group at once, and the ranks
-exchange values through the Iris symmetric heap (`peer_bases`). A prepare
-function returns `None` when the platform has no kernel for the layer.
+Every launch runs on all ranks of the tensor-parallel group at once (TP8 on
+gfx950, TP4 on gfx1250; `tensors["world"]` names the group's size and the
+packer refuses another), and the ranks exchange values through the Iris
+symmetric heap (`peer_bases`). A prepare function returns `None` when the
+platform has no kernel for the layer. The draft ops are gfx950's only:
+`muse_spark_draft_supported()` tells the runtime whether the draft takes
+them.
+
+A packed layer's `features` are its decode kernel's registered features,
+the optional operands it takes: `whole_rows`, `draft_tap` (`tap`),
+`projection_hand_off` (`proj_in` / `proj_out`) and `warm_next`. gfx950's
+takes all four, gfx1250's `whole_rows` only. A kernel refuses an operand it
+does not take rather than drop it, so the runtime passes only those.
 
 | Op | Packs or runs |
 |---|---|
@@ -43,6 +54,8 @@ compiles each binary before the first launch that needs all ranks.
 A poll that waits about a minute stops the launch with a GPU error. Before
 it stops, it writes what it waited for into the record buffer of
 `muse_spark_stuck_record` (`stuck_rec` of the launches), pinned host memory or
-a file that outlives the process. The record's `describe` turns the records
+a file that outlives the process. gfx1250's kernel keeps no record yet
+(`muse_spark_stuck_record_supported()`): its stuck poll stops the process
+without one. The record's `describe` turns the records
 into one line per stuck poll: the stage, region, row and pair, the tags, and
 the wait.

@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -50,7 +51,9 @@ __all__ = [
     "muse_spark_draft_head_scratch_pairs",
     "muse_spark_draft_layer_decode",
     "muse_spark_layer_decode",
+    "muse_spark_draft_supported",
     "muse_spark_stuck_record",
+    "muse_spark_stuck_record_supported",
     "prepare_muse_spark_draft_context",
     "prepare_muse_spark_draft_head",
     "prepare_muse_spark_draft_layer",
@@ -69,12 +72,18 @@ class FusedDecodeLayer:
             buffer serves every layer of a step.
         late_weights: int32 words of the packed weights that the layer's
             launch reads last, for the launch before it to warm, or None.
+        features: The decode kernel's registered features: which optional
+            operands of its ``*_decode`` op it takes. A layer launch's:
+            ``whole_rows`` (store whole residual rows), ``draft_tap``
+            (``tap``), ``projection_hand_off`` (``proj_in`` / ``proj_out``)
+            and ``warm_next``.
     """
 
     decode: Any
     weights: Any
     scratch_pairs: int
     late_weights: torch.Tensor | None
+    features: frozenset[str]
 
 
 def _select(mode: str, max_rows: int, solution: str | None):
@@ -106,17 +115,20 @@ def _prepare(
         weights=weights,
         scratch_pairs=scratch_pairs,
         late_weights=late_weights,
+        features=KernelRegistry.get().get_by_name(decode.name).features,
     )
 
 
 def prepare_muse_spark_layer(
     *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
 ) -> FusedDecodeLayer | None:
-    """Pack one TP8 rank's Muse Spark decoder layer for its monokernel.
+    """Pack one tensor-parallel rank's Muse Spark decoder layer for its
+    monokernel (TP8 on gfx950, TP4 on gfx1250).
 
     Args:
-        tensors: The rank's weights by role (see
-            ``tokenspeed_kernel_amd...muse_spark.weights.pack_layer``).
+        tensors: The rank's weights by role (see each vendor's
+            ``tokenspeed_kernel_amd...muse_spark.weights.pack_layer``), and
+            ``world``, the group's size, which the kernel must serve.
             ``experts`` holds the routed experts' ``(w13, w13 scales, w2, w2
             scales)`` as the regular gluon MXFP4 MoE prepared them; the
             kernel reads their storage in place. ``experts_kernel`` names
@@ -573,6 +585,33 @@ def muse_spark_draft_layer_decode(
 
 # Register the backends (side-effect imports).
 import tokenspeed_kernel.ops.model.muse_spark.monokernel.gluon  # noqa: E402,F401
+
+
+def muse_spark_stuck_record_supported() -> bool:
+    """Whether :func:`muse_spark_stuck_record` has a kernel here: launches
+    without one stop on a stuck poll too, but leave no record of it."""
+    try:
+        _select("muse_spark_stuck_record", 1, None)
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def muse_spark_draft_supported() -> bool:
+    """Whether the DFlash2 draft's monokernels (its layers, head and context
+    write) have kernels here. A platform with only the target's layer kernel
+    keeps the regular draft. Selection matches each kernel by a row count,
+    and every one serves a single row."""
+    try:
+        for kind in (
+            "muse_spark_draft_layer",
+            "muse_spark_draft_head",
+            "muse_spark_draft_context",
+        ):
+            _select(f"{kind}_prepare", 1, None)
+    except NoKernelFoundError:
+        return False
+    return True
 
 
 def muse_spark_stuck_record(

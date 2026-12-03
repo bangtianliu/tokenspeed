@@ -1,0 +1,275 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The Muse Spark layer monokernel through the kernel boundary on gfx1250
+TP4 (``prepare_muse_spark_layer`` / ``muse_spark_layer_decode``): packed
+from the regular path's tensors, a launch equals the direct launch of the
+layer kernel bit for bit, and whole residual rows equal every rank's owned
+columns. The layer's numerics are test_muse_spark_layer_gfx1250's."""
+
+from __future__ import annotations
+
+import socket
+from datetime import timedelta
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from utils import is_cdna5
+
+if not is_cdna5():
+    pytest.skip("gfx1250 is required", allow_module_level=True)
+
+import muse_spark_reference as ref  # noqa: E402
+import test_muse_spark_layer_gfx1250 as layer_test  # noqa: E402
+from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+    IrisGroup,
+    get_or_create_context,
+)
+from tokenspeed_kernel.ops.model.muse_spark.monokernel import (  # noqa: E402
+    muse_spark_layer_decode,
+    prepare_muse_spark_layer,
+)
+from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
+    _swizzle_mxfp4,
+)
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
+    attention,
+    dims,
+    layer,
+)
+
+WORLD, HIDDEN, OWNED, PAGE = 4, 8192, 2048, 64
+# The regular gfx1250 MXFP4 MoE whose prepared experts the kernel reads.
+EXPERTS_KERNEL = "gluon_mxfp4_gfx1250_precomputed_moe_apply"
+
+
+def _all_experts(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s experts followed by zero experts up to the model's 256: the
+    shared bias routes only to the first ``layer_test.EXPERTS``, so the
+    kernel never reads the rest, but the packer takes the whole layer."""
+    whole = t.new_zeros(256, *t.shape[1:])
+    whole[: t.shape[0]] = t
+    return whole
+
+
+def _regular_tensors(me: int, full: bool, sh: dict, dev) -> dict:
+    """Rank ``me``'s layer as the regular path holds it: its own QKVG rows
+    and o_proj, the replicated pooler and post-expert projections, the
+    canonical FP32 ``[8192, 256]`` router, every gain and coefficient whole,
+    and the experts as the gluon MoE prepared them."""
+    pages = sh["pages"]
+    w = layer_test._rank_weights(me, pages)
+    ranks = [layer_test._rank_weights(r, pages) for r in range(WORLD)]
+    w13, s13, w2, s2 = (t.to(dev) for t in layer_test._raw_experts(me))
+    return {
+        "world": WORLD,
+        "rank": me,
+        "full": full,
+        "qkvg": w["w_qkvg"].to(dev),
+        "o": w["w_o"].to(dev),
+        "alpha1": sh["alpha1"].to(dev),
+        "beta1": sh["beta1"].to(dev),
+        "pre_gain": sh["pre_gain"].to(dev),
+        "router": sh["router"].t().contiguous().to(dev),
+        "router_bias": sh["bias"].to(dev),
+        "pool": torch.cat([r["w_pool"] for r in ranks]).to(dev),
+        "experts": tuple(
+            _all_experts(t)
+            for t in (*_swizzle_mxfp4(w13, s13), *_swizzle_mxfp4(w2, s2))
+        ),
+        "experts_kernel": EXPERTS_KERNEL,
+        "pre_exp_gain": sh["pre_exp_gain"].to(dev),
+        "pen_gain": sh["pen_gain"].to(dev),
+        "post": torch.cat([r["w_post"] for r in ranks]).to(dev),
+        "post_gain": sh["post_gain"].to(dev),
+        "alpha2": sh["alpha2"].to(dev),
+        "beta2": sh["beta2"].to(dev),
+        "in_gain": sh["in_gain"].to(dev),
+    }
+
+
+def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
+    torch.cuda.set_device(me)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=me,
+        world_size=WORLD,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        dev = torch.device(f"cuda:{me}")
+        ctx = get_or_create_context(heap_size=512 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, me, dev)
+        length = 3000
+        sh = layer_test._shared(0, length, rows)
+        prepared = prepare_muse_spark_layer(
+            tensors=_regular_tensors(me, full, sh, dev), max_rows=16
+        )
+        assert prepared.features == frozenset({"whole_rows"})
+        scratch = ctx.zeros((prepared.scratch_pairs,), dtype=torch.int64)
+        group.finish_prepare()
+
+        # One step's operands; every request shares the test's page table.
+        requests = rows // chain
+        end = length + rows - 1
+        cs = ref.rope_rows(0, end + 1).to(dev)
+        w = layer_test._rank_weights(me, sh["pages"])
+        k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
+        positions = torch.arange(length - 1, end)
+        slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
+        table = sh["table"][None].expand(requests, -1).contiguous().to(dev)
+        # Row t of request b sits at the test's position of row t.
+        seq_len = (positions + 1).to(torch.int32).view(requests, chain).to(dev)
+        if requests > 1:
+            seq_len = seq_len[:1].expand(requests, -1)
+            slots = slots[:chain].repeat(requests)
+        operands = dict(
+            h=sh["h"][:, me * OWNED : (me + 1) * OWNED].contiguous().to(dev),
+            a=sh["a_in"].to(dev),
+            seq_len=seq_len.reshape(-1).contiguous(),
+            slot=slots.to(torch.int32).to(dev),
+            page_table=table,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            cos_sin=cs,
+        )
+        step = torch.full((1,), 5, dtype=torch.int32, device=dev)
+
+        def boundary_launch(layer_index: int, whole_rows: bool):
+            h_out = torch.empty(rows, HIDDEN if whole_rows else OWNED, device=dev)
+            a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
+            # Compile on every rank before any rank launches.
+            for compile_only in (True, False):
+                muse_spark_layer_decode(
+                    prepared,
+                    **operands,
+                    h_out=h_out,
+                    a_out=a_out,
+                    scratch=scratch,
+                    step=step,
+                    peer_bases=group.bases,
+                    layer_index=layer_index,
+                    chain=chain,
+                    whole_rows=whole_rows,
+                    tap=None,
+                    tap_slot=None,
+                    warm_next=None,
+                    proj_in=None,
+                    proj_out=None,
+                    stuck_rec=None,
+                    compile_only=compile_only,
+                )
+                torch.cuda.synchronize()
+                dist.barrier()
+            return h_out.cpu(), a_out.cpu()
+
+        # The direct launch, as test_muse_spark_layer_gfx1250 makes it, from
+        # the same packed operands.
+        weights = prepared.weights
+        h_direct = torch.empty(rows, OWNED, device=dev)
+        a_direct = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
+        attn_ops, table_stride, moe_ops, expert_ops = weights.kernel_args(
+            **operands, h_out=h_direct, a_out=a_direct
+        )
+        plan = layer.layer_plan(full=full, rows=rows, chain=chain)
+        layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
+            scratch, step, 1, group.bases, attn_ops, table_stride, moe_ops,
+            expert_ops, plan.key, me,
+            attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
+            0 if full else layer.WINDOW, not full, False,
+            num_warps=dims.NUM_WARPS, **extern_compile_options(),
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        # Consecutive launches alternate the layer's parity, as in serving.
+        h_owned, a_owned = boundary_launch(2, whole_rows=False)
+        assert torch.equal(h_owned, h_direct.cpu())
+        assert torch.equal(a_owned, a_direct.cpu())
+        h_whole, a_whole = boundary_launch(3, whole_rows=True)
+        parts = [torch.empty_like(h_owned) for _ in range(WORLD)]
+        dist.all_gather(parts, h_owned)
+        assert torch.equal(h_whole, torch.cat(parts, dim=1))
+        assert torch.equal(a_whole, a_owned)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "full, rows, chain",
+    [(False, 1, 1), (True, 1, 1), (False, 8, 8), (True, 16, 8)],
+    ids=["sliding-decode", "full-decode", "sliding-verify", "full-two-verifies"],
+)
+def test_a_prepared_layer_launches_as_the_kernel_does(full, rows, chain):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_worker, args=(port, full, rows, chain), nprocs=WORLD, join=True)
+
+
+def _one_rank_tensors(**override) -> dict:
+    dev = torch.device("cuda")
+    sh = layer_test._shared(0, 3000, 1)
+    tensors = _regular_tensors(0, False, sh, dev)
+    tensors.update(override)
+    return tensors
+
+
+def test_the_packer_refuses_a_group_or_experts_the_kernel_does_not_read():
+    with pytest.raises(ValueError, match="TP4 group, not TP8"):
+        prepare_muse_spark_layer(tensors=_one_rank_tensors(world=8), max_rows=16)
+    with pytest.raises(ValueError, match="gfx1250 gluon MXFP4 layout"):
+        prepare_muse_spark_layer(
+            tensors=_one_rank_tensors(
+                experts_kernel="gluon_mxfp4_a8w4_situ_gfx1250_precomputed_moe_apply"
+            ),
+            max_rows=16,
+        )
+
+
+@pytest.mark.parametrize("operand", ["tap", "warm_next", "proj_in", "stuck_rec"])
+def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand):
+    """The gfx1250 layer stores no draft tap, warms nothing, hands no
+    projection on and keeps no stuck-poll record: the decode op raises
+    rather than drop such an operand."""
+    prepared = prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=16)
+    given = dict(tap=None, warm_next=None, proj_in=None, stuck_rec=None)
+    given[operand] = prepared if operand == "warm_next" else torch.zeros(1)
+    with pytest.raises(ValueError, match=f"does not take {operand}"):
+        prepared.decode(
+            weights=prepared.weights,
+            scratch=None,
+            step=None,
+            peer_bases=None,
+            layer_index=1,
+            chain=1,
+            whole_rows=False,
+            tap_slot=None,
+            proj_out=None,
+            compile_only=True,
+            **given,
+        )

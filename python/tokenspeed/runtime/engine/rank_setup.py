@@ -161,11 +161,24 @@ def load_model_config(
         # declares it). Only a draft with decode monokernels of a target they
         # serve takes them (DRAFT_MONOKERNEL_TARGETS), and packs every piece
         # or startup fails.
-        config.hf_text_config.decode_monokernel = draft_takes_decode_monokernel(
+        draft_architectures = list(
+            getattr(config.hf_config, "architectures", None) or []
+        )
+        takes = draft_takes_decode_monokernel(
             bool(server_args.decode_monokernel),
             list(getattr(draft_of.hf_config, "architectures", None) or []),
-            list(getattr(config.hf_config, "architectures", None) or []),
+            draft_architectures,
         )
+        if takes and "DFlash2DraftModel" in draft_architectures:
+            from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
+                muse_spark_draft_supported,
+            )
+
+            # The DFlash2 draft's kernels exist only where the registry has
+            # them (gfx950); elsewhere the target's layers launch alone and
+            # the draft keeps the regular path.
+            takes = muse_spark_draft_supported()
+        config.hf_text_config.decode_monokernel = takes
         # Declared on every draft's config as well; only a draft that
         # ServerArgs admits for it (DRAFT_QUANTIZATION_ARCHITECTURES) reads it.
         config.hf_text_config.draft_moe_quantization = (

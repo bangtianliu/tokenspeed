@@ -23,7 +23,8 @@
 With ``--decode-monokernel``, the model builds every decoder layer from
 ``MuseSparkMonokernelDecoderLayer`` (:class:`MuseSparkMonokernelLayer`
 before the regular layer class). A decode step that the kernels serve runs
-layers 1 to 60 as one persistent launch each per TP8 rank, from
+layers 1 to 60 as one persistent launch each per tensor-parallel rank (TP8
+on gfx950, TP4 on gfx1250), from
 ``tokenspeed_kernel.ops.model.muse_spark.monokernel``:
 
 * after loading, :func:`enable_decode_monokernels` packs each layer's launch;
@@ -44,15 +45,18 @@ other's. A draft model that taps the residual entering a layer
 (``layers_to_capture``) gets the whole row there: the fused run before that
 layer gathers it, as before a regular layer.
 
-The served MoE split is MoE TP8 / EP1: each rank holds its slice of every
-expert, which the kernel reads in place. Other splits keep the regular path.
+The served MoE split is MoE TP / EP1 over the attention group: each rank
+holds its slice of every expert, which the kernel reads in place. Other
+splits keep the regular path, and the kernel boundary refuses a group size
+its kernel does not serve.
 
-The launch boundary: rank ``r`` keeps hidden columns ``1024 r ..`` of the
-FP32 residual and the whole BF16 attention input of the next layer (normed by
-that layer's input norm). The regular layers hand over the whole residual
-row. So the first launch of a run of fused layers reads its slice of that
-row, and the last one gathers the 8 slices back into a whole row for the
-regular layer after it. The regular boundary's third value, the next
+The launch boundary: rank ``r`` of ``world`` keeps hidden columns
+``8192 / world`` wide from ``8192 r / world`` of the FP32 residual and the
+whole BF16 attention input of the next layer (normed by that layer's input
+norm). The regular layers hand over the whole residual row. So the first
+launch of a run of fused layers reads its slice of that row, and the last
+one gathers the slices back into a whole row for the regular layer after
+it. The regular boundary's third value, the next
 attention input's per-row FP8 copy, is always None at a launch's rows: the
 dense FP8 projections (``--dense-fp8-small-m``) start past ``MAX_ROWS``
 (startup refuses a window that does not), and a launch refuses an FP8 copy
@@ -78,6 +82,7 @@ from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
     FusedDecodeLayer,
     muse_spark_layer_decode,
     muse_spark_stuck_record,
+    muse_spark_stuck_record_supported,
     prepare_muse_spark_layer,
 )
 
@@ -102,13 +107,12 @@ logger = logging.getLogger(__name__)
 MAX_REQUESTS = 2
 CHAIN_ROWS = 8  # a request's rows at most
 MAX_ROWS = MAX_REQUESTS * CHAIN_ROWS
-WORLD = 8
 # CTAs of a layer launch (layer.layer_plan) and waves of each (its num_warps):
 # one stuck-poll record per wave.
 GRID = 256
 WAVES = 8
 HIDDEN = 8192
-OWNED = HIDDEN // WORLD
+HEAD_DIM = 64
 PAGE_SIZE = 64
 WINDOW = 2048
 
@@ -124,7 +128,7 @@ KERNEL_CONSTANTS = {
 
 # Why a layer has no monokernel. The startup report groups layers by these.
 BOUNDARY_LAYER = "the first and last layers hand over to the embedding and LM head"
-NOT_TP8 = "attention and MoE are not one TP8 group with MoE TP8 / EP1"
+NOT_ONE_GROUP = "attention and MoE are not one tensor-parallel group with MoE TP / EP1"
 OTHER_SHAPES = "model dimensions other than the kernel's"
 OTHER_CONSTANTS = "model constants other than the kernel's"
 NOT_BF16 = "a dense projection or norm gain is not BF16"
@@ -135,6 +139,17 @@ OTHER_KV = (
     "read those"
 )
 SCALED_KV = "the layer has FP8 KV-cache scales: the kernels read unit-scale FP8"
+NO_WHOLE_ROWS = (
+    "the layer kernel stores no whole residual rows, which the regular layer "
+    "after the last launch reads"
+)
+
+
+def layer_features(fused: dict[int, FusedDecodeLayer]) -> frozenset[str]:
+    """The optional operands that every served layer's kernel takes (its
+    registered features): ``whole_rows``, ``draft_tap``,
+    ``projection_hand_off``, ``warm_next``."""
+    return frozenset.intersection(*(f.features for f in fused.values()))
 
 
 def _gain(norm: torch.nn.Module) -> torch.Tensor | None:
@@ -170,13 +185,15 @@ def model_reasons(config, mapping) -> list[str]:
     """Why no layer of a Muse Spark backbone with ``config`` (its
     ``MuseSparkConfig``) and ``mapping`` can have a monokernel."""
     reasons = []
+    # The group's size is the kernel's to check: the kernel boundary refuses
+    # one its kernel does not serve (TP8 on gfx950, TP4 on gfx1250).
     if not (
-        mapping.attn.tp_size == WORLD
-        and (mapping.moe.tp_size, mapping.moe.ep_size) == (WORLD, 1)
+        mapping.attn.tp_size > 1
+        and (mapping.moe.tp_size, mapping.moe.ep_size) == (mapping.attn.tp_size, 1)
         and mapping.attn.tp_group == mapping.moe.tp_ep_group
         and mapping.pp_size == 1
     ):
-        reasons.append(NOT_TP8)
+        reasons.append(NOT_ONE_GROUP)
     if (
         config.hidden_size,
         config.head_dim,
@@ -273,6 +290,7 @@ def _pack(model, index, window, qkvg, o, pool, post, gains, experts):
     alpha2, beta2 = layer.post_feedforward_residual_gate._gate_coefficients()
     return prepare_muse_spark_layer(
         tensors={
+            "world": model.mapping.attn.tp_size,
             "rank": model.mapping.attn.tp_rank,
             "full": window is None,
             "qkvg": qkvg,
@@ -388,14 +406,14 @@ class MuseSparkMonokernelState(MonokernelState):
 
     Beyond :class:`MonokernelState`, the mailbox scratch lives on the Iris
     symmetric heap (the ranks write each other's), and the state holds the
-    heap bases of the TP8 group, the q | k | v hand-off between launches, the
+    heap bases of the tensor-parallel group, the q | k | v hand-off between launches, the
     draft's taps, and the stuck-poll record. Within a step it holds the owned
     residual columns that the last launch wrote, while the next layer
     launches too.
 
     Args:
         fused: The packed launch of each served layer, by layer index.
-        group: The TP8 device process group.
+        group: The tensor-parallel device process group.
         cpu_group: Its CPU (gloo) twin.
         rank: This process's rank in ``group``.
         taps: The layers whose entering residual a draft reads (the model's
@@ -413,6 +431,9 @@ class MuseSparkMonokernelState(MonokernelState):
     ) -> None:
         from tokenspeed_kernel.ops.communication.iris import iris_symmetric_heap
 
+        # The optional operands the launches take.
+        self.features = layer_features(fused)
+
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
         context, iris_group = iris_symmetric_heap(group, rank, device)
         # The scratch is on the Iris heap. Nothing clears it: the tags make old
@@ -425,18 +446,21 @@ class MuseSparkMonokernelState(MonokernelState):
         self.tap_slots: dict[int, int] = self.store_tap_slots(fused, taps)
         # Where a launch's poll that gives up writes what it waited for
         # before the trap: a file per rank with a record directory (it
-        # outlives the process), else pinned memory.
-        record_dir = global_server_args_dict["monokernel_stuck_record_dir"]
-        path = (
-            None
-            if record_dir is None
-            else os.path.join(record_dir, f"stuck-rank{rank}-pid{os.getpid()}.bin")
-        )
-        if path is not None:
-            os.makedirs(record_dir, exist_ok=True)
-        self.stuck = muse_spark_stuck_record(
-            grid=GRID, waves=WAVES, path=path, scratch=self.scratch, rank=rank
-        )
+        # outlives the process), else pinned memory. None where the kernels
+        # keep no record (gfx1250): a stuck poll still stops the process.
+        self.stuck = None
+        if muse_spark_stuck_record_supported():
+            record_dir = global_server_args_dict["monokernel_stuck_record_dir"]
+            path = (
+                None
+                if record_dir is None
+                else os.path.join(record_dir, f"stuck-rank{rank}-pid{os.getpid()}.bin")
+            )
+            if path is not None:
+                os.makedirs(record_dir, exist_ok=True)
+            self.stuck = muse_spark_stuck_record(
+                grid=GRID, waves=WAVES, path=path, scratch=self.scratch, rank=rank
+            )
         # A draft's taps: the residual entering each captured layer, BF16, in
         # the layout of the concatenated captures (row, tap, column). The
         # launch before a captured layer stores the whole rows on every rank,
@@ -449,6 +473,8 @@ class MuseSparkMonokernelState(MonokernelState):
             else torch.zeros(taps_shape, dtype=torch.bfloat16, device=device)
         )
         self.bases = iris_group.bases.to(device)
+        # Hidden columns a rank owns between two launches: the group's share.
+        self.owned_columns = HIDDEN // self.bases.numel()
         # The q | k | v projection a launch hands to the next one (past one
         # row, between two launching layers): launch ``i`` writes copy
         # ``(i + 1) & 1`` at its end, launch ``i + 1`` reads it at its start.
@@ -484,10 +510,15 @@ class MuseSparkMonokernelState(MonokernelState):
     ) -> dict[int, int]:
         """The draft taps the launches store, by captured layer: its slot in
         ``taps``. Empty when some captured layer follows a layer without a
-        launch (``fused``: the launching layers; the regular capture then
-        serves them all)."""
+        launch (``fused``: the launching layers), or when the kernels store
+        no taps: the regular capture then serves them all, from whole rows
+        that the launch before each tapped layer stores."""
         ordered = sorted(taps)
-        if ordered and all(t - 1 in fused for t in ordered):
+        if (
+            ordered
+            and "draft_tap" in layer_features(fused)
+            and all(t - 1 in fused for t in ordered)
+        ):
             return {t: i for i, t in enumerate(ordered)}
         return {}
 
@@ -560,7 +591,7 @@ class MuseSparkMonokernelState(MonokernelState):
     def write_stuck_sidecar(self) -> None:
         """Describe the launches next to a file-backed stuck-poll record (its
         ``.json``), for decoding the file after the process died."""
-        path = self.stuck.path
+        path = None if self.stuck is None else self.stuck.path
         if path is None:
             return
         side = {
@@ -577,6 +608,8 @@ class MuseSparkMonokernelState(MonokernelState):
         """At exit: log the stuck polls the launches recorded, if any; else
         remove a record file and its sidecar."""
         record = self.stuck
+        if record is None:
+            return
         if record.any():
             for line in record.describe(self.fused, sorted(self.launches)):
                 logger.error(f"decode monokernel stuck poll: {line}")
@@ -589,7 +622,7 @@ class MuseSparkMonokernelState(MonokernelState):
 
 class MuseSparkMonokernelLayer(MonokernelLayer):
     """The monokernel half of a Muse Spark decoder layer whose decode steps
-    run as one launch per TP8 rank (``--decode-monokernel``). The model's
+    run as one launch per tensor-parallel rank (``--decode-monokernel``). The model's
     ``MuseSparkMonokernelDecoderLayer`` puts it before the regular layer
     class.
 
@@ -650,9 +683,10 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         index, fused = self.layer_id, self.fused
         served = state.fused
         rank = fused.weights.rank
+        owned = state.owned_columns
         requests = rows // chain
         if state.owned is None:
-            h = hidden_states[:rows, rank * OWNED : (rank + 1) * OWNED].contiguous()
+            h = hidden_states[:rows, rank * owned : (rank + 1) * owned].contiguous()
         else:
             h = state.owned
         attn = self.self_attn
@@ -674,7 +708,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             else attn.nope_cos_sin_cache
         )
         whole_rows = hands_whole_rows(index, served, state.tapped, state.store_taps)
-        h_out = h.new_empty(rows, HIDDEN if whole_rows else OWNED)
+        h_out = h.new_empty(rows, HIDDEN if whole_rows else owned)
         a_out = attention_input.new_empty(rows, HIDDEN)
         operands = dict(
             h=h,
@@ -686,13 +720,13 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             ),
             slot=slot[:rows],
             page_table=view.page_table[:requests],
-            k_cache=k_cache.view(-1, 2, 64),
-            v_cache=v_cache.view(-1, 2, 64),
+            k_cache=k_cache.view(-1, attn.num_kv_heads, HEAD_DIM),
+            v_cache=v_cache.view(-1, attn.num_kv_heads, HEAD_DIM),
             cos_sin=cos_sin,
             scratch=state.scratch,
             step=state.step[:1],
             peer_bases=state.bases,
-            stuck_rec=state.stuck.tensor,
+            stuck_rec=None if state.stuck is None else state.stuck.tensor,
             layer_index=index,
             chain=chain,
             whole_rows=whole_rows,
@@ -700,12 +734,18 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             tap_slot=None,
             # The next launching layer: past one row this launch ends with its
             # q | k | v projection (and that launch starts at its attention);
-            # for one row it warms its QKVG weights into the MALL.
-            warm_next=served.get(index + 1),
+            # for one row it warms its QKVG weights into the MALL. Only for
+            # kernels that warm.
+            warm_next=(
+                served.get(index + 1) if "warm_next" in state.features else None
+            ),
+            proj_in=None,
+            proj_out=None,
         )
-        operands["proj_in"], operands["proj_out"] = projection_hand_off(
-            index, rows, served, state.proj
-        )
+        if "projection_hand_off" in state.features:
+            operands["proj_in"], operands["proj_out"] = projection_hand_off(
+                index, rows, served, state.proj
+            )
         slot_of_next = state.tap_slots.get(index + 1)
         if state.store_taps and slot_of_next is not None:
             operands["tap"] = state.taps
@@ -754,6 +794,14 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         if prepared != [BOUNDARY_LAYER]:
             unserved[index] = prepared
     name = type(model).__name__
+    if not unserved:
+        # The last launch before the regular last layer (and before a tapped
+        # layer, where the kernels store no taps) hands it whole rows.
+        unserved = {
+            index: [NO_WHOLE_ROWS]
+            for index, layer in enumerate(layers)
+            if layer.fused is not None and "whole_rows" not in layer.fused.features
+        }
     if unserved:
         raise ValueError(unserved_error(name, unserved))
     reserve_monokernel_heap(model)
@@ -786,7 +834,7 @@ def prepare_monokernel_state(
     rank: int,
 ) -> None:
     """Give ``model``'s launching layers and the model one
-    :class:`MuseSparkMonokernelState` on the Iris heap of ``group`` (the TP8
+    :class:`MuseSparkMonokernelState` on the Iris heap of ``group`` (the tensor-parallel
     device process group; ``cpu_group`` its CPU twin, ``rank`` this
     process's rank in it). Call once, after the Iris collectives are
     prepared and before graph capture."""
