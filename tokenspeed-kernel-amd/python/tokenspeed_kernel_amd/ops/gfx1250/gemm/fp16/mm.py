@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
 _LARGEM_MIN_M = 512
@@ -118,6 +119,7 @@ def _wmma_tdm_dense_kernel(
     partial_ptr,
     split_stride,
     partial_row_stride,
+    counter_ptr,
     addend_a_ptr,
     addend_b_ptr,
     stride_addend_am,
@@ -137,6 +139,7 @@ def _wmma_tdm_dense_kernel(
     EVEN_N: gl.constexpr,
     ADD3: gl.constexpr,
     GROUPS: gl.constexpr,
+    FUSED_REDUCE: gl.constexpr,
 ):
     """CDNA5 dense projection with an optional add3 epilogue.
 
@@ -320,12 +323,50 @@ def _wmma_tdm_dense_kernel(
             result = (result + addend_a + addend_b).to(gl.bfloat16)
         gl.amd.cdna5.buffer_store(result, out_ptr, output_offsets, mask=mask)
     else:
-        partial_offsets = (
-            pid_split * split_stride
-            + tile_m[:, None] * partial_row_stride
-            + tile_n[None, :]
-        ).to(gl.int32)
-        gl.amd.cdna5.buffer_store(acc, partial_ptr, partial_offsets, mask=mask)
+        tile_offsets = (tile_m[:, None] * partial_row_stride + tile_n[None, :]).to(
+            gl.int32
+        )
+        partial_offsets = pid_split * split_stride + tile_offsets
+        if not FUSED_REDUCE:
+            gl.amd.cdna5.buffer_store(acc, partial_ptr, partial_offsets, mask=mask)
+        else:
+            # ".cg" stores and loads work at device scope, so the last program
+            # does not read another program's partial stale from a
+            # non-coherent cache, whichever XCD wrote it.
+            gl.amd.cdna5.buffer_store(
+                acc, partial_ptr, partial_offsets, mask=mask, cache=".cg"
+            )
+            # Every wave drains its own stores, and the barrier orders all of
+            # them before the relaxed counter bump that announces the partial.
+            wait_stores()
+            gl.barrier()
+            counter = gl.program_id(2) * gl.num_programs(0) + gl.program_id(0)
+            old = gl.atomic_add(counter_ptr + counter, 1, sem="relaxed", scope="gpu")
+            if old == SPLIT_K - 1:
+                # Every other partition has arrived; rearm for the next launch.
+                gl.store(counter_ptr + counter, 0)
+                # Sum in split order, as the separate reduction does, so the
+                # result does not depend on the arrival order.
+                total = gl.amd.cdna5.buffer_load(
+                    partial_ptr, tile_offsets, mask=mask, other=0.0, cache=".cg"
+                )
+                for split in gl.static_range(1, SPLIT_K):
+                    total += gl.amd.cdna5.buffer_load(
+                        partial_ptr,
+                        split * split_stride + tile_offsets,
+                        mask=mask,
+                        other=0.0,
+                        cache=".cg",
+                    )
+                output_offsets = (
+                    tile_m[:, None] * stride_om + tile_n[None, :] * stride_on
+                ).to(gl.int32)
+                gl.amd.cdna5.buffer_store(
+                    total.to(out_ptr.dtype.element_ty),
+                    out_ptr,
+                    output_offsets,
+                    mask=mask,
+                )
 
 
 def _gluon_wmma_dense_reduce_gfx1250_launch_metadata(grid, kernel, args):
@@ -527,6 +568,7 @@ def _launch_wmma_tdm_dense_tiles(
     num_buffers: int,
     block_m: int,
     warp_bases: tuple[tuple[int, int], ...],
+    counters: torch.Tensor | None,
     addends: tuple[torch.Tensor, torch.Tensor] | None = None,
     fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
@@ -541,6 +583,11 @@ def _launch_wmma_tdm_dense_tiles(
     ``fp8_out`` (codes ``[M, G * N]``, scales ``[M, G * N / 32]``) replaces
     ``out`` with the group-32 FP8 quantization of the BF16 result, written by
     the split-K reduction, so it needs more than one K split.
+
+    ``counters`` (zeroed int32, at least
+    :func:`gluon_wmma_tdm_dense_num_counters_gfx1250` of them) let the last
+    K split of each tile reduce the partials in the GEMM launch and return
+    the counters zeroed; ``None`` reduces them in a separate launch.
     """
     grouped = A.ndim == 3
     groups = A.shape[1] if grouped else 1
@@ -591,9 +638,11 @@ def _launch_wmma_tdm_dense_tiles(
         addend_args = (None, None, None, None)
     else:
         addend_args = (*addends, addends[0].stride(0), addends[1].stride(0))
-    _wmma_tdm_dense_kernel[
-        (groups * triton.cdiv(n, block_n), split_k, triton.cdiv(m, block_m))
-    ](
+    grid = (groups * triton.cdiv(n, block_n), split_k, triton.cdiv(m, block_m))
+    fused_reduce = split_k > 1 and fp8_out is None and counters is not None
+    if fused_reduce:
+        _check_dense_counters(counters, grid[0] * grid[2], A.device)
+    _wmma_tdm_dense_kernel[grid](
         A,
         B,
         tile_out,
@@ -606,6 +655,7 @@ def _launch_wmma_tdm_dense_tiles(
         partial,
         partial.stride(0),
         partial.stride(1),
+        counters if fused_reduce else None,
         *addend_args,
         *group_strides,
         ACTUAL_M=m,
@@ -620,9 +670,11 @@ def _launch_wmma_tdm_dense_tiles(
         EVEN_N=n % block_n == 0,
         ADD3=addends is not None,
         GROUPS=groups,
+        FUSED_REDUCE=fused_reduce,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
+        **extern_compile_options(),
     )
     if fp8_out is not None:
         codes, scales = fp8_out
@@ -640,8 +692,31 @@ def _launch_wmma_tdm_dense_tiles(
             num_warps=4,
             num_stages=1,
         )
-    elif split_k > 1:
+    elif split_k > 1 and not fused_reduce:
         _reduce_dense_partials(partial, out.view(m, groups * n) if grouped else out)
+
+
+def _check_dense_counters(
+    counters: torch.Tensor, num_counters: int, device: torch.device
+) -> None:
+    if (
+        counters.dtype != torch.int32
+        or counters.device != device
+        or not counters.is_contiguous()
+        or counters.numel() < num_counters
+    ):
+        raise ValueError(
+            f"the dense split-K reduction needs {num_counters} contiguous int32 "
+            f"counters on {device}, got {counters.dtype} {tuple(counters.shape)} "
+            f"on {counters.device}"
+        )
+
+
+def gluon_wmma_tdm_dense_num_counters_gfx1250(m: int, n: int) -> int:
+    """Return how many split-K arrival counters a dense launch of ``m`` rows
+    and ``n`` columns may need: one per output tile, bounded by the smallest
+    (16 x 16) tile."""
+    return triton.cdiv(m, 16) * triton.cdiv(n, 16)
 
 
 def _reduce_dense_partials(partial: torch.Tensor, out: torch.Tensor) -> None:
@@ -708,6 +783,7 @@ def gluon_wmma_tdm_dense_gfx1250(
     *,
     out: torch.Tensor | None = None,
     split_k: int | None,
+    counters: torch.Tensor | None,
 ) -> torch.Tensor:
     """Compute a small-M dense BF16 projection on CDNA5.
 
@@ -716,6 +792,11 @@ def gluon_wmma_tdm_dense_gfx1250(
         B: Contiguous BF16 weights shaped ``[N, K]`` on A's device.
         out: Optional BF16 destination with contiguous columns.
         split_k: One of 1, 2, 4, or 8 partitions, or ``None`` for CU-based selection.
+        counters: Zeroed int32 split-K arrival counters, at least
+            ``gluon_wmma_tdm_dense_num_counters_gfx1250(M, N)`` of them. The
+            last K split of each tile then reduces the partials in the GEMM
+            launch and leaves the counters zeroed, so launches ordered on one
+            stream may share them. ``None`` reduces in a separate launch.
 
     Returns:
         The BF16 ``[M, N]`` projection, using ``out`` when supplied.
@@ -767,6 +848,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             block_n=32,
             block_k=block_k,
             warp_bases=_WARP_BASES_4,
+            counters=counters,
             split_k=split_k,
             num_buffers=_DENSE_BUFFERS,
         )
@@ -780,6 +862,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             block_n=128,
             block_k=128,
             warp_bases=_WARP_BASES_N8,
+            counters=counters,
             split_k=split_k,
             num_buffers=6,
         )
@@ -793,6 +876,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             block_n=_WIDE_BLOCK_N,
             block_k=256,
             warp_bases=_WARP_BASES_N4,
+            counters=counters,
             split_k=None,
             num_buffers=_WIDE_BUFFERS,
         )
@@ -807,6 +891,7 @@ def gluon_wmma_tdm_dense_gfx1250(
         block_n=block_n,
         block_k=block_k,
         warp_bases=_WARP_BASES_2 if block_n == 32 else _WARP_BASES_1,
+        counters=counters,
         split_k=split_k,
         num_buffers=_DENSE_BUFFERS,
     )
@@ -844,6 +929,7 @@ def gluon_wmma_tdm_mla_qkv_gate_gfx1250(
             block_n=32,
             block_k=256,
             warp_bases=_WARP_BASES_4,
+            counters=None,
             split_k=1,
             num_buffers=_DENSE_BUFFERS,
         )
@@ -856,6 +942,7 @@ def gluon_wmma_tdm_mla_qkv_gate_gfx1250(
         block_n=16,
         block_k=256,
         warp_bases=_WARP_BASES_1,
+        counters=None,
         split_k=None,
         num_buffers=_DENSE_BUFFERS,
     )
@@ -907,6 +994,7 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
             block_n=32,
             block_k=256,
             warp_bases=_WARP_BASES_4,
+            counters=None,
             split_k=1,
             num_buffers=_DENSE_BUFFERS,
         )
@@ -919,6 +1007,7 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
         block_n=16,
         block_k=256,
         warp_bases=_WARP_BASES_1,
+        counters=None,
         split_k=None,
         num_buffers=_DENSE_BUFFERS,
     )
@@ -1185,6 +1274,7 @@ def gluon_wmma_tdm_add3_gfx1250(
         block_n=32,
         block_k=256,
         warp_bases=warp_bases,
+        counters=None,
         split_k=1,
         num_buffers=_DENSE_BUFFERS,
         addends=(addend_a, addend_b),
@@ -2082,6 +2172,7 @@ def gluon_mm_a16w16_gfx1250(
         block_k=block_k,
         num_buffers=num_buffers,
         warp_bases=warp_bases,
+        counters=None,
         split_k=split_k,
     )
     return out
@@ -2206,6 +2297,7 @@ def gluon_grouped_mm_a16w16_gfx1250(
         block_k=block_k,
         num_buffers=num_buffers,
         warp_bases=warp_bases,
+        counters=None,
         split_k=split_k,
         fp8_out=fp8_out,
     )

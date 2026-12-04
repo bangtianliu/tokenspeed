@@ -2354,9 +2354,17 @@ def gluon_wmma_dense_gemv_gfx1250(
     """
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         gluon_wmma_tdm_dense_gfx1250,
+        gluon_wmma_tdm_dense_num_counters_gfx1250,
     )
 
-    return gluon_wmma_tdm_dense_gfx1250(x, weight, out=out, split_k=None)
+    counters = zeroed_state(
+        gluon_wmma_tdm_dense_num_counters_gfx1250(x.shape[0], weight.shape[0]),
+        dtype=torch.int32,
+        device=x.device,
+    )
+    return gluon_wmma_tdm_dense_gfx1250(
+        x, weight, out=out, split_k=None, counters=counters
+    )
 
 
 # ===-----------------------------------------------------------------------===#

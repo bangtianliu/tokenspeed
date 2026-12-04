@@ -220,6 +220,7 @@ def test_mm_a16w16_bf16_split_k_rounds_reduced_sum(split_k: int) -> None:
             block_k=block_k,
             num_buffers=num_buffers,
             warp_bases=warp_bases,
+            counters=None,
             split_k=split_k,
         )
     assert torch.equal(
@@ -287,6 +288,7 @@ def _split_bf16_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         block_k=block_k,
         num_buffers=num_buffers,
         warp_bases=warp_bases,
+        counters=None,
         split_k=split_k,
     )
     # Up to 32 rows the quantizing tiles split K where the unquantized ones

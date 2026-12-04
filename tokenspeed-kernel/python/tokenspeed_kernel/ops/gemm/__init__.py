@@ -4159,10 +4159,16 @@ def kimi3_shared_down_projection(
         ):
             from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
                 gluon_wmma_tdm_dense_gfx1250,
+                gluon_wmma_tdm_dense_num_counters_gfx1250,
             )
 
+            counters = zeroed_state(
+                gluon_wmma_tdm_dense_num_counters_gfx1250(m, output_width),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
             return gluon_wmma_tdm_dense_gfx1250(
-                hidden_states, weight, out=out, split_k=None
+                hidden_states, weight, out=out, split_k=None, counters=counters
             )
         if solution == "auto":
             output = _try_gluon_largem_gfx950(hidden_states, weight, out=out)

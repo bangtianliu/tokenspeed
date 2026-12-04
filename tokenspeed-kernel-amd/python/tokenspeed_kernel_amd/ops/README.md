@@ -917,7 +917,14 @@ dependent chain.
 Both paths accumulate in FP32 and round to BF16 once. Direct launches store
 that conversion from the producer. Split-K launches write one FP32 partial
 matrix per K partition, then a separate reduction sums those partials in FP32
-and stores BF16. The live row count and split-buffer stride are runtime
+and stores BF16. When the caller passes zeroed arrival counters, the
+reduction runs in the same launch instead. Each split stores its partial
+(".cg", device scope), every wave drains its stores, and one relaxed atomic
+bumps the tile's counter. The last split to arrive sums the partials in
+split order, stores BF16, and rearms the counter, so launches ordered on one
+stream (graph replays too) can share the counters. Muse Spark's 8-row QKVG and
+pre-expert projections at TP4 (cold weights, graph replay) drop from 8.55 /
+7.29 to 7.50 / 6.53 us. The live row count and split-buffer stride are runtime
 arguments that do not specialize the producer or reduction, so warming a
 projection covers other batch sizes with the same model dimensions.
 

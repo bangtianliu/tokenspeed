@@ -32,8 +32,18 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _use_wide_split_tiles,
     _wmma_tdm_dense_kernel,
     gluon_wmma_tdm_dense_gfx1250,
+    gluon_wmma_tdm_dense_num_counters_gfx1250,
     gluon_wmma_tdm_kda_qkvfab_gfx1250,
 )
+
+
+def _counters(m: int, n: int) -> torch.Tensor:
+    """Zeroed split-K arrival counters for an ``m x n`` projection."""
+    return torch.zeros(
+        gluon_wmma_tdm_dense_num_counters_gfx1250(m, n),
+        device="cuda",
+        dtype=torch.int32,
+    )
 
 
 # 16- and 64-row tiles store the strided output both directly and through the
@@ -56,28 +66,37 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         )
     ],
 )
-def test_dense_split_k_strided_output_and_replay(split_k, m, n):
+@pytest.mark.parametrize("fused_reduce", [False, True])
+def test_dense_split_k_strided_output_and_replay(split_k, m, n, fused_reduce):
     torch.manual_seed(1250)
     k = 8192
     a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
     b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
     storage = torch.full((m, n + 16), float("nan"), device="cuda", dtype=a.dtype)
     out = storage[:, :n]
-    result = gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=split_k)
+    counters = _counters(m, n) if fused_reduce else None
+    result = gluon_wmma_tdm_dense_gfx1250(
+        a, b, out=out, split_k=split_k, counters=counters
+    )
     assert result.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
     assert torch.isnan(storage[:, n:]).all()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=split_k)
-    a.copy_(torch.randn_like(a) / k**0.5)
-    graph.replay()
-    torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
+        gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=split_k, counters=counters)
+    # Replays reuse the counters the last split of each tile rearmed.
+    for _ in range(2):
+        a.copy_(torch.randn_like(a) / k**0.5)
+        graph.replay()
+        torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
     assert torch.isnan(storage[:, n:]).all()
+    if counters is not None:
+        assert torch.count_nonzero(counters).item() == 0
 
 
-def test_dense_split_k_reduction_multiple_tiles():
+@pytest.mark.parametrize("fused_reduce", [False, True])
+def test_dense_split_k_reduction_multiple_tiles(fused_reduce):
     """Cover three reducer tiles, including a masked 16-column tail."""
     torch.manual_seed(1250)
     m, n, k = 2, 1040, 1024
@@ -86,11 +105,47 @@ def test_dense_split_k_reduction_multiple_tiles():
     a, b = a_cpu.to("cuda"), b_cpu.to("cuda")
     storage = torch.full((m, n + 16), float("nan"), dtype=a.dtype).to("cuda")
     out = storage[:, :n]
-    actual = gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=2)
+    actual = gluon_wmma_tdm_dense_gfx1250(
+        a, b, out=out, split_k=2, counters=_counters(m, n) if fused_reduce else None
+    )
     assert actual.data_ptr() == out.data_ptr()
     expected = (a_cpu.float() @ b_cpu.float().T).to(torch.bfloat16)
     torch.testing.assert_close(actual.cpu(), expected, atol=1e-2, rtol=1e-2)
     assert torch.isnan(storage.cpu()[:, n:]).all()
+
+
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        # Muse Spark TP4 pre-expert and QKVG projections (64-column K-split
+        # tiles), and a 64-row tile with a masked column tail.
+        (8, 4096, 8192),
+        (16, 4608, 8192),
+        (40, 1040, 4096),
+    ],
+)
+def test_dense_fused_split_k_reduction_matches_separate_launch(m, n, k):
+    """The last split's in-launch reduction sums the partials in split order,
+    exactly like the separate reduction, and leaves every counter at zero."""
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    counters = _counters(m, n)
+    separate = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=4, counters=None)
+    for _ in range(3):
+        fused = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=4, counters=counters)
+        torch.cuda.synchronize()
+        assert torch.equal(fused, separate)
+        assert torch.count_nonzero(counters).item() == 0
+
+
+def test_dense_split_k_rejects_short_counters():
+    a = torch.randn(8, 8192, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(4096, 8192, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="int32 counters"):
+        gluon_wmma_tdm_dense_gfx1250(
+            a, b, split_k=4, counters=torch.zeros(3, device="cuda", dtype=torch.int32)
+        )
 
 
 def test_dense_buffers_fit_k_and_shared_lds():
@@ -110,7 +165,7 @@ def test_dense_short_k_drains_tdm(k):
     b = torch.randn(64, k, device="cuda", dtype=torch.bfloat16)
     expected = a @ b.T
     for _ in range(3):
-        actual = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=1)
+        actual = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=1, counters=None)
         torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
@@ -135,10 +190,13 @@ def test_dense_narrow_long_k_decode_rows_match_and_reuse_compilation(n, k, wide)
     torch.manual_seed(n + k)
     a = torch.randn(16, k, device="cuda", dtype=torch.bfloat16) / k**0.5
     b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
-    gluon_wmma_tdm_dense_gfx1250(a[:2], b, split_k=None)
+    counters = _counters(16, n)
+    gluon_wmma_tdm_dense_gfx1250(a[:2], b, split_k=None, counters=counters)
     with assert_no_triton_compile(_wmma_tdm_dense_kernel):
         for rows in (1, 8, 16):
-            actual = gluon_wmma_tdm_dense_gfx1250(a[:rows], b, split_k=None)
+            actual = gluon_wmma_tdm_dense_gfx1250(
+                a[:rows], b, split_k=None, counters=counters
+            )
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
 
 
@@ -148,10 +206,13 @@ def test_dense_vocab_shard_rows_match_and_reuse_compilation(n, k):
     torch.manual_seed(n)
     a = torch.randn(16, k, device="cuda", dtype=torch.bfloat16) / k**0.5
     b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
-    gluon_wmma_tdm_dense_gfx1250(a[:2], b, split_k=None)
+    counters = _counters(16, n)
+    gluon_wmma_tdm_dense_gfx1250(a[:2], b, split_k=None, counters=counters)
     with assert_no_triton_compile(_wmma_tdm_dense_kernel):
         for rows in (1, 5, 16):
-            actual = gluon_wmma_tdm_dense_gfx1250(a[:rows], b, split_k=None)
+            actual = gluon_wmma_tdm_dense_gfx1250(
+                a[:rows], b, split_k=None, counters=counters
+            )
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
 
 
@@ -165,7 +226,9 @@ def test_dense_batch_sizes_reuse_compilation(kda):
     def project(rows):
         if kda:
             return gluon_wmma_tdm_kda_qkvfab_gfx1250(a[:rows], b)
-        return gluon_wmma_tdm_dense_gfx1250(a[:rows], b, split_k=2)
+        return gluon_wmma_tdm_dense_gfx1250(
+            a[:rows], b, split_k=2, counters=_counters(rows, n)
+        )
 
     # One 16-row chunk binary and one 64-row tile binary serve every batch.
     project(2)
