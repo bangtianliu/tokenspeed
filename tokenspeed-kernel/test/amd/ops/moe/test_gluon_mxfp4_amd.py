@@ -901,6 +901,73 @@ def test_gfx1250_large_m_route_handles_duplicates_invalid_ids_and_block64(
 
 
 @pytest.mark.parametrize(
+    ("experts", "max_gates"), [(8, 5000), (256, 70000), (896, 20000)]
+)
+def test_gfx1250_staged_route_variants_cover_every_smaller_batch(
+    experts: int, max_gates: int
+) -> None:
+    variants = gfx1250_fused._large_route_variants(experts, max_gates)
+    for gates in range(17, max_gates + 1):
+        programs = -(-gates // gfx1250_fused._large_route_chunk(experts, gates))
+        launched = (
+            gfx1250_fused._route_next_pow2(-(-gates // programs)),
+            gfx1250_fused._large_route_scan_block(programs),
+        )
+        assert launched in variants, gates
+
+
+def test_gfx1250_staged_route_warmup_leaves_nothing_to_compile() -> None:
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 fused route")
+
+    experts, topk, width = 256, 8, 512
+
+    def batch(tokens: int):
+        generator = torch.Generator(device="cuda").manual_seed(tokens)
+        ids = torch.randint(
+            0, experts, (tokens, topk), generator=generator, device="cuda"
+        ).int()
+        weights = torch.rand(tokens, topk, generator=generator, device="cuda")
+        x = torch.randn(tokens, width, generator=generator, device="cuda").bfloat16()
+        return ids, weights, x
+
+    # 2100 tokens reach the 64-gate chunks; the warmup covers every batch
+    # below that.
+    ids, weights, x = batch(2100)
+    gfx1250_fused.warm_precomputed_topk_route_large_m_gfx1250(
+        weights, ids, experts, (x, *_empty_mxfp4_quantized(x))
+    )
+    gfx1250_fused.warm_precomputed_topk_route_large_m_gfx1250(
+        weights, ids, experts, None
+    )
+    stages = (
+        gfx1250_fused._precomputed_topk_route_large_stage1_gfx1250_kernel,
+        gfx1250_fused._precomputed_topk_route_large_stage2_gfx1250_kernel,
+        gfx1250_fused._precomputed_topk_route_large_stage3_gfx1250_kernel,
+        gfx1250_fused._precomputed_topk_route_large_stage4_gfx1250_kernel,
+    )
+    with assert_no_triton_compile(*stages):
+        for tokens in (17, 130, 700, 1999, 2100):
+            ids, weights, x = batch(tokens)
+            route = gfx1250_fused._precomputed_topk_route_large_m_gfx1250(
+                weights, ids, experts
+            )
+            _assert_gfx1250_large_route(ids, weights, experts, route)
+            gfx1250_fused._precomputed_topk_route_large_m_gfx1250(
+                weights, ids, experts, (x, *_empty_mxfp4_quantized(x))
+            )
+    torch.cuda.synchronize()
+
+
+def _empty_mxfp4_quantized(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens, k = x.shape
+    return (
+        torch.empty((tokens, k // 2), dtype=torch.uint8, device=x.device),
+        gfx1250_fused.empty_mxfp4_activation_scale(tokens, k, x.device),
+    )
+
+
+@pytest.mark.parametrize(
     ("experts", "topk", "tokens", "chunk"),
     [(896, 16, 300, 64), (896, 16, 1200, 128)],
 )

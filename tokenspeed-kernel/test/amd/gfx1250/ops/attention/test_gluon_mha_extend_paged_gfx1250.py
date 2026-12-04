@@ -194,6 +194,40 @@ def test_lengths_and_batches_do_not_recompile(monkeypatch):
 
 
 @pytest.mark.parametrize("window_left", [-1, 2047])
+def test_warmup_beside_a_fresh_prompt_covers_long_prefixes(window_left):
+    """Startup extends have no cached prefix; warming beside one leaves
+    nothing to compile for split, narrow or wide batches of the same heads."""
+    fresh = _make([600], [600], 32, 4, 64, torch.float8_e4m3fn, seed=11)
+    q, cu_q, k, v, table, lens = fresh
+    paged_extend.warm_gluon_mha_extend_paged_gfx1250(
+        q, cu_q, k, v, table, lens, 600, window_left, None
+    )
+    launch_gluon_mha_extend_paged_gfx1250(
+        q, cu_q, k, v, table, lens, 600, 600, window_left, None
+    )
+    with assert_no_triton_compile(
+        paged_extend.gluon_mha_extend_paged_gfx1250,
+        paged_decode.gluon_mha_decode_paged_reduce_gfx1250,
+    ):
+        for seq_lens, q_lens in (([9000], [37]), ([40000], [4096]), ([300], [5])):
+            q, cu_q, k, v, table, lens = _make(
+                seq_lens, q_lens, 32, 4, 64, torch.float8_e4m3fn, seed=12
+            )
+            launch_gluon_mha_extend_paged_gfx1250(
+                q,
+                cu_q,
+                k,
+                v,
+                table,
+                lens,
+                max(q_lens),
+                max(seq_lens),
+                window_left,
+                None,
+            )
+
+
+@pytest.mark.parametrize("window_left", [-1, 2047])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_extend_api_selects_paged_extend(window_left, dtype):
     """Muse Spark's extend calls, through the public API."""

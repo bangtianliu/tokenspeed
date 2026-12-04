@@ -28,6 +28,7 @@ from typing import Any, Optional
 import torch
 from tokenspeed_kernel_amd._triton import (
     aggregate,
+    compile_ahead,
     gl,
     gluon,
     tl,
@@ -2347,14 +2348,47 @@ _LARGE_ROUTE_QUANT_BLOCK_M = 8
 _LARGE_ROUTE_QUANT_BLOCK_K = 512
 
 
+# Route chunk lengths, each used from the experts * gates work in front of it.
+# The chunk length is also stage 1 and 4's ROUTE_BLOCK: a chunk always holds
+# more than half of its length (the staged route takes over 16 gates, and
+# longer chunks start beyond 4096 gates), so it rounds up to itself.
+_LARGE_ROUTE_CHUNKS = ((0, 32), (1 << 22, 64), (1 << 24, 128))
+# Stage 2 scans at least this many chunk rows, so that few binaries cover the
+# small batches; masked rows cost nothing measurable.
+_LARGE_ROUTE_MIN_SCAN_BLOCK = 64
+
+
 def _large_route_chunk(num_experts: int, gates: int) -> int:
     # Every chunk stores one count per expert, and stage 4 ranks a chunk's
     # gates pairwise. Longer chunks shrink that table but lengthen the ranking
     # loop, so the best length grows with sqrt(experts * gates).
     work = num_experts * gates
-    if work < 1 << 22:
-        return 32
-    return 64 if work < 1 << 24 else 128
+    return max(chunk for min_work, chunk in _LARGE_ROUTE_CHUNKS if work >= min_work)
+
+
+def _large_route_scan_block(num_programs: int) -> int:
+    return max(_LARGE_ROUTE_MIN_SCAN_BLOCK, _route_next_pow2(num_programs))
+
+
+def _large_route_variants(num_experts: int, max_gates: int) -> set[tuple[int, int]]:
+    """Every ``(ROUTE_BLOCK, SCAN_BLOCK)`` a staged route over 17 to
+    ``max_gates`` gates launches with ``num_experts`` experts."""
+    variants = set()
+    for i, (min_work, chunk) in enumerate(_LARGE_ROUTE_CHUNKS):
+        # Gate counts using this chunk: [first, last].
+        first = max(17, -(-min_work // num_experts))
+        last = max_gates
+        if i + 1 < len(_LARGE_ROUTE_CHUNKS):
+            last = min(last, -(-_LARGE_ROUTE_CHUNKS[i + 1][0] // num_experts) - 1)
+        if first > last:
+            continue
+        # The program count grows with the gate count within one chunk.
+        scan = _large_route_scan_block(triton.cdiv(first, chunk))
+        last_scan = _large_route_scan_block(triton.cdiv(last, chunk))
+        while scan <= last_scan:
+            variants.add((chunk, scan))
+            scan *= 2
+    return variants
 
 
 @gluon.jit(
@@ -2667,6 +2701,70 @@ def _precomputed_topk_route_large_m_gfx1250(
     torch.Tensor,
     torch.Tensor,
 ]:
+    gates = int(topk_ids.numel())
+    num_programs = triton.cdiv(gates, _large_route_chunk(num_experts, gates))
+    return _staged_route_gfx1250(
+        topk_weights,
+        topk_ids,
+        num_experts,
+        quantize_into,
+        route_block=_route_next_pow2(triton.cdiv(gates, num_programs)),
+        scan_block=_large_route_scan_block(num_programs),
+        launch=lambda kernel, grid, *args, **kwargs: kernel[grid](*args, **kwargs),
+    )
+
+
+def warm_precomputed_topk_route_large_m_gfx1250(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    quantize_into: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+) -> None:
+    """Compile, without launching, the staged route of every smaller batch.
+
+    The chunk length and scan width are compile-time values picked from the
+    gate count. Startup warmup calls this beside one routed batch, so that
+    batches with up to as many gates, the same experts, top-k and input width
+    compile nothing while serving.
+
+    Args:
+        topk_weights: ``[tokens, top_k]`` route weights of the warmup batch.
+        topk_ids: ``[tokens, top_k]`` expert ids of the warmup batch.
+        num_experts: Local expert count.
+        quantize_into: ``(x, packed, scale)`` when the route also quantizes
+            the MoE input to MXFP4, as in ``_precomputed_topk_route_mxfp4``.
+    """
+    for route_block, scan_block in sorted(
+        _large_route_variants(num_experts, int(topk_ids.numel()))
+    ):
+        _staged_route_gfx1250(
+            topk_weights,
+            topk_ids,
+            num_experts,
+            quantize_into,
+            route_block=route_block,
+            scan_block=scan_block,
+            launch=lambda kernel, grid, *args, **kwargs: compile_ahead(
+                kernel, *args, **kwargs
+            ),
+        )
+
+
+def _staged_route_gfx1250(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    quantize_into: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    *,
+    route_block: int,
+    scan_block: int,
+    launch: Any,
+) -> tuple[
+    RaggedTensorMetadata,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     if (
         topk_ids.ndim != 2
         or topk_weights.shape != topk_ids.shape
@@ -2686,7 +2784,6 @@ def _precomputed_topk_route_large_m_gfx1250(
     gates = tokens * topk
     num_programs = triton.cdiv(gates, _large_route_chunk(num_experts, gates))
     tokens_per_program = triton.cdiv(gates, num_programs)
-    route_block = _route_next_pow2(tokens_per_program)
     device = topk_ids.device
     slice_sizes = torch.empty(num_experts, dtype=torch.int32, device=device)
     slice_offsets = torch.empty(num_experts + 1, dtype=torch.int32, device=device)
@@ -2715,7 +2812,9 @@ def _precomputed_topk_route_large_m_gfx1250(
     expert_totals = torch.empty(num_experts, dtype=torch.int32, device=device)
     expert_pad = _route_next_pow2(num_experts)
 
-    _precomputed_topk_route_large_stage1_gfx1250_kernel[(num_programs,)](
+    launch(
+        _precomputed_topk_route_large_stage1_gfx1250_kernel,
+        (num_programs,),
         topk_ids,
         chunk_offsets,
         block_schedule,
@@ -2734,19 +2833,21 @@ def _precomputed_topk_route_large_m_gfx1250(
         stride_bs=block_schedule.stride(0),
         num_warps=_LARGE_ROUTE_HISTOGRAM_NUM_WARPS,
     )
-    _precomputed_topk_route_large_stage2_gfx1250_kernel[
-        (triton.cdiv(num_experts, _LARGE_ROUTE_SCAN_EXPERTS),)
-    ](
+    launch(
+        _precomputed_topk_route_large_stage2_gfx1250_kernel,
+        (triton.cdiv(num_experts, _LARGE_ROUTE_SCAN_EXPERTS),),
         chunk_offsets,
         expert_totals,
         E=num_experts,
         NUM_PROGRAMS=num_programs,
-        SCAN_BLOCK=_route_next_pow2(num_programs),
+        SCAN_BLOCK=scan_block,
         EXPERT_BLOCK=_LARGE_ROUTE_SCAN_EXPERTS,
         NUM_WARPS=_LARGE_ROUTE_SCAN_NUM_WARPS,
         num_warps=_LARGE_ROUTE_SCAN_NUM_WARPS,
     )
-    _precomputed_topk_route_large_stage3_gfx1250_kernel[(1,)](
+    launch(
+        _precomputed_topk_route_large_stage3_gfx1250_kernel,
+        (1,),
         expert_totals,
         slice_sizes,
         slice_offsets,
@@ -2779,9 +2880,9 @@ def _precomputed_topk_route_large_m_gfx1250(
             QUANT_BLOCK_M=_LARGE_ROUTE_QUANT_BLOCK_M,
             QUANT_BLOCK_K=_LARGE_ROUTE_QUANT_BLOCK_K,
         )
-    _precomputed_topk_route_large_stage4_gfx1250_kernel[
-        (route_programs + quant_programs,)
-    ](
+    launch(
+        _precomputed_topk_route_large_stage4_gfx1250_kernel,
+        (route_programs + quant_programs,),
         topk_ids,
         topk_weights,
         chunk_offsets,
@@ -3069,6 +3170,57 @@ def _precomputed_topk_route_mxfp4(
             return (*route, packed, scale)
     route = _precomputed_topk_route(topk_weights, topk_ids, num_experts)
     return (*route, *launch_triton_quantize_mxfp4_activation_gfx1250(hidden_states))
+
+
+def warm_gluon_mxfp_precomputed_route_gfx1250(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13_weight: torch.Tensor,
+    *,
+    activation_dtype: str,
+) -> None:
+    """Compile the staged routes of ``gluon_mxfp_precomputed_mxfp4_fused_moe``.
+
+    Startup warmup calls this beside one MoE call. Every batch up to its gate
+    count then routes without compiling, whichever chunk length and scan
+    width it picks. Batches the staged route does not take need nothing.
+
+    Args:
+        hidden_states: The warmup call's ``(n_tokens, hidden_size)`` input.
+        topk_weights: Its route weights, ``(n_tokens, top_k)``.
+        topk_ids: Its expert ids, ``(n_tokens, top_k)``.
+        w13_weight: Its gate/up expert weight, giving the expert count.
+        activation_dtype: Its ``activation_dtype``, ``"mxfp4"`` or ``"fp8"``.
+    """
+    w13_raw = w13_weight.storage.data if isinstance(w13_weight, Tensor) else w13_weight
+    num_experts = int(w13_raw.shape[0])
+    if not _uses_staged_route(topk_ids, num_experts):
+        return
+    topk_ids = topk_ids.to(device=hidden_states.device, dtype=torch.int32).contiguous()
+    topk_weights = topk_weights.to(
+        device=hidden_states.device, dtype=torch.float32
+    ).contiguous()
+    quantize_into = None
+    tokens, k = map(int, hidden_states.shape)
+    # The conditions under which _precomputed_topk_route_mxfp4 quantizes in
+    # the route's stage 4.
+    if (
+        activation_dtype == "mxfp4"
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and hidden_states.stride(1) == 1
+        and k % MXFP4_BLOCK == 0
+    ):
+        quantize_into = (
+            hidden_states,
+            torch.empty(
+                (tokens, k // 2), dtype=torch.uint8, device=hidden_states.device
+            ),
+            empty_mxfp4_activation_scale(tokens, k, hidden_states.device),
+        )
+    warm_precomputed_topk_route_large_m_gfx1250(
+        topk_weights, topk_ids, num_experts, quantize_into
+    )
 
 
 def _precomputed_topk_route(

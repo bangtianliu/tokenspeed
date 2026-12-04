@@ -60,6 +60,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_extend import (
         launch_gluon_mha_extend_paged_gfx1250 as _extend_paged_gfx1250_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_extend import (
+        warm_gluon_mha_extend_paged_gfx1250 as _warm_extend_paged_gfx1250_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.prefill import (
         launch_gluon_mha_prefill_gfx1250 as _prefill_gfx1250_impl,
     )
@@ -338,6 +341,19 @@ if current_platform().is_amd:
             raise ValueError(
                 "gluon_mha_extend_paged_gfx1250 takes unit-scale FP8, not block "
                 "scales"
+            )
+        if is_warming_up():
+            # Startup's extends have no cached prefix, so they never split.
+            _warm_extend_paged_gfx1250_impl(
+                q,
+                cu_seqlens_q,
+                k_cache,
+                v_cache,
+                page_table,
+                cache_seqlens,
+                max_seqlen_q,
+                window_left,
+                softmax_scale,
             )
         return _extend_paged_gfx1250_impl(
             q,

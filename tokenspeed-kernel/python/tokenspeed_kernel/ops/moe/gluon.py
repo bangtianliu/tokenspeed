@@ -2653,6 +2653,14 @@ if platform.is_amd:
             topk_ids.numel(), w.w13_weight_triton_tensor.shape[0]
         )
 
+        if is_warming_up() and not decode:
+            fused_mxfp_gfx1250.warm_gluon_mxfp_precomputed_route_gfx1250(
+                x,
+                topk_weights,
+                topk_ids,
+                w.w13_weight_triton_tensor,
+                activation_dtype="fp8",
+            )
         return fused_mxfp_gfx1250.gluon_mxfp_precomputed_mxfp4_fused_moe(
             x,
             topk_weights,
@@ -2743,6 +2751,14 @@ if platform.is_amd:
             topk_ids.numel(), w.w13_weight_triton_tensor.shape[0]
         )
 
+        if is_warming_up() and not decode:
+            fused_mxfp_gfx1250.warm_gluon_mxfp_precomputed_route_gfx1250(
+                x,
+                topk_weights,
+                topk_ids,
+                w.w13_weight_triton_tensor,
+                activation_dtype=activation_dtype,
+            )
         routes = fused_mxfp_gfx1250.gluon_mxfp_precomputed_mxfp4_fused_moe(
             x,
             topk_weights,

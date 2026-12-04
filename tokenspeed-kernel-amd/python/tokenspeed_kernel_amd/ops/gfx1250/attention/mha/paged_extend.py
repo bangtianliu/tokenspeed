@@ -35,7 +35,7 @@ from __future__ import annotations
 import math
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
     _LOG2E,
     _REDUCE_BLOCK_S,
@@ -345,13 +345,11 @@ def launch_gluon_mha_extend_paged_gfx1250(
     if page_table.stride(1) != 1:
         raise ValueError("page_table rows must be contiguous")
 
-    is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    out_dtype = torch.bfloat16 if is_fp8 else q.dtype
-    output = torch.empty(q.shape, dtype=out_dtype, device=q.device)
     if total_q == 0 or max_seqlen_q == 0:
-        return output
-    if softmax_scale is None:
-        softmax_scale = head_dim**-0.5
+        is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        return torch.empty(
+            q.shape, dtype=torch.bfloat16 if is_fp8 else q.dtype, device=q.device
+        )
 
     group_size = num_q_heads // num_kv_heads
     seen = max_seqlen_k if window_left < 0 else window_left + max_seqlen_q
@@ -370,7 +368,89 @@ def launch_gluon_mha_extend_paged_gfx1250(
     row_blocks = math.ceil(max_seqlen_q * group_size / (16 * waves))
     cu_count = torch.cuda.get_device_properties(q.device).multi_processor_count
     programs = num_requests * num_kv_heads * row_blocks
-    num_splits = select_extend_splits(programs, max_pages, cu_count)
+    return _run_extend(
+        q,
+        cu_seqlens_q,
+        k_cache,
+        v_cache,
+        page_table,
+        cache_seqlens,
+        max_seqlen_q,
+        window_left,
+        softmax_scale,
+        waves=waves,
+        num_splits=select_extend_splits(programs, max_pages, cu_count),
+        launch=lambda kernel, grid, *args, **kwargs: kernel[grid](*args, **kwargs),
+    )
+
+
+def warm_gluon_mha_extend_paged_gfx1250(
+    q: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_q: int,
+    window_left: int,
+    softmax_scale: float | None,
+) -> None:
+    """Compile, without launching, the extend of every batch shape.
+
+    The wave count and whether the keys split follow the batch's rows and
+    cached keys (``launch_gluon_mha_extend_paged_gfx1250``). Startup warmup
+    calls this beside one extend with the arguments of that launcher, so a
+    later batch of the same heads, dtype and window compiles nothing,
+    however long its cached prefix.
+    """
+    if q.shape[0] == 0 or max_seqlen_q == 0:
+        return
+    for waves in (WAVES, WIDE_WAVES):
+        for num_splits in (1, 2):
+            _run_extend(
+                q,
+                cu_seqlens_q,
+                k_cache,
+                v_cache,
+                page_table,
+                cache_seqlens,
+                max_seqlen_q,
+                window_left,
+                softmax_scale,
+                waves=waves,
+                num_splits=num_splits,
+                launch=lambda kernel, grid, *args, **kwargs: compile_ahead(
+                    kernel, *args, **kwargs
+                ),
+            )
+
+
+def _run_extend(
+    q: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_q: int,
+    window_left: int,
+    softmax_scale: float | None,
+    *,
+    waves: int,
+    num_splits: int,
+    launch,
+) -> torch.Tensor:
+    """Launch, through ``launch``, the extend with ``waves`` and ``num_splits``."""
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads, page_size = k_cache.shape[2], k_cache.shape[1]
+    num_requests = cache_seqlens.shape[0]
+    group_size = num_q_heads // num_kv_heads
+    row_blocks = math.ceil(max_seqlen_q * group_size / (16 * waves))
+    is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    out_dtype = torch.bfloat16 if is_fp8 else q.dtype
+    output = torch.empty(q.shape, dtype=out_dtype, device=q.device)
+    if softmax_scale is None:
+        softmax_scale = head_dim**-0.5
     split = num_splits > 1
     if split:
         mid_o = torch.empty(
@@ -386,9 +466,9 @@ def launch_gluon_mha_extend_paged_gfx1250(
         mid_o = mid_lse = torch.empty(
             (1, 1, 1, 1), dtype=torch.float32, device=q.device
         )
-    gluon_mha_extend_paged_gfx1250[
-        (num_requests, num_kv_heads * row_blocks, num_splits)
-    ](
+    launch(
+        gluon_mha_extend_paged_gfx1250,
+        (num_requests, num_kv_heads * row_blocks, num_splits),
         q,
         k_cache,
         v_cache,
@@ -429,7 +509,9 @@ def launch_gluon_mha_extend_paged_gfx1250(
     if split:
         # The decode merge without its output gate: extend leaves the gate
         # to its caller.
-        gluon_mha_decode_paged_reduce_gfx1250[(total_q, num_q_heads)](
+        launch(
+            gluon_mha_decode_paged_reduce_gfx1250,
+            (total_q, num_q_heads),
             mid_o,
             mid_lse,
             output,

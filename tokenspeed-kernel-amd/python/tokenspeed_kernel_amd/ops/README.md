@@ -2529,6 +2529,13 @@ reads the prefix a quarter as often. For an 8192-row FP8 chunk at these
 shapes: 18.5 against 20.1 ms on a 524k-key prefix and 37 against 59 ms on
 1M keys; at 393k keys the two tie, and at 131k sixteen waves lose 2%.
 
+Wave count and key split are per-batch choices, and startup's extends have
+no cached prefix, so they never split. Under kernel warmup the registry
+entry also calls `warm_gluon_mha_extend_paged_gfx1250`, which compiles both
+wave counts with and without a split for the call's heads, dtype and
+window. A long prompt then compiles nothing on arrival (about 0.3 s a
+variant on a cold cache).
+
 ### gfx1250 MHA prefill
 
 The kernel computes causal attention over packed sequences with equal or ragged
@@ -3597,7 +3604,12 @@ weights:
 With MXFP4 activations, step 2 quantizes the input to MXFP4 instead, in extra
 programs of a step 1 launch: the one-launch route when it covers the batch (up
 to 3072 rows when it also quantizes), otherwise stage 4 of the staged route.
-Single-token batches keep the standalone quantizer. The gate/up epilogue
+Single-token batches keep the standalone quantizer. The staged route's chunk
+length (its stage 1 and 4 `ROUTE_BLOCK`) and scan width (stage 2's
+`SCAN_BLOCK`, at least 64) are compile-time values that follow the gate
+count. Under kernel warmup the registry entries call
+`warm_gluon_mxfp_precomputed_route_gfx1250`, which compiles every pair a
+batch up to the warmup batch's gate count picks. The gate/up epilogue
 quantizes its FP32 result and stores it as MXFP4 directly, in the layout the
 down GEMM reads.
 
