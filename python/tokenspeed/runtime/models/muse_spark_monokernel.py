@@ -447,7 +447,7 @@ class MuseSparkMonokernelState(MonokernelState):
         # Where a launch's poll that gives up writes what it waited for
         # before the trap: a file per rank with a record directory (it
         # outlives the process), else pinned memory. None where the kernels
-        # keep no record (gfx1250): a stuck poll still stops the process.
+        # keep no record: a stuck poll still stops the process.
         self.stuck = None
         if muse_spark_stuck_record_supported():
             record_dir = global_server_args_dict["monokernel_stuck_record_dir"]

@@ -48,6 +48,8 @@ except ImportError:
     _muse_spark_layer = None
 
 try:
+    # The gfx1250 mailbox writes the gfx950 stuck-poll record format.
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck as _stuck_records
     from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
         launch as _muse_spark_launch_gfx1250,
     )
@@ -521,9 +523,9 @@ if _muse_spark_launch_gfx1250 is not None:
         compile_only: bool,
         **operands: torch.Tensor,
     ) -> None:
-        # The gfx1250 layer has no draft tap, next-layer projection hand-off,
-        # weight warm or stuck-poll record yet (its features say so): refuse
-        # them rather than drop them.
+        # The gfx1250 layer has no draft tap, next-layer projection hand-off
+        # or weight warm yet (its features say so): refuse them rather than
+        # drop them.
         unsupported = [
             name
             for name, value in (
@@ -532,7 +534,6 @@ if _muse_spark_launch_gfx1250 is not None:
                 ("warm_next", warm_next),
                 ("proj_in", proj_in),
                 ("proj_out", proj_out),
-                ("stuck_rec", stuck_rec),
             )
             if value is not None and value is not False
         ]
@@ -548,6 +549,66 @@ if _muse_spark_launch_gfx1250 is not None:
             layer_index=layer_index,
             chain=chain,
             whole_rows=whole_rows,
+            stuck_rec=stuck_rec,
             compile_only=compile_only,
             **operands,
         )
+
+    class _MuseSparkStuckRecordGfx1250:
+        """The gfx1250 stuck-poll record buffer of Muse Spark layer launches
+        (``muse_spark_stuck_record``)."""
+
+        def __init__(
+            self,
+            grid: int,
+            waves: int,
+            path: str | None,
+            scratch: torch.Tensor,
+            rank: int,
+        ) -> None:
+            self._buf = _stuck_records.stuck_buffer(
+                grid, waves, path, scratch.data_ptr(), rank
+            )
+            self.path = path
+
+        @property
+        def tensor(self) -> torch.Tensor:
+            return self._buf.tensor
+
+        def any(self) -> bool:
+            return bool(_stuck_records.records(self._buf.tensor))
+
+        def close(self, remove: bool) -> None:
+            _stuck_records.close(self._buf, remove)
+
+        def layer_kinds(self, layers: dict) -> dict[int, dict]:
+            return {i: {"full": bool(f.weights.full)} for i, f in layers.items()}
+
+        def describe(self, layers: dict, launches: list) -> list[str]:
+            # A record names its layer; it is described under the plan of
+            # each (rows, chain) the launches ran.
+            def plans(index: int) -> list:
+                if index not in layers:
+                    return []
+                full = layers[index].weights.full
+                return [
+                    _muse_spark_launch_gfx1250.layer_plan(full, rows, chain)
+                    for rows, chain in launches
+                ]
+
+            return _stuck_records.summarize(self._buf.tensor, plans)
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_stuck_record",
+        name="gluon_muse_spark_stuck_record_gfx1250",
+        solution="gluon",
+        capability=_MUSE_GFX1250,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_MUSE_GFX1250_TRAITS,
+    )
+    def gluon_muse_spark_stuck_record_gfx1250(
+        *, grid: int, waves: int, path: str | None, scratch: torch.Tensor, rank: int
+    ) -> _MuseSparkStuckRecordGfx1250:
+        return _MuseSparkStuckRecordGfx1250(grid, waves, path, scratch, rank)

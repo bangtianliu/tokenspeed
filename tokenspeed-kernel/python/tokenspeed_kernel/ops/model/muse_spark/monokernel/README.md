@@ -54,8 +54,8 @@ compiles each binary before the first launch that needs all ranks.
 A poll that waits about a minute stops the launch with a GPU error. Before
 it stops, it writes what it waited for into the record buffer of
 `muse_spark_stuck_record` (`stuck_rec` of the launches), pinned host memory or
-a file that outlives the process. gfx1250's kernel keeps no record yet
-(`muse_spark_stuck_record_supported()`): its stuck poll stops the process
-without one. The record's `describe` turns the records
+a file that outlives the process. A platform without one
+(`muse_spark_stuck_record_supported()`) still stops on a stuck poll, without
+a record. The record's `describe` turns the records
 into one line per stuck poll: the stage, region, row and pair, the tags, and
 the wait.

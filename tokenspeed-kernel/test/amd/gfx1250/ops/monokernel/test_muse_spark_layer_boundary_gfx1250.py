@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.model.muse_spark.monokernel import (  # noqa: E402
     muse_spark_layer_decode,
+    muse_spark_stuck_record,
     prepare_muse_spark_layer,
 )
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
@@ -155,6 +156,11 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
             cos_sin=cs,
         )
         step = torch.full((1,), 5, dtype=torch.int32, device=dev)
+        # Serving's stuck-poll record, pinned memory: a launch that runs
+        # through leaves it empty.
+        record = muse_spark_stuck_record(
+            grid=layer.GRID, waves=layer.WAVES, path=None, scratch=scratch, rank=me
+        )
 
         def boundary_launch(layer_index: int, whole_rows: bool):
             h_out = torch.empty(rows, HIDDEN if whole_rows else OWNED, device=dev)
@@ -179,7 +185,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
                     warm_next=None,
                     proj_in=None,
                     proj_out=None,
-                    stuck_rec=None,
+                    stuck_rec=record.tensor,
                     compile_only=compile_only,
                 )
                 torch.cuda.synchronize()
@@ -214,6 +220,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         dist.all_gather(parts, h_owned)
         assert torch.equal(h_whole, torch.cat(parts, dim=1))
         assert torch.equal(a_whole, a_owned)
+        assert not record.any()
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -253,13 +260,12 @@ def test_the_packer_refuses_a_group_or_experts_the_kernel_does_not_read():
         )
 
 
-@pytest.mark.parametrize("operand", ["tap", "warm_next", "proj_in", "stuck_rec"])
+@pytest.mark.parametrize("operand", ["tap", "warm_next", "proj_in"])
 def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand):
-    """The gfx1250 layer stores no draft tap, warms nothing, hands no
-    projection on and keeps no stuck-poll record: the decode op raises
-    rather than drop such an operand."""
+    """The gfx1250 layer stores no draft tap, warms nothing and hands no
+    projection on: the decode op raises rather than drop such an operand."""
     prepared = prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=16)
-    given = dict(tap=None, warm_next=None, proj_in=None, stuck_rec=None)
+    given = dict(tap=None, warm_next=None, proj_in=None)
     given[operand] = prepared if operand == "warm_next" else torch.zeros(1)
     with pytest.raises(ValueError, match=f"does not take {operand}"):
         prepared.decode(
@@ -272,6 +278,7 @@ def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand):
             whole_rows=False,
             tap_slot=None,
             proj_out=None,
+            stuck_rec=None,
             compile_only=True,
             **given,
         )

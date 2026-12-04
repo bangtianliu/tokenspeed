@@ -29,6 +29,7 @@ import functools
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     dims,
@@ -80,6 +81,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
     layer_index: int,
     chain: int,
     whole_rows: bool,
+    stuck_rec: torch.Tensor | None,
     h: torch.Tensor,
     a: torch.Tensor,
     h_out: torch.Tensor,
@@ -108,6 +110,10 @@ def launch_gluon_muse_spark_layer_gfx1250(
         whole_rows: Store whole residual rows on every rank (for a next
             layer on the regular path, which reads whole rows), not the
             owned columns (for a next launch).
+        stuck_rec: None, or the host-visible int64 stuck-poll record buffer
+            (``gfx950.monokernel.stuck.stuck_buffer`` of ``layer.GRID``
+            CTAs of ``layer.WAVES`` waves): a poll that gives up writes what
+            it waited for there before the launch traps.
         h: FP32 ``[rows, 2048]``: the rank's owned residual columns.
         a, a_out: BF16 ``[rows, 8192]``: the layer's attention input and
             the next layer's.
@@ -163,6 +169,15 @@ def launch_gluon_muse_spark_layer_gfx1250(
         cos_sin = h_out
     else:
         _check("cos_sin", cos_sin, (cos_sin.shape[0], HEAD_DIM), f32)
+    if stuck_rec is not None and (
+        tuple(stuck_rec.shape) != (layer.STUCK_ROWS, mailbox.STUCK_WORDS)
+        or stuck_rec.dtype != torch.int64
+    ):
+        raise ValueError(
+            f"stuck_rec: expected int64 [{layer.STUCK_ROWS}, "
+            f"{mailbox.STUCK_WORDS}], got {stuck_rec.dtype} "
+            f"{tuple(stuck_rec.shape)}"
+        )
     plan = layer_plan(weights.full, rows, chain)
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(
@@ -197,6 +212,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
         # The sliding layers rotate q and k; the full-attention ones are NoPE.
         not weights.full,
         whole_rows,
+        stuck_rec,
     )
     if compile_only:
         layer.gluon_muse_spark_layer_gfx1250.warmup(
