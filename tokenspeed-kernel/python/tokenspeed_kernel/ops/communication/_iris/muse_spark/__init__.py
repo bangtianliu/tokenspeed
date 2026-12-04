@@ -59,8 +59,8 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
     iris_fused_sliding_attention_twoshot_muse_attntail,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
-    MUSE_BOUNDARY_MAX_ROWS,
     MUSE_BOUNDARY_WIDTH,
+    MUSE_IRIS_STATE_BOUNDARY_MAX_ROWS,
     MuseLamportBoundary,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.column_split import (
@@ -182,15 +182,16 @@ class MuseIrisState:
         owned_route_max_rows: int,
         intermediate_gather_max_rows: int,
         int8_payloads: bool,
+        device: torch.device,
     ) -> int:
-        rows = min(max_numel // _MUSE_BOUNDARY_WIDTH, MUSE_BOUNDARY_MAX_ROWS)
+        rows = min(max_numel // _MUSE_BOUNDARY_WIDTH, MUSE_IRIS_STATE_BOUNDARY_MAX_ROWS)
         size = ProducerAllReduce.heap_bytes(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         ) + IrisAllGather.heap_bytes(world_size)
         if enable_lamport:
             size += IrisBroadcast.heap_bytes(max_numel)
         if rows:
-            size += MuseLamportBoundary.heap_bytes(rows, world_size)
+            size += MuseLamportBoundary.heap_bytes(rows, world_size, device)
         if max_numel >= _MUSE_ROW_BOUNDARY_MIN_ROWS * _MUSE_BOUNDARY_WIDTH:
             size += allocation_bytes(
                 (_MUSE_ROW_SCATTER_PROGRAMS, world_size), torch.uint32
@@ -345,7 +346,9 @@ class MuseIrisState:
         peers = all_reduce.peers
         capacity = all_reduce.producer_direct_max_numel
         self.broadcast = IrisBroadcast(peers, capacity) if enable_lamport else None
-        boundary_rows = min(capacity // _MUSE_BOUNDARY_WIDTH, MUSE_BOUNDARY_MAX_ROWS)
+        boundary_rows = min(
+            capacity // _MUSE_BOUNDARY_WIDTH, MUSE_IRIS_STATE_BOUNDARY_MAX_ROWS
+        )
         self.boundary = (
             MuseLamportBoundary(peers, boundary_rows) if boundary_rows else None
         )
@@ -2640,6 +2643,7 @@ def prepare_muse_communication(
         owned_route_max_rows=owned_route_max_rows,
         intermediate_gather_max_rows=intermediate_gather_max_rows,
         int8_payloads=int8_payloads,
+        device=device,
     )
     if all_reduce is None:
         size += IrisAllReduce.heap_bytes(

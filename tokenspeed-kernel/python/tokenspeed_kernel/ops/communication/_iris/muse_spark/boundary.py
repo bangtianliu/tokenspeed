@@ -32,15 +32,51 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
 )
 from tokenspeed_kernel.platform import current_platform
 
-MUSE_BOUNDARY_MAX_ROWS = 26
+MUSE_BOUNDARY_MAX_ROWS = 64
+# Muse's full Iris state (gfx950) hands larger batches to its owned-row and
+# row-scatter paths.
+MUSE_IRIS_STATE_BOUNDARY_MAX_ROWS = 26
 # Rows that also apply a post-norm weight; one row fewer measured faster.
 MUSE_WEIGHTED_BOUNDARY_MAX_ROWS = 25
 MUSE_BOUNDARY_WIDTH = 8192
-# Workgroups that push each row; one more waits and normalizes.
-MUSE_BOUNDARY_SENDERS = 8
+# Workgroups that push each row (one more waits and normalizes), most first;
+# each divides a row's 4096 BF16 pairs.
+_SENDER_CHOICES = (8, 4, 2, 1)
 # From this many rows, staggering each sender's peer order spreads link load.
 MUSE_BOUNDARY_ROTATE_MIN_ROWS = 5
 _WAVES = 16
+
+
+def boundary_senders(rows: int, compute_units: int) -> int:
+    """Sender workgroups per row for a launch of ``rows`` rows.
+
+    The most senders whose ``rows * (senders + 1)`` workgroups still fit one
+    dispatch wave (one 16-wave workgroup per CU). Past it a launch costs about
+    twice as much: MI455X TP4 (256 CUs), graph replay, 8 senders take 7.9 us at
+    27 rows but 16.5 us at 32; 4 senders take 8.6-8.9 us at 32-48 rows and 2
+    senders 10.0-10.2 us at 56-64, against 11.8-14.1 us for an RCCL all-reduce
+    plus the separate boundary.
+    """
+    for senders in _SENDER_CHOICES:
+        if rows * (senders + 1) <= compute_units:
+            return senders
+    return _SENDER_CHOICES[-1]
+
+
+def _row_ranges_per_sender_count(
+    max_rows: int, compute_units: int
+) -> dict[int, tuple[int, int]]:
+    """The fewest and most rows each sender count serves among launches of
+    1..max_rows rows."""
+    ranges: dict[int, tuple[int, int]] = {}
+    for rows in range(1, max_rows + 1):
+        senders = boundary_senders(rows, compute_units)
+        ranges[senders] = (ranges.get(senders, (rows, rows))[0], rows)
+    return ranges
+
+
+def _compute_units(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 class MuseLamportBoundary:
@@ -57,6 +93,11 @@ class MuseLamportBoundary:
     and stores ``residual`` (FP32), ``pre`` in FP32 and BF16. The branch rows
     are only read locally, so they need not live on the Iris heap. Every rank
     makes the same calls in one stream order.
+
+    The sender count follows the row count (``boundary_senders``). Each count
+    has its own mailbox and stage counters: a workgroup's counter picks the
+    stage its peers' workgroups of the same index use, so launches of
+    different widths must not share them.
     """
 
     @staticmethod
@@ -66,9 +107,13 @@ class MuseLamportBoundary:
         return (platform.is_cdna4 or platform.is_cdna5) and world_size in (4, 8)
 
     @staticmethod
-    def heap_bytes(max_rows: int, world_size: int) -> int:
-        return allocation_bytes(
-            (3, world_size, max_rows, MUSE_BOUNDARY_WIDTH), torch.bfloat16
+    def heap_bytes(max_rows: int, world_size: int, device: torch.device) -> int:
+        """Iris heap bytes of the mailboxes for ``max_rows`` rows on ``device``."""
+        return sum(
+            allocation_bytes((3, world_size, rows, MUSE_BOUNDARY_WIDTH), torch.bfloat16)
+            for _, rows in _row_ranges_per_sender_count(
+                max_rows, _compute_units(device)
+            ).values()
         )
 
     def __init__(self, peers: IrisGroup, max_rows: int) -> None:
@@ -85,17 +130,22 @@ class MuseLamportBoundary:
         self.max_rows = max_rows
         self._arch = iris_arch_policy()
         self._warp_size = triton.runtime.driver.active.get_current_target().warp_size
-        # Three rotating slots per row; 0x8000 (negative zero) marks empty.
-        self.mailbox = peers.ctx.empty(
-            (3, peers.world_size, max_rows, MUSE_BOUNDARY_WIDTH), dtype=torch.bfloat16
-        )
-        self.mailbox.view(torch.int16).fill_(-32768)
-        # One stage counter per workgroup, advanced only by the kernel.
-        self.epochs = torch.zeros(
-            (max_rows, MUSE_BOUNDARY_SENDERS + 1),
-            dtype=torch.int32,
-            device=peers.device,
-        )
+        self._compute_units = _compute_units(peers.device)
+        # Per sender count: three rotating slots per row, 0x8000 (negative
+        # zero) marking empty, and one stage counter per workgroup, advanced
+        # only by the kernel.
+        self.mailboxes: dict[int, torch.Tensor] = {}
+        self.epochs: dict[int, torch.Tensor] = {}
+        self._row_ranges = _row_ranges_per_sender_count(max_rows, self._compute_units)
+        for senders, (_, rows) in self._row_ranges.items():
+            mailbox = peers.ctx.empty(
+                (3, peers.world_size, rows, MUSE_BOUNDARY_WIDTH), dtype=torch.bfloat16
+            )
+            mailbox.view(torch.int16).fill_(-32768)
+            self.mailboxes[senders] = mailbox
+            self.epochs[senders] = torch.zeros(
+                (rows, senders + 1), dtype=torch.int32, device=peers.device
+            )
 
     def can_run(
         self,
@@ -189,6 +239,7 @@ class MuseLamportBoundary:
             post_weight_offset,
             pre_eps,
             pre_weight_offset,
+            senders=boundary_senders(branch.shape[0], self._compute_units),
             rotate_peers=branch.shape[0] >= MUSE_BOUNDARY_ROTATE_MIN_ROWS,
             compile_only=False,
         )
@@ -204,39 +255,46 @@ class MuseLamportBoundary:
         pre_eps: float,
         pre_weight_offset: float,
     ) -> None:
-        """Compile the push for each peer order without running it.
+        """Compile the push for each sender count and peer order without
+        running it.
 
-        Rows pick the peer order at launch, and startup's warmup and capture
-        may reach only one side, so the first batch on the other side would
-        compile it while peers wait in the exchange. ``branch`` is a one-row
-        view like the serving branches: its storage is part of the
-        specialization.
+        Rows pick both at launch, and startup's warmup and capture may reach
+        only some of them, so the first batch on another would compile it
+        while peers wait in the exchange. ``branch`` is a one-row view like
+        the serving branches: its storage is part of the specialization.
         """
         device = self.peers.device
         stream = torch.empty(branch.shape, dtype=torch.float32, device=device)
         alpha = torch.empty((MUSE_BOUNDARY_WIDTH,), dtype=torch.float32, device=device)
-        for rotate_peers in (
-            (False, True)
-            if self.max_rows >= MUSE_BOUNDARY_ROTATE_MIN_ROWS
-            else (False,)
-        ):
-            self._launch(
-                branch,
-                stream,
-                post_weight,
-                alpha,
-                alpha,
-                pre_weight,
-                stream,
-                stream,
-                branch,
-                post_eps,
-                post_weight_offset,
-                pre_eps,
-                pre_weight_offset,
-                rotate_peers=rotate_peers,
-                compile_only=True,
-            )
+        for senders, (first, last) in self._row_ranges.items():
+            # Rows below MUSE_BOUNDARY_ROTATE_MIN_ROWS keep the plain peer order.
+            peer_orders = [
+                rotate_peers
+                for rotate_peers, reached in (
+                    (False, first < MUSE_BOUNDARY_ROTATE_MIN_ROWS),
+                    (True, last >= MUSE_BOUNDARY_ROTATE_MIN_ROWS),
+                )
+                if reached
+            ]
+            for rotate_peers in peer_orders:
+                self._launch(
+                    branch,
+                    stream,
+                    post_weight,
+                    alpha,
+                    alpha,
+                    pre_weight,
+                    stream,
+                    stream,
+                    branch,
+                    post_eps,
+                    post_weight_offset,
+                    pre_eps,
+                    pre_weight_offset,
+                    senders=senders,
+                    rotate_peers=rotate_peers,
+                    compile_only=True,
+                )
 
     def _launch(
         self,
@@ -254,13 +312,15 @@ class MuseLamportBoundary:
         pre_eps: float,
         pre_weight_offset: float,
         *,
+        senders: int,
         rotate_peers: bool,
         compile_only: bool,
     ) -> None:
         kernel = iris_fused_lamport_allreduce_muse_attntail
+        mailbox = self.mailboxes[senders]
         args = (
             branch,
-            self.mailbox,
+            mailbox,
             stream,
             post_weight if post_weight is not None else branch,
             alpha,
@@ -269,20 +329,20 @@ class MuseLamportBoundary:
             out_stream,
             pre_fp32,
             pre_bf16,
-            self.epochs,
+            self.epochs[senders],
             self.peers.addresses[: self.peers.world_size],
         )
         options = dict(
             RANK=self.peers.rank,
             WORLD_SIZE=self.peers.world_size,
             WIDTH=MUSE_BOUNDARY_WIDTH,
-            MAX_ROWS=self.max_rows,
+            MAX_ROWS=mailbox.shape[2],
             POST_EPS=post_eps,
             POST_WEIGHT_OFFSET=post_weight_offset,
             PRE_EPS=pre_eps,
             PRE_WEIGHT_OFFSET=pre_weight_offset,
             POST_HAS_WEIGHT=post_weight is not None,
-            SENDERS=MUSE_BOUNDARY_SENDERS,
+            SENDERS=senders,
             ROTATE_PEERS=rotate_peers,
             # The receiving workgroup holds one row: WIDTH over its threads.
             ELEMENTS_PER_THREAD=MUSE_BOUNDARY_WIDTH // (_WAVES * self._warp_size),
@@ -294,4 +354,4 @@ class MuseLamportBoundary:
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
-            kernel[(branch.shape[0], MUSE_BOUNDARY_SENDERS + 1)](*args, **options)
+            kernel[(branch.shape[0], senders + 1)](*args, **options)

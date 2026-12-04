@@ -146,12 +146,17 @@ whole output weight.
 
 The attention boundary's Lamport push (`muse_spark/boundary.py`,
 `MuseLamportBoundary`) also runs on gfx1250, where it is the only Muse fusion
-prepared: up to 26 rows of 8192 are pushed to every peer's three-stage
-mailbox, summed in FP32 rank order, and finished with the gated residual update
-and both RMSNorms in the same launch, replacing the separate all-reduce and
-boundary kernels (MI455X TP4, graph replay: 1 row 9.6 -> 6.3 us, 8 rows
-10.1 -> 6.6 us). Its kernels take the wave size as a constexpr (64 on gfx950,
-32 on gfx1250).
+prepared: up to 64 rows of 8192 (8 requests' verify rows) are pushed to every
+peer's three-stage mailbox, summed in FP32 rank order, and finished with the
+gated residual update and both RMSNorms in the same launch, replacing the
+separate all-reduce and boundary kernels (MI455X TP4, graph replay: 1 row
+9.6 -> 6.3 us, 8 rows 10.1 -> 6.6 us). Each row gets as many sender
+workgroups (8, 4, 2 or 1) as keep the launch within one workgroup per CU;
+past that a launch costs about twice as much (8 senders: 7.9 us at 27 rows,
+16.5 us at 32), while 4 senders hold 32-48 rows at 8.6-8.9 us and 2 senders
+56-64 rows at 10.0-10.2 us. Each sender count has its own mailbox and stage
+counters. Muse's full Iris state on gfx950 keeps it at 26 rows. Its kernels
+take the wave size as a constexpr (64 on gfx950, 32 on gfx1250).
 With expert TP8 (EP1), batches whose routes outgrow the Lamport two-shot
 all-reduce (44 rows) and stay below the owned-row cutoff reduce-scatter each
 token's raw routes onto its owner through the owned-row route staging,

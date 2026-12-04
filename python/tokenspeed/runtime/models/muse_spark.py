@@ -3322,7 +3322,9 @@ class MuseSparkModel(BaseTransformerModel):
             reserve_iris_heap(
                 "muse_spark_lamport_boundary",
                 MuseLamportBoundary.heap_bytes(
-                    MUSE_BOUNDARY_MAX_ROWS, mapping.attn.tp_size
+                    MUSE_BOUNDARY_MAX_ROWS,
+                    mapping.attn.tp_size,
+                    torch.device(f"cuda:{torch.cuda.current_device()}"),
                 ),
             )
             if _route_scatter_applies(mapping, config):

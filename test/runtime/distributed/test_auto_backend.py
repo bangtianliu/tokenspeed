@@ -102,6 +102,11 @@ def test_iris_collection_fallback_reduces_each_tensor(monkeypatch):
 
 
 def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
+    monkeypatch.setattr(
+        iris_module,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
+    )
     backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
     group = tuple(range(8))
     tensor = Mock(
@@ -109,17 +114,33 @@ def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
         is_contiguous=Mock(return_value=True),
         dtype=torch.bfloat16,
     )
-    monkeypatch.setattr(
-        iris_module,
-        "current_platform",
-        lambda: SimpleNamespace(is_amd=True),
-    )
 
     tensor.numel.return_value = 36 * 7168
     assert backend.can_run(tensor, group)
     tensor.numel.return_value = 37 * 7168
     assert not backend.can_run(tensor, group)
     assert backend.producer_direct_max_bytes == 1024 * 1024
+
+
+def test_iris_ordinary_all_reduce_takes_1_mib_on_cdna5(monkeypatch):
+    """gfx1250 keeps 64 rows of an 8192-wide BF16 hidden state on Iris."""
+    monkeypatch.setattr(
+        iris_module,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=True),
+    )
+    backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
+    group = tuple(range(4))
+    tensor = Mock(
+        is_cuda=True,
+        is_contiguous=Mock(return_value=True),
+        dtype=torch.bfloat16,
+    )
+
+    tensor.numel.return_value = 64 * 8192
+    assert backend.can_run(tensor, group)
+    tensor.numel.return_value = 64 * 8192 + 1
+    assert not backend.can_run(tensor, group)
 
 
 class _OrdinaryReduction:

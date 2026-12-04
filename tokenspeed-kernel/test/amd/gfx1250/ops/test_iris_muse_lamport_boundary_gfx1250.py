@@ -119,7 +119,7 @@ def _worker(rank, world_size, port, errors):
         configure_iris(heap_size=None, allocator_type=None)
         reserve_iris_heap(
             "test_muse_lamport_boundary",
-            MuseLamportBoundary.heap_bytes(MUSE_BOUNDARY_MAX_ROWS, world_size),
+            MuseLamportBoundary.heap_bytes(MUSE_BOUNDARY_MAX_ROWS, world_size, device),
         )
         state = create_iris_state(
             group=dist.group.WORLD,
@@ -167,10 +167,17 @@ def _worker(rank, world_size, port, errors):
             )
 
         # Eager: both peer orders (rotation from five rows), both norm forms,
-        # and enough calls per row to wrap the three-stage rotation.
+        # every sender count (8 to 28 rows, 4 to 51, 2 to 64 on 256 CUs) with
+        # its first and last row counts, interleaved, and enough calls per
+        # sender count to wrap each mailbox's three-stage rotation.
         call = 0
-        for rows in (1, 2, 5, 8, 1, 26, 3, 1, 8, 8):
-            weight = None if rows == MUSE_BOUNDARY_MAX_ROWS or call % 2 else post
+        for rows in (
+            *(1, 2, 5, 8, 1, 26, 3, 1, 8, 8),
+            *(28, 29, 64, 51, 52, 32, 29, 64, 48, 52, 64, 28, 33),
+        ):
+            weight = (
+                None if rows > MUSE_WEIGHTED_BOUNDARY_MAX_ROWS or call % 2 else post
+            )
             stream = torch.randn(rows, HIDDEN, device=device)
             expected = _reference(
                 stream, rows, call, world_size, weight, alpha, beta, pre, device
@@ -180,7 +187,7 @@ def _worker(rank, world_size, port, errors):
 
         # Graph replay with fresh data each time; one rank lags so peers
         # wait in the mailbox.
-        rows_sequence = (8, 1, 8)
+        rows_sequence = (8, 1, 40, 64, 8)
         branches = [
             torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
             for rows in rows_sequence
@@ -189,9 +196,14 @@ def _worker(rank, world_size, port, errors):
         torch.cuda.synchronize()
         dist.barrier()
         graph = torch.cuda.CUDAGraph()
+        weights = [
+            post if rows <= MUSE_WEIGHTED_BOUNDARY_MAX_ROWS else None
+            for rows in rows_sequence
+        ]
         with torch.cuda.graph(graph):
             outputs = [
-                run(branch, stream, post) for branch, stream in zip(branches, streams)
+                run(branch, stream, weight)
+                for branch, stream, weight in zip(branches, streams, weights)
             ]
         for replay in range(4):
             calls = [call + index for index in range(len(rows_sequence))]
@@ -203,21 +215,36 @@ def _worker(rank, world_size, port, errors):
                 torch.cuda._sleep(10000)
             graph.replay()
             torch.cuda.synchronize()
-            for actual, stream, rows, index in zip(
-                outputs, streams, rows_sequence, calls
+            for actual, stream, rows, index, weight in zip(
+                outputs, streams, rows_sequence, calls, weights
             ):
                 _check(
                     actual,
                     _reference(
-                        stream, rows, index, world_size, post, alpha, beta, pre, device
+                        stream,
+                        rows,
+                        index,
+                        world_size,
+                        weight,
+                        alpha,
+                        beta,
+                        pre,
+                        device,
                     ),
                 )
             call += len(rows_sequence)
 
-        # Rows reach the kernel only through the grid and the two-valued
-        # peer-rotation bucket: new row counts reuse what ran above.
+        # Rows reach the kernel only through the grid, the sender count and
+        # the two-valued peer-rotation bucket: new row counts reuse what ran
+        # above.
         with assert_no_triton_compile(iris_fused_lamport_allreduce_muse_attntail):
-            for rows, weight in ((3, post), (7, None), (17, post)):
+            for rows, weight in (
+                (3, post),
+                (7, None),
+                (17, post),
+                (30, None),
+                (60, None),
+            ):
                 stream = torch.randn(rows, HIDDEN, device=device)
                 expected = _reference(
                     stream, rows, call, world_size, weight, alpha, beta, pre, device
@@ -242,3 +269,23 @@ def test_muse_lamport_boundary_matches_unfused_path(world_size):
     )
     if errors:
         raise RuntimeError("\n".join(f"rank {r}: {e}" for r, e in errors.items()))
+
+
+def test_boundary_senders_fill_one_dispatch_wave():
+    """Each launch keeps rows * (senders + 1) workgroups within the CUs, with
+    the most senders that allow it."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
+        boundary_senders,
+    )
+
+    assert [boundary_senders(rows, 256) for rows in (1, 26, 28, 29, 51, 52, 64)] == [
+        8,
+        8,
+        8,
+        4,
+        4,
+        2,
+        2,
+    ]
+    assert boundary_senders(100, 256) == 1
+    assert boundary_senders(200, 256) == 1
