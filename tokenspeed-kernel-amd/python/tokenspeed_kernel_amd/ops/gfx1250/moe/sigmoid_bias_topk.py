@@ -205,8 +205,11 @@ def launch_gluon_sigmoid_bias_topk_route_gfx1250(
     if tokens == 0:
         return weights.to(weights_dtype), ids
 
-    # Four warps cover the 1024-expert reduction.
-    num_warps = 4
+    # One wave per token keeps each rank's max, argmin and weight reductions
+    # inside the wave, with no LDS round trip between waves. On MI455X at 256
+    # experts, top-8: 3.37 -> 1.99 us at 8 tokens, 12.8 -> 6.3 us at 8192; at
+    # 1024 experts, top-16: 5.73 -> 4.23 and 36.1 -> 23.3 us.
+    num_warps = 1
     gluon_sigmoid_bias_topk_route_gfx1250[(tokens,)](
         router_logits,
         correction_bias,
