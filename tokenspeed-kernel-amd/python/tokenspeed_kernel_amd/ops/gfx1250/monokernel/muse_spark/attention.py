@@ -85,9 +85,11 @@ QK_SCALE = gl.constexpr(0.125 * 1.4426950408889634)  # exp2 softmax of q.k / 8
 HEAD_TASKS = KV_HEADS
 MERGE_TASKS = Q_HEADS
 GATE_COLS = gl.constexpr(QKVG - GATE_ROW)
-# A sliding layer's window is 32 pages: 4 a split. A full layer's 64 splits
-# of 4 KV heads fill the 256-CTA grid for one request.
-SLIDING_SPLITS = 8
+# A sliding layer's window is 32 pages: 1 a split. Measured faster than 8, 16
+# or 64 splits at 1, 8 and 16 rows (more CTAs share the window's loads; the
+# merge stays short). A full layer's 64 splits of 4 KV heads fill the
+# 256-CTA grid for one request.
+SLIDING_SPLITS = 32
 FULL_SPLITS = 64
 
 

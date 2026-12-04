@@ -48,7 +48,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, stuck
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     attn_tail,
@@ -94,6 +94,15 @@ BASES = {
 }
 
 
+# Several rows: the attention tail's tasks (16 a row) and the router's (32 a
+# pair of rows) would share CTAs 96-191 under BASES, and a CTA runs its
+# stages in order, so the router would wait for the tail on its CTA although
+# its input (the o_proj sums) is ready ~10 us earlier. The router takes the
+# o_proj CTAs instead (o_proj ends before its sums arrive), the tail the
+# upper half.
+VERIFY_BASES = {**BASES, "tail": 128, "router": 0}
+
+
 def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:
     """The plan of a full-attention (``full``) or sliding-window layer for
     ``rows`` token rows: requests of ``chain`` tokens each, 1 for decode,
@@ -114,7 +123,7 @@ def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:
         + moe_experts.regions()
         + moe_tail.regions()
     )
-    b = BASES
+    b = BASES if rows == 1 else VERIFY_BASES
     stages = (
         qkvg.stages({k: b[k] for k in ("qkvg", "gate")})
         + attention.stages(
@@ -161,6 +170,7 @@ def gluon_muse_spark_layer_gfx1250(
     ROPE: gl.constexpr,
     WHOLE_ROWS: gl.constexpr,
     stuck_rec=None,
+    trace_buf=None,
 ):
     """One decode step of one layer on rank ``RANK``.
 
@@ -179,13 +189,16 @@ def gluon_muse_spark_layer_gfx1250(
     ``stuck_rec``: None, or a host-visible ``int64 [STUCK_ROWS,
     mailbox.STUCK_WORDS]`` stuck-poll record buffer (``stuck.stuck_buffer``):
     a poll that gives up records what it waited for there before the trap.
+    ``trace_buf``: None, or an ``int64 [GRID, trace.EVENTS, WAVES]`` buffer
+    that receives each wave's stage timestamps (``trace.py``).
     ``expert_ops``: (w13, w13 scales, w2, w2 scales, then the 8 strides:
     w13's expert and row strides, its scales', then w2's and its scales').
     Each stage's own docstring gives its tensors' layouts.
     """
     peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
+    table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(
-        scratch, mailbox.launch_tag(step, layer), PLAN, None, peers, stuck_rec
+        scratch, mailbox.launch_tag(step, layer), PLAN, table, peers, stuck_rec
     )
     (
         w_qkvg,
@@ -318,3 +331,4 @@ def gluon_muse_spark_layer_gfx1250(
         moe_tail.out_stage(
             mb, task, post_gain, beta2, in_gain, a_out, h_next, RANK, WHOLE_ROWS, "out"
         )
+    trace.flush(table, trace_buf)
