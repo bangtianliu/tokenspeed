@@ -204,6 +204,80 @@ def test_triton_bf16_moe_matches_torch(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("num_tokens", [17, 300])
+def test_triton_bf16_moe_wide_tiles_match_torch(num_tokens: int) -> None:
+    """Widths that are multiples of 256 past 16 tokens: on gfx1250 both
+    stages run 128 x 256 tiles, here with partial row tiles (17 tokens give
+    each expert at most 17 routes, 300 tokens 150 on average)."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    hidden, intermediate, num_experts = 512, 256, 4
+    x = torch.randn(
+        num_tokens, hidden, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    w13 = 0.02 * torch.randn(
+        num_experts,
+        2 * intermediate,
+        hidden,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    w2 = 0.02 * torch.randn(
+        num_experts,
+        hidden,
+        intermediate,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    scores = torch.rand(num_tokens, num_experts, device="cuda", generator=generator)
+    topk_weights, topk_ids = scores.topk(2, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+
+    weights = torch.nn.Module()
+    weights.w13_weight = w13
+    weights.w2_weight = w2
+    weights.top_k = 2
+    plan = kernel_moe_plan(
+        "unquant",
+        input_dtype=torch.bfloat16,
+        activation="silu",
+        routing_mode="precomputed_topk",
+        ispp=32,
+        solution="triton",
+        hidden=None,
+        swiglu_form=None,
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+    )
+    actual = kernel_moe_apply(
+        plan,
+        x,
+        weights,
+        torch.empty((num_tokens, num_experts), device="cuda"),
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+    )
+
+    expected = torch.zeros((num_tokens, hidden), device="cuda", dtype=torch.float32)
+    for expert_id in range(num_experts):
+        token_ids, slots = torch.where(topk_ids == expert_id)
+        gate, up = F.linear(x[token_ids].float(), w13[expert_id].float()).chunk(2, -1)
+        activated = (F.silu(gate) * up).to(torch.bfloat16)
+        expert_output = F.linear(activated.float(), w2[expert_id].float()).to(
+            torch.bfloat16
+        )
+        expected.index_add_(
+            0, token_ids, expert_output.float() * topk_weights[token_ids, slots, None]
+        )
+    assert torch.count_nonzero(expected).item() > 0
+    torch.testing.assert_close(actual.float(), expected, rtol=0.02, atol=0.01)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_triton_bf16_moe_token_count():
     """Token counts reuse the stage binaries of their row tile.
 

@@ -409,6 +409,20 @@ def _route_outputs(
         # Rows and K order are unchanged.
         stage1 = _StageTiles(16, 128, 64, 3, 8, 2)
         stage2 = _StageTiles(16, 128, 128, 2, 4, 4)
+    elif (
+        current_platform().is_cdna5
+        and num_tokens > 16
+        and intermediate_size % 256 == 0
+        and hidden_size % 256 == 0
+    ):
+        # MI455X verify and prefill batches, same expert layers: 128 x 256
+        # tiles with 32-wide K steps, three stages and two programs a CU for
+        # both stages. Both stages, uniform routing: 24 tokens 726 -> 549 us,
+        # 848 tokens 1307 -> 847, an 8192-token prefill chunk 5793 -> 2421,
+        # 16384 tokens 10813 -> 4248. 64-row tiles lose from 2048 tokens.
+        # Rows and K order are unchanged.
+        stage1 = _StageTiles(128, 256, 32, 3, 8, 2)
+        stage2 = _StageTiles(128, 256, 32, 3, 8, 2)
     else:
         if intermediate_size % 128 == 0 and _deep_pipeline(x.device, 16):
             # Cold B300: deep 16-row tiles win up to 32 routes (counted over every rank) per local expert.
