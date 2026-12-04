@@ -3603,7 +3603,11 @@ expert ID is known, before the row metadata, gather indices and scatter rows
 that the activation loads and epilogue need. Long reductions (gate/up) load
 512-wide K steps (256-byte MXFP4 row segments). Short reductions (down)
 load 128-wide steps so three buffers hold all of K in a small LDS footprint,
-and more programs stay resident to hide each one's fixed latency.
+and more programs stay resident to hide each one's fixed latency. With only
+a few programs per CU, a larger TDM operation beats a deeper ring.
+Reductions of 4096 or more in whole 1024-wide steps, and of 1024 to 2047 in
+whole 512-wide steps, take those wider steps through two buffers. The K
+steps accumulate in order, so the result does not change.
 
 The FP8 SiTU experts store the down weight in K planes: each 128-wide K step
 of an expert is its own row-major `(N, 64-byte)` slab, so a weight tile is one

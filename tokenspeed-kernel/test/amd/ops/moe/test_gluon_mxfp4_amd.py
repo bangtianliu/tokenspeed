@@ -1644,6 +1644,79 @@ def test_gfx1250_decode_tile_config_streams_long_k_in_wide_rows() -> None:
     short_k = decode_tile_config(384)
     assert long_k["block_k"] == 512 and short_k["block_k"] == 128
     assert long_k["block_n"] == short_k["block_n"] == 128
+    assert long_k["num_buffers"] == short_k["num_buffers"] == 3
+
+
+def test_gfx1250_decode_tile_config_widens_steps_that_tile_k() -> None:
+    # K of 4096 or more in whole 1024 steps, and K of 1024..2047 in whole
+    # 512 steps, take wider steps through two buffers.
+    for k, block_k in ((4096, 1024), (8192, 1024), (1024, 512), (1536, 512)):
+        tile = decode_tile_config(k)
+        assert (tile["block_k"], tile["num_buffers"]) == (block_k, 2), k
+    # Lengths those steps do not tile keep the narrower ring.
+    assert decode_tile_config(4608)["block_k"] == 512
+    assert decode_tile_config(1152)["block_k"] == 128
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 16])
+@pytest.mark.parametrize(
+    "k,narrow_block_k",
+    # Muse Spark TP4 gate/up and down, and DeepSeek-V4.1-Flash TP4 gate/up.
+    # Gathered MXFP4 activations need K steps of at least 256.
+    [(4096, 512), (1024, 256), (5120, 512)],
+)
+def test_gfx1250_decode_wide_k_steps_match_narrow_steps(
+    num_tokens: int, k: int, narrow_block_k: int
+) -> None:
+    """Wider decode K steps must not change the result: each step's scaled
+    WMMAs accumulate into one accumulator in K order whatever the step."""
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE decode kernel")
+
+    n, num_experts, top_k = 1024, 64, 8
+    generator = torch.Generator(device="cuda").manual_seed(20261204 + k + num_tokens)
+    # The gate/up weights of a K-wide MoE are a [2 * n, k] projection.
+    raw = make_mxfp4_moe_weights(num_experts, k, n // 2, generator)
+    module = _make_mxfp4_moe_module(raw)
+    preprocess_gluon_mxfp4_gfx1250_moe_weights({}, module)
+    hidden_states = torch.randn(
+        num_tokens, k, dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    scores = torch.rand(num_tokens, num_experts, device="cuda", generator=generator)
+    topk_weights, topk_ids = scores.topk(top_k, dim=-1)
+    ragged_metadata, gather_indx, _scatter, _gate = (
+        gfx1250_fused._precomputed_topk_route(
+            topk_weights.contiguous(),
+            topk_ids.to(torch.int32).contiguous(),
+            num_experts,
+        )
+    )
+    x, x_scale = launch_triton_quantize_mxfp4_activation_gfx1250(hidden_states)
+    kwargs = dict(
+        w_mx_scale=module.w13_precision_config.b_mx_scale,
+        x_mx_scale=x_scale,
+        x_format="e2m1",
+        a_ragged_metadata=ragged_metadata,
+        gather_indx=gather_indx,
+        scale_preshuffle=True,
+        decode=True,
+        partial_tdm=False,
+        out_dtype=torch.float32,
+    )
+    w13 = module.w13_weight_triton_tensor
+    tile = decode_tile_config(k)
+    assert tile["block_k"] > narrow_block_k
+    wide = gfx1250_fused.gluon_mxfp_ragged_matmul(x, w13, None, **kwargs, **tile)
+    narrow = gfx1250_fused.gluon_mxfp_ragged_matmul(
+        x,
+        w13,
+        None,
+        **kwargs,
+        **dict(tile, block_k=narrow_block_k, num_buffers=3),
+    )
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(narrow).item() > 0
+    assert torch.equal(wide, narrow)
 
 
 def _sparse_decode_moe_case(num_tokens: int):

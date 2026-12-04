@@ -43,6 +43,10 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.quantize import (
 
 # Reduction length from which the decode tile streams 256-byte weight rows.
 _DECODE_LONG_K = 2048
+# Reduction length from which K steps of 1024 (512-byte rows) pay off.
+_DECODE_WIDE_STEP_K = 4096
+# Shortest reduction that two 512-wide K steps cover.
+_DECODE_TWO_STEP_K = 1024
 
 
 def decode_tile_config(k: int) -> dict[str, int]:
@@ -55,11 +59,27 @@ def decode_tile_config(k: int) -> dict[str, int]:
     operation. A short K uses ``block_k=128`` so the three buffers hold the
     whole reduction in a small LDS footprint, letting more programs stay
     resident to hide each program's fixed latency.
+
+    With so few programs per CU, the size of each TDM operation matters more
+    than the depth of the ring. A K of 4096 or more in whole 1024 steps
+    streams 512-byte rows through two buffers. A K of 1024 to 2047 in whole
+    512 steps takes two 512-wide buffers instead of 128-wide ones. Muse Spark
+    experts at TP4 (cold weights, recorded routing, graph replay, us), at 8 /
+    16 rows: gate_up (K 4096) 14.15 / 22.41 -> 13.56 / 21.60, down (K 1024)
+    9.35 / 14.10 -> 8.28 / 12.88.
     """
+    if k >= _DECODE_WIDE_STEP_K and k % 1024 == 0:
+        block_k, num_buffers = 1024, 2
+    elif k >= _DECODE_LONG_K:
+        block_k, num_buffers = 512, 3
+    elif k >= _DECODE_TWO_STEP_K and k % 512 == 0:
+        block_k, num_buffers = 512, 2
+    else:
+        block_k, num_buffers = 128, 3
     return {
         "block_n": 128,
-        "block_k": 512 if k >= _DECODE_LONG_K else 128,
-        "num_buffers": 3,
+        "block_k": block_k,
+        "num_buffers": num_buffers,
         "num_warps": 4,
     }
 
