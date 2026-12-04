@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import functools
+import re
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -62,6 +63,18 @@ def scratch_pairs(full: bool, max_rows: int) -> int:
     return max(
         layer_plan(full, rows, rows).scratch_pairs for rows in range(1, max_rows + 1)
     )
+
+
+def check_no_spills(amdgcn: str) -> None:
+    """Raise if the compiled layer spills registers to scratch: a gfx1250
+    monokernel that spills miscompiles (lanes of a mailbox put go missing,
+    so a peer's poll never sees its tag and the launch hangs, then traps)."""
+    sizes = [int(n) for n in re.findall(r"ScratchSize: (\d+)", amdgcn)]
+    if not sizes or max(sizes) > 0:
+        raise RuntimeError(
+            f"the Muse Spark gfx1250 layer spills registers (ScratchSize {sizes}); "
+            "a spilling monokernel miscompiles on gfx1250"
+        )
 
 
 def _check(name: str, t: torch.Tensor, shape: tuple, dtypes: tuple) -> None:
@@ -215,12 +228,13 @@ def launch_gluon_muse_spark_layer_gfx1250(
         stuck_rec,
     )
     if compile_only:
-        layer.gluon_muse_spark_layer_gfx1250.warmup(
+        kernel = layer.gluon_muse_spark_layer_gfx1250.warmup(
             *args,
             grid=(plan.grid,),
             num_warps=dims.NUM_WARPS,
             **extern_compile_options(),
         )
+        check_no_spills(kernel.asm["amdgcn"])
         return
     layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
         *args, num_warps=dims.NUM_WARPS, **extern_compile_options()

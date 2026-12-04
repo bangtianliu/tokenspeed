@@ -61,6 +61,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     dims,
     layer,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
+    check_no_spills,
+)
 
 WORLD, HIDDEN, POOLED, OWNED, INTER = 4, 8192, 4096, 2048, 1024
 HEAD, HEADS, KV_HEADS, GROUP, PAGE = 64, 32, 4, 8, 64
@@ -253,7 +256,7 @@ def _worker(
                 a_out,
             )
             step, layer_index = 3, 1 + launch
-            layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
+            kernel = layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
                 scratch,
                 torch.full((1,), step, dtype=torch.int32, device=dev),
                 layer_index,
@@ -273,6 +276,8 @@ def _worker(
             )
             torch.cuda.synchronize()
             dist.barrier()
+            # The serving launcher refuses a spilling build (it miscompiles).
+            check_no_spills(kernel.asm["amdgcn"])
             tag = launch_tag(step, layer_index)
             copy = layer_index & 1
 
@@ -398,3 +403,12 @@ def test_layer_matches_the_reference(full: bool, rows: int, length: int, whole: 
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     mp.spawn(_worker, args=(port, full, rows, length, whole), nprocs=WORLD, join=True)
+
+
+def test_check_no_spills_refuses_scratch():
+    clean = "; ScratchSize: 0\n; NumVgprs: 338\n"
+    check_no_spills(clean)
+    with pytest.raises(RuntimeError, match="spills"):
+        check_no_spills(clean + "; ScratchSize: 20\n")
+    with pytest.raises(RuntimeError, match="spills"):
+        check_no_spills("; NumVgprs: 338\n")
