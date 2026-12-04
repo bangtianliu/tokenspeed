@@ -33,11 +33,35 @@ if not is_cdna5():
 from tokenspeed_kernel_amd.ops.gfx1250.attention.mha import (  # noqa: E402
     paged_decode,
 )
+
+PAGE = 64
 from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (  # noqa: E402
     launch_gluon_mha_decode_paged_gfx1250,
 )
 
-PAGE = 64
+# Arrival counters every fused-merge launch of this module shares; each launch
+# must leave them zeroed.
+_COUNTERS = torch.zeros(1 << 16, dtype=torch.int32, device="cuda")
+
+
+# The launcher's choice, before the fixture below pins it.
+_MERGES_IN_DECODE = paged_decode.merges_in_decode
+
+
+@pytest.fixture(autouse=True, params=["separate", "fused"])
+def merge(request, monkeypatch):
+    """Run every case with the splits merged in a second launch and in the
+    decode launch; the launcher otherwise picks by work-groups per split."""
+    fused = request.param == "fused"
+    monkeypatch.setattr(paged_decode, "merges_in_decode", lambda *_: fused)
+    return request.param
+
+
+def _decode(*args, **kwargs):
+    out = launch_gluon_mha_decode_paged_gfx1250(*args, **kwargs, counters=_COUNTERS)
+    torch.cuda.synchronize()
+    assert int(torch.count_nonzero(_COUNTERS)) == 0
+    return out
 
 
 def _make(seq_lens, q_len, num_q_heads, num_kv_heads, head_dim, dtype, seed):
@@ -109,7 +133,7 @@ def test_paged_decode_bf16_matches_reference(seq_lens, q_len, window_left, head_
     q, k_cache, v_cache, page_table, lens = _make(
         seq_lens, q_len, 32, 4, head_dim, torch.bfloat16, seed=len(seq_lens) * q_len
     )
-    out = launch_gluon_mha_decode_paged_gfx1250(
+    out = _decode(
         q,
         k_cache,
         v_cache,
@@ -131,7 +155,7 @@ def test_paged_decode_fp8_matches_reference(seq_lens, q_len, window_left):
     q, k_cache, v_cache, page_table, lens = _make(
         seq_lens, q_len, 32, 4, 64, torch.float8_e4m3fn, seed=7
     )
-    out = launch_gluon_mha_decode_paged_gfx1250(
+    out = _decode(
         q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len, window_left, None
     )
     expected = _reference(q, k_cache, v_cache, page_table, lens, q_len, window_left)
@@ -147,13 +171,9 @@ def test_repeated_calls_are_bitwise_identical():
     q, k_cache, v_cache, page_table, lens = _make(
         [20, 168, 1000, 8000], 1, 32, 4, 64, torch.bfloat16, seed=5
     )
-    first = launch_gluon_mha_decode_paged_gfx1250(
-        q, k_cache, v_cache, page_table, lens, 32768, 1, -1, None
-    )
+    first = _decode(q, k_cache, v_cache, page_table, lens, 32768, 1, -1, None)
     for _ in range(20):
-        again = launch_gluon_mha_decode_paged_gfx1250(
-            q, k_cache, v_cache, page_table, lens, 32768, 1, -1, None
-        )
+        again = _decode(q, k_cache, v_cache, page_table, lens, 32768, 1, -1, None)
         assert torch.equal(first, again)
 
 
@@ -163,12 +183,8 @@ def test_split_count_does_not_change_the_result():
     q, k_cache, v_cache, page_table, lens = _make(
         [6000, 3000], 8, 32, 4, 64, torch.bfloat16, seed=3
     )
-    short = launch_gluon_mha_decode_paged_gfx1250(
-        q, k_cache, v_cache, page_table, lens, 64, 8, -1, None
-    )
-    long = launch_gluon_mha_decode_paged_gfx1250(
-        q, k_cache, v_cache, page_table, lens, 1 << 20, 8, -1, None
-    )
+    short = _decode(q, k_cache, v_cache, page_table, lens, 64, 8, -1, None)
+    long = _decode(q, k_cache, v_cache, page_table, lens, 1 << 20, 8, -1, None)
     torch.testing.assert_close(short, long, atol=8e-3, rtol=8e-3)
 
 
@@ -194,7 +210,7 @@ def test_work_groups_sharing_pages_match_reference(
     q, k_cache, v_cache, page_table, lens = _make(
         seq_lens, q_len, 32, 4, 64, dtype, seed=q_len
     )
-    out = launch_gluon_mha_decode_paged_gfx1250(
+    out = _decode(
         q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len, window_left, None
     )
     expected = _reference(q, k_cache, v_cache, page_table, lens, q_len, window_left)
@@ -204,11 +220,20 @@ def test_work_groups_sharing_pages_match_reference(
     else:
         torch.testing.assert_close(out.float(), expected, atol=4e-2, rtol=6e-2)
     for _ in range(10):
-        again = launch_gluon_mha_decode_paged_gfx1250(
+        again = _decode(
             q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len,
             window_left, None,
         )  # fmt: skip
         assert torch.equal(out, again)
+
+
+def test_merge_moves_into_the_decode_launch_with_few_splits_per_work_group():
+    # Muse Spark TP4 verify, 16 work-groups a request: one request merges in
+    # the decode launch at 2 splits, not 3; four requests up to 8 splits.
+    assert _MERGES_IN_DECODE(16, 2)
+    assert not _MERGES_IN_DECODE(16, 3)
+    assert _MERGES_IN_DECODE(64, 8)
+    assert not _MERGES_IN_DECODE(64, 9)
 
 
 def test_wave_count_follows_the_batch_pages():
@@ -225,9 +250,7 @@ def test_lengths_and_table_widths_do_not_recompile():
         [3000, 100], 8, 32, 4, 64, torch.bfloat16, seed=5
     )
     for max_seqlen_k in (3000, 3001):
-        launch_gluon_mha_decode_paged_gfx1250(
-            q, k_cache, v_cache, page_table, lens, max_seqlen_k, 8, 2047, None
-        )
+        _decode(q, k_cache, v_cache, page_table, lens, max_seqlen_k, 8, 2047, None)
     with assert_no_triton_compile(
         paged_decode.gluon_mha_decode_paged_gfx1250,
         paged_decode.gluon_mha_decode_paged_reduce_gfx1250,
@@ -242,9 +265,7 @@ def test_lengths_and_table_widths_do_not_recompile():
             )
             wide = torch.zeros((2, width), dtype=torch.int32, device="cuda")
             wide[:, : table.shape[1]] = table[:, :width]
-            launch_gluon_mha_decode_paged_gfx1250(
-                q2, k2, v2, wide, lens2, max_seqlen_k, 8, 2047, None
-            )
+            _decode(q2, k2, v2, wide, lens2, max_seqlen_k, 8, 2047, None)
 
 
 @pytest.mark.parametrize("q_len,window_left", [(1, 2047), (8, 2047), (8, -1)])
@@ -348,19 +369,19 @@ def test_output_gate_is_bitwise_to_the_separate_gated_norm(
     rows = q.shape[0]
     gate = _gate(rows, num_q_heads, 64, seed=q_len)
     args = (q, k_cache, v_cache, page_table, lens, max(seq_lens), q_len, window_left)
-    plain = launch_gluon_mha_decode_paged_gfx1250(*args, None)
+    plain = _decode(*args, None)
     expected = weightless_rmsnorm_gated_sigmoid(
         plain.view(rows, -1), gate, num_q_heads, 64, 1e-5, False
     )
-    gated = launch_gluon_mha_decode_paged_gfx1250(*args, None, gate, 1e-5)
+    gated = _decode(*args, None, gate, 1e-5)
     assert gated.dtype == torch.bfloat16
     assert torch.equal(gated.view(rows, -1), expected)
     for _ in range(3):
-        again = launch_gluon_mha_decode_paged_gfx1250(*args, None, gate, 1e-5)
+        again = _decode(*args, None, gate, 1e-5)
         assert torch.equal(gated, again)
 
 
-def test_decode_api_gates_in_the_paged_merge():
+def test_decode_api_gates_in_the_paged_merge(merge):
     """Muse Spark's verify call with its output gate runs no separate gated
     norm through the public API, and matches the ungated call followed by it."""
     from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
@@ -393,7 +414,10 @@ def test_decode_api_gates_in_the_paged_merge():
         torch.cuda.synchronize()
     assert torch.equal(gated.reshape(rows, -1), expected)
     names = [event.name for event in prof.events()]
-    assert any("gluon_mha_decode_paged_reduce_gfx1250" in name for name in names)
+    merged_separately = any(
+        "gluon_mha_decode_paged_reduce_gfx1250" in name for name in names
+    )
+    assert merged_separately == (merge == "separate")
     assert not any("gated_sigmoid" in name for name in names)
 
 
@@ -402,12 +426,15 @@ def test_gate_strides_do_not_recompile():
         [3000, 100], 8, 32, 4, 64, torch.bfloat16, seed=5
     )
     args = (q, k_cache, v_cache, page_table, lens, 3000, 8, 2047, None)
-    launch_gluon_mha_decode_paged_gfx1250(*args, _gate(16, 32, 64, seed=1), 1e-5)
-    with assert_no_triton_compile(paged_decode.gluon_mha_decode_paged_reduce_gfx1250):
+    _decode(*args, _gate(16, 32, 64, seed=1), 1e-5)
+    with assert_no_triton_compile(
+        paged_decode.gluon_mha_decode_paged_gfx1250,
+        paged_decode.gluon_mha_decode_paged_reduce_gfx1250,
+    ):
         wide = torch.randn(16, 5 * 32 * 64, device="cuda").bfloat16()[:, 7 * 64 :][
             :, : 32 * 64
         ]
-        launch_gluon_mha_decode_paged_gfx1250(*args, wide, 1e-5)
+        _decode(*args, wide, 1e-5)
 
 
 def test_malformed_output_gate_is_rejected():
@@ -416,8 +443,6 @@ def test_malformed_output_gate_is_rejected():
     )
     args = (q, k_cache, v_cache, page_table, lens, 100, 1, -1, None)
     with pytest.raises(ValueError, match="come together"):
-        launch_gluon_mha_decode_paged_gfx1250(*args, _gate(1, 32, 64, seed=2), None)
+        _decode(*args, _gate(1, 32, 64, seed=2), None)
     with pytest.raises(ValueError, match="output_gate must be BF16"):
-        launch_gluon_mha_decode_paged_gfx1250(
-            *args, _gate(1, 32, 64, seed=2).float(), 1e-5
-        )
+        _decode(*args, _gate(1, 32, 64, seed=2).float(), 1e-5)

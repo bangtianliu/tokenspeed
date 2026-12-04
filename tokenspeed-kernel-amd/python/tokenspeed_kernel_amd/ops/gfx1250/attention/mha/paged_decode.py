@@ -26,8 +26,10 @@ the keys that request's rows can see. Its waves share each page's K and V
 tiles in LDS, so a page is read once for all of a KV head's rows. The split count is a grid dimension and each
 program sizes its key range from the request's own length, so one binary
 serves every length, page-table width and split count, and a captured graph
-stays correct as the lengths grow. A second launch merges the splits'
-partials by their base-2 log-sum-exp.
+stays correct as the lengths grow. The splits' partials merge by their
+base-2 log-sum-exp: in the decode launch, by the last split of a work-group
+to arrive, when the caller lends zeroed arrival counters; else in a second
+launch.
 
 Query position ``t`` of ``max_seqlen_q`` rows sees the request's first
 ``seq_len - (max_seqlen_q - 1 - t)`` keys, the last ``window_left + 1`` of
@@ -39,10 +41,21 @@ from __future__ import annotations
 import math
 
 import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 cdna5 = gl.amd.cdna5
 tdm = cdna5.tdm
+
+# The last split of a work-group merges its rows in the decode launch only
+# while at least 8 work-groups merge per split: each merging work-group reads
+# every split's partial of its rows, so many splits over few work-groups
+# outrun the separate merge launch's parallelism. MI455X, 32/4 heads, head
+# dim 64, FP8 cache, gated, 8 verify rows a request (16 work-groups a
+# request), separate -> fused: one request 5.04 -> 4.89 us at 2 splits but
+# 5.42 -> 5.63 at 3; 4 requests 7.55 -> 7.33 at 7 splits, 8.85 -> 9.66 at
+# 11; 16 requests 16.0 -> 9.1 at 4 splits (1500 keys).
+_FUSED_MERGE_WORKGROUPS_PER_SPLIT = 8
 
 # Rows of one WMMA tile: the folded query rows one wave owns.
 _WAVE_M = 16
@@ -159,6 +172,7 @@ def _issue_page(
         "stride_mid_oh",
         "stride_mid_lt",
         "stride_mid_lh",
+        "gate_stride",
     ]
 )
 def gluon_mha_decode_paged_gfx1250(
@@ -169,6 +183,9 @@ def gluon_mha_decode_paged_gfx1250(
     cache_seqlens_ptr,
     mid_o_ptr,
     mid_lse_ptr,
+    counter_ptr,
+    out_ptr,
+    gate_ptr,
     stride_qt,
     stride_qh,
     stride_kp,
@@ -183,6 +200,9 @@ def gluon_mha_decode_paged_gfx1250(
     stride_mid_os,
     stride_mid_lt,
     stride_mid_lh,
+    stride_ot,
+    stride_oh,
+    gate_stride,
     sm_scale_log2,
     SEQLEN_Q: gl.constexpr,
     GROUP_SIZE: gl.constexpr,
@@ -193,11 +213,20 @@ def gluon_mha_decode_paged_gfx1250(
     IS_FP8: gl.constexpr,
     WAVES: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    FUSED_MERGE: gl.constexpr,
+    GATED: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    GATE_EPS: gl.constexpr,
 ):
     """Store one key split's normalized partial and base-2 LSE per folded row.
 
     Program ``(request, kv_head * ROW_BLOCKS + row_block, split)``. Rows that
     see no key of the split store a zero partial and ``-inf``.
+
+    ``FUSED_MERGE``: each split then bumps its work-group's arrival counter,
+    and the last to arrive merges every split's partial of its rows into
+    ``out_ptr`` (gated as :func:`gluon_mha_decode_paged_reduce_gfx1250`
+    gates) and rearms the counter.
     """
     BLOCK_M: gl.constexpr = 16 * WAVES
     MMA: gl.constexpr = _mma_layout(IS_FP8, WAVES)
@@ -333,15 +362,135 @@ def gluon_mha_decode_paged_gfx1250(
     # row starts HEAD_DIM-aligned: with the strides unspecialized, saying so
     # keeps the stores vectorized (one masked branch per element otherwise).
     mid_rows = gl.multiple_of(mid_rows, HEAD_DIM)
+    lse_rows = token * stride_mid_lt + head * stride_mid_lh
+    # ".cg" stores and loads work at device scope, so the merging program
+    # does not read another program's partial stale from a non-coherent
+    # cache, whichever XCD wrote it.
+    CACHE: gl.constexpr = ".cg" if FUSED_MERGE else ""
     gl.store(
         mid_o_ptr + mid_rows[:, None] + split * stride_mid_os + cols[None, :],
         out,
         mask=row_ok[:, None],
+        cache_modifier=CACHE,
     )
+    gl.store(mid_lse_ptr + lse_rows + split, lse, mask=row_ok, cache_modifier=CACHE)
+    if FUSED_MERGE:
+        # Every wave drains its own stores, and the barrier orders all of
+        # them before the relaxed counter bump that announces the partial.
+        wait_stores()
+        gl.barrier()
+        counter = request * gl.num_programs(1) + gl.program_id(1)
+        old = gl.atomic_add(counter_ptr + counter, 1, sem="relaxed", scope="gpu")
+        if old == num_splits - 1:
+            # Every other split has arrived; rearm for the next launch.
+            gl.store(counter_ptr + counter, 0)
+            _merge_rows(
+                mid_o_ptr, mid_lse_ptr, out_ptr, gate_ptr, request, kv_head,
+                row_block, num_splits, stride_mid_ot, stride_mid_oh,
+                stride_mid_os, stride_mid_lt, stride_mid_lh, stride_ot,
+                stride_oh, gate_stride, SEQLEN_Q, GROUP_SIZE, BLOCK_M,
+                HEAD_DIM, GATED, NUM_Q_HEADS, GATE_EPS,
+            )  # fmt: skip
+
+
+@gluon.jit
+def _merge_rows(
+    mid_o_ptr,
+    mid_lse_ptr,
+    out_ptr,
+    gate_ptr,
+    request,
+    kv_head,
+    row_block,
+    num_splits,
+    stride_mid_ot,
+    stride_mid_oh,
+    stride_mid_os,
+    stride_mid_lt,
+    stride_mid_lh,
+    stride_ot,
+    stride_oh,
+    gate_stride,
+    SEQLEN_Q: gl.constexpr,
+    GROUP_SIZE: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    GATED: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    GATE_EPS: gl.constexpr,
+):
+    """Merge a work-group's rows over every split, in split order, and store
+    them; the gate as :func:`gluon_mha_decode_paged_reduce_gfx1250`'s.
+
+    The rows are laid out as the gated store needs them from the start, so no
+    tile changes layout: with a gate, the separate gated norm's lanes along a
+    head (``_output_gate_layout``), so a head's sum of squares reduces in its
+    order.
+    """
+    if GATED:
+        layout: gl.constexpr = _output_gate_layout(
+            NUM_Q_HEADS, HEAD_DIM, gl.num_warps()
+        )
+    else:
+        layout: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [2, 16], [gl.num_warps(), 1], [1, 0]
+        )
+    row_layout: gl.constexpr = gl.SliceLayout(1, layout)
+    cols = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, layout))
+    rows = row_block * BLOCK_M + gl.arange(0, BLOCK_M, layout=row_layout)
+    row_ok = rows < SEQLEN_Q * GROUP_SIZE
+    token = request.to(gl.int64) * SEQLEN_Q + rows // GROUP_SIZE
+    head = kv_head * GROUP_SIZE + rows % GROUP_SIZE
+    mid_rows = gl.multiple_of(
+        token * stride_mid_ot + head.to(gl.int64) * stride_mid_oh, HEAD_DIM
+    )
+    lse_rows = token * stride_mid_lt + head * stride_mid_lh
+
+    m = gl.full([BLOCK_M], float("-inf"), gl.float32, layout=row_layout)
+    total = gl.zeros([BLOCK_M], gl.float32, layout=row_layout)
+    acc = gl.zeros([BLOCK_M, HEAD_DIM], gl.float32, layout=layout)
+    for s in range(num_splits):
+        lse = gl.load(
+            mid_lse_ptr + lse_rows + s,
+            mask=row_ok,
+            other=float("-inf"),
+            cache_modifier=".cg",
+        )
+        part = gl.load(
+            mid_o_ptr + mid_rows[:, None] + s * stride_mid_os + cols[None, :],
+            mask=row_ok[:, None],
+            other=0.0,
+            cache_modifier=".cg",
+        )
+        m_new = gl.maximum(m, lse)
+        m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
+        scale = gl.exp2(m - m_safe)
+        weight = gl.exp2(lse - m_safe)
+        acc = acc * scale[:, None] + part * weight[:, None]
+        total = total * scale + weight
+        m = m_new
+    has_keys = total > 0.0
+    out = acc * (1.0 / gl.where(has_keys, total, 1.0))[:, None]
+    out = gl.where(has_keys[:, None], out, 0.0)
+    out_rows = token * stride_ot + head.to(gl.int64) * stride_oh
+    if GATED:
+        values = out.to(out_ptr.dtype.element_ty).to(gl.float32)
+        gate = gl.load(
+            gate_ptr
+            + token[:, None] * gate_stride
+            + head[:, None] * HEAD_DIM
+            + cols[None, :],
+            mask=row_ok[:, None],
+            other=0.0,
+        ).to(gl.float32)
+        variance = gl.sum(values * values, axis=1) / HEAD_DIM
+        out = (
+            values * gl.rsqrt(variance[:, None] + GATE_EPS) * (1 / (1 + gl.exp(-gate)))
+        )
     gl.store(
-        mid_lse_ptr + token * stride_mid_lt + head * stride_mid_lh + split,
-        lse,
-        mask=row_ok,
+        out_ptr + out_rows[:, None] + cols[None, :],
+        out.to(out_ptr.dtype.element_ty),
+        mask=row_ok[:, None],
     )
 
 
@@ -500,6 +649,37 @@ def select_kv_splits(
     return max(1, min(splits, max_pages, MAX_KV_SPLITS))
 
 
+def merges_in_decode(workgroups: int, num_splits: int) -> bool:
+    """Whether the last split of each of ``workgroups`` work-groups merges its
+    rows in the decode launch rather than a second launch merging them."""
+    return workgroups >= _FUSED_MERGE_WORKGROUPS_PER_SPLIT * num_splits
+
+
+def gluon_mha_decode_paged_num_counters_gfx1250(
+    num_requests: int, max_seqlen_q: int, num_q_heads: int, num_kv_heads: int
+) -> int:
+    """Arrival counters a fused-merge decode launch of these shapes may use:
+    one per work-group, at one wave each (the most row blocks)."""
+    folded_rows = max_seqlen_q * (num_q_heads // num_kv_heads)
+    return num_requests * num_kv_heads * math.ceil(folded_rows / _WAVE_M)
+
+
+def _check_counters(
+    counters: torch.Tensor, num_counters: int, device: torch.device
+) -> None:
+    if (
+        counters.dtype != torch.int32
+        or counters.device != device
+        or not counters.is_contiguous()
+        or counters.numel() < num_counters
+    ):
+        raise ValueError(
+            f"the fused decode merge needs {num_counters} contiguous int32 "
+            f"counters on {device}, got {counters.dtype} {tuple(counters.shape)} "
+            f"on {counters.device}"
+        )
+
+
 def launch_gluon_mha_decode_paged_gfx1250(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -512,6 +692,8 @@ def launch_gluon_mha_decode_paged_gfx1250(
     softmax_scale: float | None,
     output_gate: torch.Tensor | None = None,
     output_gate_eps: float | None = None,
+    *,
+    counters: torch.Tensor | None,
 ) -> torch.Tensor:
     """Paged causal decode of ``max_seqlen_q`` rows per request.
 
@@ -536,6 +718,12 @@ def launch_gluon_mha_decode_paged_gfx1250(
             same bits, computed in the merge's store.
         output_gate_eps: The gated RMSNorm's epsilon; given exactly with
             ``output_gate``.
+        counters: Zeroed int32 arrival counters, at least
+            :func:`gluon_mha_decode_paged_num_counters_gfx1250` of them. With
+            few splits per work-group, the last split of each work-group
+            merges its rows in the decode launch and leaves the counters
+            zeroed, so launches ordered on one stream may share them.
+            ``None`` always merges in a second launch.
 
     Returns:
         ``[requests * max_seqlen_q, num_q_heads, head_dim]`` output, BF16 for
@@ -606,6 +794,11 @@ def launch_gluon_mha_decode_paged_gfx1250(
     mid_lse = torch.empty(
         (total_rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
     )
+    workgroups = num_requests * num_kv_heads * row_blocks
+    if counters is not None:
+        _check_counters(counters, workgroups, q.device)
+    fused = counters is not None and merges_in_decode(workgroups, num_splits)
+    gated = output_gate is not None
     gluon_mha_decode_paged_gfx1250[
         (num_requests, num_kv_heads * row_blocks, num_splits)
     ](
@@ -616,6 +809,9 @@ def launch_gluon_mha_decode_paged_gfx1250(
         cache_seqlens,
         mid_o,
         mid_lse,
+        counters if fused else mid_lse,
+        output,
+        output_gate if gated else output,
         q.stride(0),
         q.stride(1),
         k_cache.stride(0),
@@ -630,6 +826,9 @@ def launch_gluon_mha_decode_paged_gfx1250(
         mid_o.stride(2),
         mid_lse.stride(0),
         mid_lse.stride(1),
+        output.stride(0),
+        output.stride(1),
+        output_gate.stride(0) if gated else 0,
         softmax_scale * _LOG2E,
         SEQLEN_Q=max_seqlen_q,
         GROUP_SIZE=group_size,
@@ -640,9 +839,16 @@ def launch_gluon_mha_decode_paged_gfx1250(
         IS_FP8=is_fp8,
         WAVES=waves,
         NUM_STAGES=NUM_STAGES,
+        FUSED_MERGE=fused,
+        GATED=fused and gated,
+        NUM_Q_HEADS=num_q_heads if fused and gated else 0,
+        GATE_EPS=output_gate_eps if fused and gated else 0.0,
         num_warps=waves,
+        # The fused merge's store drain is an extern call.
+        **(extern_compile_options() if fused else {}),
     )
-    gated = output_gate is not None
+    if fused:
+        return output
     gluon_mha_decode_paged_reduce_gfx1250[(total_rows, num_q_heads)](
         mid_o,
         mid_lse,

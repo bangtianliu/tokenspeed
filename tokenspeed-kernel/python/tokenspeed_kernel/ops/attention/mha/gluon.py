@@ -31,6 +31,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import zeroed_state
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha.decode import (
@@ -53,6 +54,9 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.decode import (
         launch_gluon_mha_decode_gfx1250 as _decode_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
+        gluon_mha_decode_paged_num_counters_gfx1250 as _decode_paged_num_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
         launch_gluon_mha_decode_paged_gfx1250 as _decode_paged_gfx1250_impl,
@@ -262,6 +266,13 @@ if current_platform().is_amd:
                 "gluon_mha_decode_paged_gfx1250 takes unit-scale FP8, not block "
                 "scales"
             )
+        counters = zeroed_state(
+            _decode_paged_num_counters(
+                cache_seqlens.shape[0], max_seqlen_q, q.shape[1], k_cache.shape[2]
+            ),
+            dtype=torch.int32,
+            device=q.device,
+        )
         return _decode_paged_gfx1250_impl(
             q,
             k_cache,
@@ -274,6 +285,7 @@ if current_platform().is_amd:
             softmax_scale,
             output_gate,
             output_gate_eps,
+            counters=counters,
         )
 
     @register_kernel(

@@ -2469,6 +2469,18 @@ online softmax on the current page, and stores its rows' normalized partial
 and base-2 LSE. An eight-wave reduce per (row, head) merges up to 128 splits
 a step with a running maximum.
 
+With zeroed arrival counters from the caller, which the registry entry
+always lends, the merge can move into the decode launch: each split stores
+its partial at device scope, drains its stores and bumps its work-group's
+counter, and the last to arrive merges its rows over every split in split
+order, gates them in the separate op's lane layout, and rearms the counter.
+That merging work-group alone reads every split's partial of its rows, so
+the host takes this path only with at least 8 work-groups a split, many
+requests over few splits. Gated FP8 verify at TP4 shapes: 16 requests take
+9.1 rather than 16.0 us at 4 splits (1500 keys), 8 requests 4.9 rather than
+8.5 us at 2. One request (16 work-groups) keeps the separate merge from 3
+splits.
+
 Short batches run one-wave work-groups: they are latency bound and gain from
 the extra work-groups. From 384 pages a KV head across the batch, a
 work-group takes up to four waves, all of a KV head's rows up to 64, which
