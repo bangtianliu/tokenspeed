@@ -178,3 +178,66 @@ def test_captured_extend_gates_without_pinning_the_gate():
             inputs[:rows].normal_(generator=generator)
             capture.replay()
             torch.testing.assert_close(outputs[:rows], reference(inputs[:rows]))
+
+
+class _RealRowsBackend:
+    """An extend backend that, like the varlen extend kernels, attends only the
+    batch's real leading rows; its output is those query rows."""
+
+    def __init__(self) -> None:
+        self.real_rows = 0
+
+    def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx):
+        return q[: self.real_rows].reshape(self.real_rows, -1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_padded_extend_replay_gates_the_real_rows():
+    """A replay padded to its bucket gates only the rows attention returns.
+
+    The gate arrives at the bucket's rows while the backend attends the real
+    ones, as for a prompt's last prefill chunk.
+    """
+    heads, head_dim, bucket, real, eps = 16, 128, 2048, 848, 1e-6
+    width = heads * head_dim
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    queries = torch.zeros(bucket, width, device="cuda", dtype=torch.bfloat16)
+    gates = torch.zeros_like(queries)
+    outputs = torch.empty_like(queries)
+    backend = _RealRowsBackend()
+    layer = PagedAttention(heads, head_dim, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        attn_backend=backend,
+        token_to_kv_pool=None,
+        bs=1,
+    )
+
+    def forward():
+        gated = layer.attend(
+            queries.view(bucket, heads, head_dim),
+            None,
+            None,
+            ctx,
+            rmsnorm_output_gate=RMSNormOutputGate(gates, eps),
+        )
+        outputs.copy_(gated)
+
+    with active_forward(ctx):
+        backend.real_rows = bucket
+        forward()
+        torch.cuda.synchronize()
+        capture = BreakableCapture(
+            pool=torch.cuda.graph_pool_handle(), handoff_storage={}
+        )
+        with capture:
+            forward()
+        torch.cuda.synchronize()
+        queries.normal_(generator=generator)
+        gates.normal_(generator=generator)
+        backend.real_rows = real
+        capture.replay(valid_rows=real)
+    expected = weightless_rmsnorm_gated_sigmoid(
+        queries[:real], gates[:real], heads, head_dim, eps, False
+    )
+    assert torch.equal(outputs[:real], expected)

@@ -56,7 +56,10 @@ from tokenspeed.runtime.distributed.comm_ops import (
     token_all_gather,
     token_all_gather_rows,
 )
-from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    break_point,
+    slice_to_real_tokens,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -326,9 +329,12 @@ class PagedAttention(nn.Module):
         )
         if rmsnorm_output_gate is None or in_kernel:
             return output
+        # A padded prefill-graph replay hands the gate at the bucket's rows,
+        # while the extend backend attends only the real leading rows.
+        (gate,) = slice_to_real_tokens(output.shape[0], rmsnorm_output_gate.gate)
         return weightless_rmsnorm_gated_sigmoid(
             output.contiguous(),
-            rmsnorm_output_gate.gate,
+            gate,
             self.tp_q_head_num,
             self.v_head_dim,
             rmsnorm_output_gate.eps,
