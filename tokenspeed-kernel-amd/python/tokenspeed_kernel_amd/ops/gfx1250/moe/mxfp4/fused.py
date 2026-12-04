@@ -3165,6 +3165,36 @@ def _decode_down_n_tiles(
     return 1
 
 
+# Launched programs per CU that the MXFP4-activation decode down projection
+# aims for by streaming several N tiles through one program's TDM ring.
+# Muse Spark TP4 experts (K 1024, N 4096, real verify routing, graph replay
+# over 16 weight copies) run their down projection fastest near four: 8 rows
+# 8.28 -> 7.64 us (2 tiles), 16 rows 12.79 -> 12.04 (4), 24 rows 16.84 ->
+# 15.8 (4), 32 rows 20.9 -> 18.75 (8). Eight programs per CU lost at every
+# size (16 rows with 2 tiles 13.0, 32 rows with 4 tiles 23.5).
+_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU = 4
+
+
+def _decode_mxfp4_down_n_tiles(
+    rows: int, num_experts: int, n: int, block_n: int, device: torch.device
+) -> int:
+    """N tiles per program of a decode down projection with MXFP4
+    activations: the largest power of two that keeps the launched grid at
+    ``_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU`` programs per CU or more, at most
+    the projection's N tiles."""
+    block_m = _resolve_block_m(True, rows, num_experts)
+    tiles = triton.cdiv(n, block_n)
+    programs = RaggedTensorMetadata.n_blocks(num_experts, rows, block_m) * tiles
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    n_tiles = 1
+    while (
+        2 * n_tiles <= tiles
+        and programs >= 2 * n_tiles * _DECODE_MXFP4_DOWN_PROGRAMS_PER_CU * cus
+    ):
+        n_tiles *= 2
+    return n_tiles
+
+
 # Row pitch in bytes of the scales the decode GEMM epilogue writes. Every
 # N tile stores a few bytes into each row; with packed 18-byte rows those
 # partial writes pile onto the same lines and cost the HBM-bound decode GEMM
@@ -3331,18 +3361,20 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         gate_up_tiles = decode_tile_config(int(hidden_states.shape[-1]))
         # The down projection reduces over the activation's half of W13's N.
         down_tiles = decode_tile_config(int(w13_raw.shape[-1]) // 2)
-        if activation_dtype == "fp8":
-            # Pairing is tuned on FP8 activations; MXFP4 keeps one tile.
-            w2_raw = (
-                w2_weight.storage.data if isinstance(w2_weight, Tensor) else w2_weight
-            )
-            down_tiles["n_tiles"] = _decode_down_n_tiles(
-                int(topk_ids.numel()),
-                num_experts,
-                int(w2_raw.shape[-1]),
-                down_tiles["block_n"],
-                hidden_states.device,
-            )
+        w2_raw = w2_weight.storage.data if isinstance(w2_weight, Tensor) else w2_weight
+        # Each activation format has its own measured pairing rule.
+        down_n_tiles = (
+            _decode_down_n_tiles
+            if activation_dtype == "fp8"
+            else _decode_mxfp4_down_n_tiles
+        )
+        down_tiles["n_tiles"] = down_n_tiles(
+            int(topk_ids.numel()),
+            num_experts,
+            int(w2_raw.shape[-1]),
+            down_tiles["block_n"],
+            hidden_states.device,
+        )
     else:
         if activation_dtype == "fp8":
             gate_up_tiles = _PREFILL_GATE_UP_TILES

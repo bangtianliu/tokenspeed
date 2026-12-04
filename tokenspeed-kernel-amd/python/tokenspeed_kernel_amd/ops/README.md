@@ -3623,7 +3623,11 @@ pieces of 192-byte rows, which TDM reads well below its contiguous bandwidth.
 The decode and prefill down GEMMs both read the planes. When a down
 projection launches at least 16 programs per CU (a dozen or more decode
 requests), each program streams two consecutive N tiles through one TDM ring
-and stores both from registers.
+and stores both from registers. With MXFP4 activations the decode down
+projection pairs by its own rule: the most N tiles per program, in powers of
+two, that keep at least four launched programs per CU. Muse Spark's TP4 down
+projection (real verify routing) drops from 8.28 to 7.64 us at 8 rows and
+from 20.9 to 18.75 us at 32; eight programs per CU lost at every batch size.
 
 FP8-activation prefill (about 150 routed rows per expert at 8192-token
 chunks) uses 64x256 tiles. Neither GEMM saturates WMMA, TDM or HBM there:

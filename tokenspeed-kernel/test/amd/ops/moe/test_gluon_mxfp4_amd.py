@@ -1719,6 +1719,88 @@ def test_gfx1250_decode_wide_k_steps_match_narrow_steps(
     assert torch.equal(wide, narrow)
 
 
+@pytest.mark.parametrize(
+    "programs_per_cu,n_tiles",
+    [(1, 1), (7, 1), (8, 2), (15, 2), (16, 4), (32, 8), (128, 32), (512, 32)],
+)
+def test_gfx1250_mxfp4_decode_down_n_tiles_keep_four_programs_per_cu(
+    programs_per_cu: int, n_tiles: int
+) -> None:
+    """Pairing keeps at least four launched programs per CU, in powers of two
+    up to the projection's 32 N tiles."""
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE decode kernel")
+    device = torch.device("cuda")
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    n, block_n = 4096, 128
+    # With more experts than routes, every route launches its own row block.
+    rows = cus * programs_per_cu // (n // block_n)
+    num_experts = 2 * rows
+    blocks = gfx1250_fused.RaggedTensorMetadata.n_blocks(
+        num_experts, rows, _resolve_block_m(True, rows, num_experts)
+    )
+    assert blocks * (n // block_n) == cus * programs_per_cu
+    assert (
+        gfx1250_fused._decode_mxfp4_down_n_tiles(rows, num_experts, n, block_n, device)
+        == n_tiles
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [8, 16])
+def test_gfx1250_mxfp4_decode_paired_down_tiles_match_single(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    """Streaming several N tiles through one program must not change the
+    down projection: each tile still accumulates its K steps in order."""
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE decode kernel")
+    generator = torch.Generator(device="cuda").manual_seed(20261205 + num_tokens)
+    hidden_size, intermediate_size, num_experts, top_k = 2048, 512, 64, 8
+    raw = make_mxfp4_moe_weights(num_experts, hidden_size, intermediate_size, generator)
+    module = _make_mxfp4_moe_module(raw)
+    preprocess_gluon_mxfp4_gfx1250_moe_weights({}, module)
+    hidden_states = torch.randn(
+        num_tokens,
+        hidden_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    scores = torch.rand(num_tokens, num_experts, device="cuda", generator=generator)
+    topk_weights, topk_ids = scores.topk(top_k, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+
+    def run(programs_per_cu: int, n_tiles: int) -> torch.Tensor:
+        monkeypatch.setattr(
+            gfx1250_fused, "_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU", programs_per_cu
+        )
+        assert (
+            gfx1250_fused._decode_mxfp4_down_n_tiles(
+                num_tokens * top_k, num_experts, hidden_size, 128, hidden_states.device
+            )
+            == n_tiles
+        )
+        return _gfx1250_static_moe(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            module.w13_weight_triton_tensor,
+            module.w2_weight_triton_tensor,
+            w13_mx_scale=module.w13_precision_config.b_mx_scale,
+            w2_mx_scale=module.w2_precision_config.b_mx_scale,
+            decode=True,
+            activation_dtype="mxfp4",
+            do_finalize=False,
+        ).clone()
+
+    # A huge target keeps one tile a program; zero pairs all 16 N tiles.
+    single = run(1 << 30, 1)
+    paired = run(0, 16)
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(single).item() > 0
+    assert torch.equal(paired, single)
+
+
 def _sparse_decode_moe_case(num_tokens: int):
     """Decode MoE inputs where most experts are idle, leaving padded blocks."""
     generator = torch.Generator(device="cuda").manual_seed(20261012 + num_tokens)
