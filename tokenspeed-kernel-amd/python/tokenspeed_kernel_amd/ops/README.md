@@ -3609,7 +3609,12 @@ length (its stage 1 and 4 `ROUTE_BLOCK`) and scan width (stage 2's
 `SCAN_BLOCK`, at least 64) are compile-time values that follow the gate
 count. Under kernel warmup the registry entries call
 `warm_gluon_mxfp_precomputed_route_gfx1250`, which compiles every pair a
-batch up to the warmup batch's gate count picks. The gate/up epilogue
+batch up to the warmup batch's gate count picks. The expert GEMMs' row tile (64
+or 128) and TDM index width (16 or 32 bits) follow the batch as well, so
+under warmup the registry entry also runs the experts once at each
+`prefill_warmup_token_counts_gfx1250` count: the smallest batch of each
+other class. `_matmul` does not specialize on the routed row count or on
+the alignment of the block schedule row, which change with every batch. The gate/up epilogue
 quantizes its FP32 result and stores it as MXFP4 directly, in the layout the
 down GEMM reads.
 

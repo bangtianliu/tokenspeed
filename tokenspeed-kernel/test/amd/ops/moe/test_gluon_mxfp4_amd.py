@@ -1924,6 +1924,93 @@ def test_gfx1250_mxfp4_prefill_wide_block_m_matches_narrow(num_tokens: int) -> N
     assert torch.equal(wide, narrow)
 
 
+@pytest.mark.parametrize(
+    ("tokens", "top_k", "experts", "activation_dtype"),
+    [(8192, 8, 256, "mxfp4"), (9000, 8, 256, "mxfp4"), (5000, 16, 896, "fp8")],
+)
+def test_gfx1250_prefill_warmup_counts_cover_every_smaller_batch(
+    tokens: int, top_k: int, experts: int, activation_dtype: str
+) -> None:
+    min_prefill = 16 * experts // top_k + 1
+    counts = gfx1250_fused.prefill_warmup_token_counts_gfx1250(
+        tokens,
+        top_k,
+        experts,
+        activation_dtype=activation_dtype,
+        min_prefill_tokens=min_prefill,
+    )
+
+    def variant(n: int) -> tuple[int, int]:
+        rows = n * top_k
+        block_m = (
+            gfx1250_fused._prefill_mxfp4_activation_block_m(rows, experts)
+            if activation_dtype == "mxfp4"
+            else gfx1250_fused._resolve_block_m(False, rows, experts)
+        )
+        width = gfx1250_fused.select_tdm_index_width_bits(
+            gather_input_rows=n, scatter_writeback_rows=rows
+        )
+        return block_m, width
+
+    warmed = {variant(n) for n in (*counts, tokens)}
+    assert len(warmed) == len(counts) + 1
+    assert all(variant(n) in warmed for n in range(min_prefill, tokens + 1))
+    if (tokens, experts) == (8192, 256):
+        # Muse Spark at TP4: 64-row int16, 128-row int16, then 128-row int32.
+        assert counts == (min_prefill, 4096)
+
+
+def test_gfx1250_prefill_warmup_counts_leave_nothing_to_compile() -> None:
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE kernel")
+    generator = torch.Generator(device="cuda").manual_seed(20261204)
+    hidden_size, intermediate_size, num_experts, top_k = 1024, 512, 8, 2
+    raw = make_mxfp4_moe_weights(num_experts, hidden_size, intermediate_size, generator)
+    module = _make_mxfp4_moe_module(raw)
+    preprocess_gluon_mxfp4_gfx1250_moe_weights({}, module)
+
+    def run(num_tokens: int) -> None:
+        hidden_states = torch.randn(
+            num_tokens,
+            hidden_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=generator,
+        )
+        scores = torch.rand(num_tokens, num_experts, device="cuda", generator=generator)
+        topk_weights, topk_ids = scores.topk(top_k, dim=-1)
+        _gfx1250_static_moe(
+            hidden_states,
+            topk_weights,
+            topk_ids.to(torch.int32),
+            module.w13_weight_triton_tensor,
+            module.w2_weight_triton_tensor,
+            w13_mx_scale=module.w13_precision_config.b_mx_scale,
+            w2_mx_scale=module.w2_precision_config.b_mx_scale,
+            decode=False,
+            block_m=None,
+            activation_dtype="mxfp4",
+            do_finalize=False,
+        )
+
+    warm_tokens = 600
+    min_prefill = 16 * num_experts // top_k + 1
+    counts = gfx1250_fused.prefill_warmup_token_counts_gfx1250(
+        warm_tokens,
+        top_k,
+        num_experts,
+        activation_dtype="mxfp4",
+        min_prefill_tokens=min_prefill,
+    )
+    assert counts == (min_prefill,)
+    for num_tokens in (*counts, warm_tokens):
+        run(num_tokens)
+    with assert_no_triton_compile(gfx1250_fused._matmul):
+        for num_tokens in (min_prefill + 5, 300, 511, 512, warm_tokens - 1):
+            run(num_tokens)
+    torch.cuda.synchronize()
+
+
 def _sparse_decode_moe_case(num_tokens: int):
     """Decode MoE inputs where most experts are idle, leaving padded blocks."""
     generator = torch.Generator(device="cuda").manual_seed(20261012 + num_tokens)

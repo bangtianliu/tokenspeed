@@ -742,7 +742,14 @@ def _matmul_launch_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit(launch_metadata=_matmul_launch_metadata)
+# The routed row count and the block schedule's row (its stride follows the
+# gate count) change with every batch; only masks and scalar loads use them,
+# so their alignment classes would add binaries startup cannot cover.
+@gluon.jit(
+    launch_metadata=_matmul_launch_metadata,
+    do_not_specialize=["M", "writeback_size"],
+    do_not_specialize_on_alignment=["XBlockSchedule"],
+)
 def _matmul(
     Y,
     stride_y_k,
@@ -3305,6 +3312,66 @@ _PREFILL_MXFP4_ACTIVATION_DOWN_TILES = {
 # 537 -> 460, 16384 tokens 991 -> 814; even at 64 rows per expert and slower
 # at 32 (146 -> 197).
 _PREFILL_MXFP4_ACTIVATION_WIDE_BLOCK_M_ROWS = 128
+
+
+def prefill_warmup_token_counts_gfx1250(
+    tokens: int,
+    top_k: int,
+    num_experts: int,
+    *,
+    activation_dtype: str,
+    min_prefill_tokens: int,
+) -> tuple[int, ...]:
+    """Smaller prefill batches whose expert GEMMs compile binaries ``tokens`` does not.
+
+    The row tile and the TDM index width are compile-time values that follow
+    the batch. Startup warmup runs the experts once at each count returned,
+    the smallest batch of every (row tile, index width) class from
+    ``min_prefill_tokens`` up to ``tokens`` other than the class of
+    ``tokens`` itself.
+
+    Args:
+        tokens: Tokens of the warmup batch.
+        top_k: Routes per token.
+        num_experts: Local expert count.
+        activation_dtype: ``"mxfp4"`` or ``"fp8"``, as the fused MoE takes it.
+        min_prefill_tokens: Fewest tokens the caller runs as prefill rather
+            than decode.
+
+    Returns:
+        Ascending token counts.
+    """
+
+    def variant(n: int) -> tuple[int, int]:
+        rows = n * top_k
+        block_m = (
+            _prefill_mxfp4_activation_block_m(rows, num_experts)
+            if activation_dtype == "mxfp4"
+            else _resolve_block_m(False, rows, num_experts)
+        )
+        width = select_tdm_index_width_bits(
+            gather_input_rows=n, scatter_writeback_rows=rows
+        )
+        return block_m, width
+
+    # Both values change monotonically with the batch, so each class is one
+    # interval of token counts; bisect for where the class changes.
+    counts = []
+    n = max(1, min_prefill_tokens)
+    own = variant(tokens)
+    while n < tokens:
+        current = variant(n)
+        if current != own:
+            counts.append(n)
+        low, high = n, tokens
+        while high - low > 1:
+            mid = (low + high) // 2
+            if variant(mid) == current:
+                low = mid
+            else:
+                high = mid
+        n = high
+    return tuple(counts)
 
 
 def _prefill_mxfp4_activation_block_m(routed_rows: int, num_experts: int) -> int:

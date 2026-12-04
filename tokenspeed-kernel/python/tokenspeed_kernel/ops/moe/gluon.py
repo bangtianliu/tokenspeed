@@ -2751,6 +2751,34 @@ if platform.is_amd:
             topk_ids.numel(), w.w13_weight_triton_tensor.shape[0]
         )
 
+        def run(rows_x, rows_weights, rows_ids, rows_decode):
+            return fused_mxfp_gfx1250.gluon_mxfp_precomputed_mxfp4_fused_moe(
+                rows_x,
+                rows_weights,
+                rows_ids,
+                w.w13_weight_triton_tensor,
+                w.w2_weight_triton_tensor,
+                w13_bias=(
+                    None
+                    if getattr(w, "_gluon_w13_bias_is_zero", False)
+                    else getattr(w, "w13_weight_bias", None)
+                ),
+                w2_bias=(
+                    None
+                    if getattr(w, "_gluon_w2_bias_is_zero", False)
+                    else getattr(w, "w2_weight_bias", None)
+                ),
+                w13_mx_scale=w13_pc.b_mx_scale,
+                w2_mx_scale=w2_pc.b_mx_scale,
+                out_dtype=w2_pc.out_dtype or torch.bfloat16,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_limit=swiglu_limit,
+                swiglu_beta=swiglu_beta,
+                decode=rows_decode,
+                activation_dtype=activation_dtype,
+                do_finalize=do_finalize,
+            )
+
         if is_warming_up() and not decode:
             fused_mxfp_gfx1250.warm_gluon_mxfp_precomputed_route_gfx1250(
                 x,
@@ -2759,32 +2787,22 @@ if platform.is_amd:
                 w.w13_weight_triton_tensor,
                 activation_dtype=activation_dtype,
             )
-        routes = fused_mxfp_gfx1250.gluon_mxfp_precomputed_mxfp4_fused_moe(
-            x,
-            topk_weights,
-            topk_ids,
-            w.w13_weight_triton_tensor,
-            w.w2_weight_triton_tensor,
-            w13_bias=(
-                None
-                if getattr(w, "_gluon_w13_bias_is_zero", False)
-                else getattr(w, "w13_weight_bias", None)
-            ),
-            w2_bias=(
-                None
-                if getattr(w, "_gluon_w2_bias_is_zero", False)
-                else getattr(w, "w2_weight_bias", None)
-            ),
-            w13_mx_scale=w13_pc.b_mx_scale,
-            w2_mx_scale=w2_pc.b_mx_scale,
-            out_dtype=w2_pc.out_dtype or torch.bfloat16,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_limit=swiglu_limit,
-            swiglu_beta=swiglu_beta,
-            decode=decode,
-            activation_dtype=activation_dtype,
-            do_finalize=do_finalize,
-        )
+            # Smaller prefill batches pick other row tiles and index widths;
+            # run each class once so serving compiles none of them.
+            num_experts = int(w.w13_weight_triton_tensor.shape[0])
+            top_k = int(topk_ids.shape[1])
+            for rows in fused_mxfp_gfx1250.prefill_warmup_token_counts_gfx1250(
+                int(topk_ids.shape[0]),
+                top_k,
+                num_experts,
+                activation_dtype=activation_dtype,
+                min_prefill_tokens=_GFX1250_DECODE_MAX_AVERAGE_BPE
+                * num_experts
+                // top_k
+                + 1,
+            ):
+                run(x[:rows], topk_weights[:rows], topk_ids[:rows], False)
+        routes = run(x, topk_weights, topk_ids, decode)
         if not do_finalize:
             # Unweighted routes in token order, with every row defined
             # (expanded_idx None); the caller weights them.
