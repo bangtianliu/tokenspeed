@@ -48,6 +48,7 @@ from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
 from tokenspeed.runtime.layers.paged_attention import PagedAttention  # noqa: E402
 from tokenspeed.runtime.models import muse_spark  # noqa: E402
 from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
+    CHAIN_ROWS,
     HIDDEN,
     MAX_ROWS,
     NO_WHOLE_ROWS,
@@ -87,18 +88,37 @@ def test_decode_steps_of_up_to_two_requests_take_the_kernels() -> None:
     """A launch computes the rows of one or two requests: a decode token
     each, or a speculative verify's tokens each, 16 rows at most. Prefill,
     more requests and wider verifies keep the regular path."""
-    assert takes_monokernels(1, _ctx(ForwardMode.DECODE, 1, 1))
-    assert takes_monokernels(4, _ctx(ForwardMode.DECODE, 1, 4))
-    assert takes_monokernels(8, _ctx(ForwardMode.DECODE, 1, 8))
+
+    def takes(rows: int, mode: ForwardMode, bs: int) -> bool:
+        return takes_monokernels(rows, _ctx(mode, bs, rows), MAX_ROWS)
+
+    assert takes(1, ForwardMode.DECODE, 1)
+    assert takes(4, ForwardMode.DECODE, 1)
+    assert takes(8, ForwardMode.DECODE, 1)
     # Two requests: two decode rows, or two 8-token verifies.
-    assert takes_monokernels(2, _ctx(ForwardMode.DECODE, 2, 2))
-    assert takes_monokernels(MAX_ROWS, _ctx(ForwardMode.DECODE, 2, MAX_ROWS))
-    assert not takes_monokernels(MAX_ROWS + 2, _ctx(ForwardMode.DECODE, 2, 18))
-    assert not takes_monokernels(3, _ctx(ForwardMode.DECODE, 3, 3))
+    assert takes(2, ForwardMode.DECODE, 2)
+    assert takes(MAX_ROWS, ForwardMode.DECODE, 2)
+    assert not takes(MAX_ROWS + 2, ForwardMode.DECODE, 2)
+    assert not takes(3, ForwardMode.DECODE, 3)
     # One request's chain is at most CHAIN_ROWS: 16 rows of one request don't.
-    assert not takes_monokernels(MAX_ROWS, _ctx(ForwardMode.DECODE, 1, MAX_ROWS))
-    assert not takes_monokernels(1, _ctx(ForwardMode.EXTEND, 1, 1))
-    assert not takes_monokernels(1, _ctx(ForwardMode.IDLE, 1, 1))
+    assert not takes(MAX_ROWS, ForwardMode.DECODE, 1)
+    assert not takes(1, ForwardMode.EXTEND, 1)
+    assert not takes(1, ForwardMode.IDLE, 1)
+
+
+def test_a_kernel_of_one_requests_rows_leaves_two_verifies_to_the_regular_path() -> (
+    None
+):
+    """Layers packed for launches of one request's rows (gfx1250's kernel
+    serves up to 8) take one 8-token verify or two decode tokens, while two
+    8-token verifies (16 rows) keep the regular path."""
+
+    def takes(rows: int, bs: int) -> bool:
+        return takes_monokernels(rows, _ctx(ForwardMode.DECODE, bs, rows), CHAIN_ROWS)
+
+    assert takes(CHAIN_ROWS, 1)
+    assert takes(2, 2)
+    assert not takes(2 * CHAIN_ROWS, 2)
 
 
 def test_each_request_split_of_the_same_rows_compiles_ahead_once() -> None:
@@ -317,6 +337,7 @@ def _fused(features: frozenset[str], scratch_pairs: int = 4096):
         scratch_pairs=scratch_pairs,
         late_weights=None,
         features=features,
+        max_rows=MAX_ROWS,
     )
 
 
@@ -434,6 +455,7 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
             scratch_pairs=4096 + index,
             late_weights=None,
             features=_GFX950_FEATURES,
+            max_rows=MAX_ROWS,
         )
     model.layers_to_capture = taps
     monkeypatch.setattr(_iris, "_reserved", {})
@@ -544,7 +566,10 @@ def test_no_launch_has_rows_that_the_dense_fp8_projections_take() -> None:
     for bs in range(1, 5):
         for rows in range(bs, 300, bs):
             ctx = _ctx(ForwardMode.DECODE, bs, rows)
-            assert not (takes_monokernels(rows, ctx) and fp8.applies(rows)), (bs, rows)
+            assert not (takes_monokernels(rows, ctx, MAX_ROWS) and fp8.applies(rows)), (
+                bs,
+                rows,
+            )
 
 
 def test_a_launch_refuses_an_fp8_copy_of_its_input_rows() -> None:

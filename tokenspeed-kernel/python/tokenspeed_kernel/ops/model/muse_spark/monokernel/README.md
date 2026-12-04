@@ -10,6 +10,10 @@ model are in the
 kernels, their stages, and their placement are in
 [`gfx950/monokernel/muse_spark/README.md`](../../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/monokernel/muse_spark/README.md).
 gfx1250 has the target's layer kernel only (`gfx1250/monokernel/muse_spark/`).
+Its `rows` traits stop at 8, one request's verify: its 16-row builds spill
+registers, and a spilling gfx1250 monokernel miscompiles.
+`muse_spark_layer_rows_supported(rows)` tells the runtime how many rows a
+launch serves; a step of more rows keeps the regular path.
 
 ## The ops
 

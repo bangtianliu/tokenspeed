@@ -81,6 +81,7 @@ from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
     MUSE_SPARK_PROJ_WORDS,
     FusedDecodeLayer,
     muse_spark_layer_decode,
+    muse_spark_layer_rows_supported,
     muse_spark_stuck_record,
     muse_spark_stuck_record_supported,
     prepare_muse_spark_layer,
@@ -107,6 +108,15 @@ logger = logging.getLogger(__name__)
 MAX_REQUESTS = 2
 CHAIN_ROWS = 8  # a request's rows at most
 MAX_ROWS = MAX_REQUESTS * CHAIN_ROWS
+
+
+def launch_rows() -> int:
+    """The most rows a launch serves here: ``MAX_ROWS`` (two requests'
+    verifies) where the layer kernel takes that many, else one request's
+    ``CHAIN_ROWS``. A step of more rows keeps the regular path."""
+    return MAX_ROWS if muse_spark_layer_rows_supported(MAX_ROWS) else CHAIN_ROWS
+
+
 # CTAs of a layer launch (layer.layer_plan) and waves of each (its num_warps):
 # one stuck-poll record per wave.
 GRID = 256
@@ -273,7 +283,9 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     # batches); the kernel reads this rank's q | k | v | gate rows.
     qkvg = attn.qkv_proj._local_weight()
     try:
-        fused = _pack(model, index, window, qkvg, o, pool, post, gains, experts)
+        fused = _pack(
+            model, index, window, qkvg, o, pool, post, gains, experts, launch_rows()
+        )
     except ValueError as error:
         # The packer names every tensor (or expert layout) the kernel does
         # not expect.
@@ -281,8 +293,9 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     return [NO_KERNEL] if fused is None else fused
 
 
-def _pack(model, index, window, qkvg, o, pool, post, gains, experts):
-    """:func:`prepare_muse_spark_layer` of layer ``index``'s tensors."""
+def _pack(model, index, window, qkvg, o, pool, post, gains, experts, max_rows):
+    """:func:`prepare_muse_spark_layer` of layer ``index``'s tensors, for
+    launches of up to ``max_rows`` rows."""
     layer = model.layers[index]
     mlp = layer.mlp
     pre_gain, post_gain, in_gain, pre_exp_gain, pen_gain = gains
@@ -311,7 +324,7 @@ def _pack(model, index, window, qkvg, o, pool, post, gains, experts):
             "beta2": beta2,
             "in_gain": in_gain,
         },
-        max_rows=MAX_ROWS,
+        max_rows=max_rows,
     )
 
 
@@ -338,12 +351,13 @@ class CompiledLaunches:
         return True
 
 
-def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
+def takes_monokernels(rows: int, ctx: ForwardContext, max_rows: int) -> bool:
     """Whether a forward of ``rows`` token rows takes the monokernels: a
     decode step of 1 to ``MAX_REQUESTS`` requests of equal rows (one token
     each, or a speculative verify), at most ``CHAIN_ROWS`` rows a request and
-    ``MAX_ROWS`` rows in all. Prefill, more requests and longer chains keep
-    the regular path: the kernels compile per chain up to ``CHAIN_ROWS``.
+    ``max_rows`` rows in all (the packed layers' launch rows). Prefill, more
+    requests, longer chains and more rows keep the regular path: the kernels
+    compile per chain up to ``CHAIN_ROWS``.
 
     A decode step gives every request the same rows: one token, or the
     verify of the server's fixed draft width
@@ -353,7 +367,7 @@ def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
     return (
         ctx.forward_mode.is_decode()
         and 1 <= ctx.bs <= MAX_REQUESTS
-        and 1 <= rows <= MAX_ROWS
+        and 1 <= rows <= max_rows
         and rows % ctx.bs == 0
         and rows // ctx.bs <= CHAIN_ROWS
     )
@@ -433,6 +447,8 @@ class MuseSparkMonokernelState(MonokernelState):
 
         # The optional operands the launches take.
         self.features = layer_features(fused)
+        # The most rows every launch serves.
+        self.max_rows = min(f.max_rows for f in fused.values())
 
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
         context, iris_group = iris_symmetric_heap(group, rank, device)
@@ -558,7 +574,7 @@ class MuseSparkMonokernelState(MonokernelState):
         launches. The draft asks before the forward, and then attaches no
         capture sink: a sink reads each tap during the forward, before the
         collectives that order the launches' stores."""
-        return bool(self.tap_slots) and takes_monokernels(rows, ctx)
+        return bool(self.tap_slots) and takes_monokernels(rows, ctx, self.max_rows)
 
     def claim_taps(self, rows: int, ctx: ForwardContext) -> bool:
         """Claim the taps for this step's launches when they can store every
@@ -644,7 +660,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         self.fused: FusedDecodeLayer | None = None
 
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
-        if self.fused is None or not takes_monokernels(rows, ctx):
+        if self.fused is None or not takes_monokernels(rows, ctx, self.fused.max_rows):
             return None
         return rows // ctx.bs
 

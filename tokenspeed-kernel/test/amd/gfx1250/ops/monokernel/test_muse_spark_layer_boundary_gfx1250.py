@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.model.muse_spark.monokernel import (  # noqa: E402
     muse_spark_layer_decode,
+    muse_spark_layer_rows_supported,
     muse_spark_stuck_record,
     prepare_muse_spark_layer,
 )
@@ -125,7 +126,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         length = 3000
         sh = layer_test._shared(0, length, rows)
         prepared = prepare_muse_spark_layer(
-            tensors=_regular_tensors(me, full, sh, dev), max_rows=16
+            tensors=_regular_tensors(me, full, sh, dev), max_rows=8
         )
         assert prepared.features == frozenset({"whole_rows"})
         scratch = ctx.zeros((prepared.scratch_pairs,), dtype=torch.int64)
@@ -228,8 +229,14 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
 
 @pytest.mark.parametrize(
     "full, rows, chain",
-    [(False, 1, 1), (True, 1, 1), (False, 8, 8), (True, 16, 8)],
-    ids=["sliding-decode", "full-decode", "sliding-verify", "full-two-verifies"],
+    [(False, 1, 1), (True, 1, 1), (False, 8, 8), (True, 8, 8), (True, 8, 4)],
+    ids=[
+        "sliding-decode",
+        "full-decode",
+        "sliding-verify",
+        "full-verify",
+        "full-two-verifies",
+    ],
 )
 def test_a_prepared_layer_launches_as_the_kernel_does(full, rows, chain):
     if torch.cuda.device_count() < WORLD:
@@ -250,13 +257,13 @@ def _one_rank_tensors(**override) -> dict:
 
 def test_the_packer_refuses_a_group_or_experts_the_kernel_does_not_read():
     with pytest.raises(ValueError, match="TP4 group, not TP8"):
-        prepare_muse_spark_layer(tensors=_one_rank_tensors(world=8), max_rows=16)
+        prepare_muse_spark_layer(tensors=_one_rank_tensors(world=8), max_rows=8)
     with pytest.raises(ValueError, match="gfx1250 gluon MXFP4 layout"):
         prepare_muse_spark_layer(
             tensors=_one_rank_tensors(
                 experts_kernel="gluon_mxfp4_a8w4_situ_gfx1250_precomputed_moe_apply"
             ),
-            max_rows=16,
+            max_rows=8,
         )
 
 
@@ -264,7 +271,7 @@ def test_the_packer_refuses_a_group_or_experts_the_kernel_does_not_read():
 def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand):
     """The gfx1250 layer stores no draft tap, warms nothing and hands no
     projection on: the decode op raises rather than drop such an operand."""
-    prepared = prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=16)
+    prepared = prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=8)
     given = dict(tap=None, warm_next=None, proj_in=None)
     given[operand] = prepared if operand == "warm_next" else torch.zeros(1)
     with pytest.raises(ValueError, match=f"does not take {operand}"):
@@ -282,3 +289,12 @@ def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand):
             compile_only=True,
             **given,
         )
+
+
+def test_the_layer_serves_one_requests_verify_and_no_more():
+    """The gfx1250 kernel's 16-row builds spill registers, and a spilling
+    monokernel miscompiles: it serves launches of up to 8 rows, and a
+    16-row layer finds no kernel (that step keeps the regular path)."""
+    assert muse_spark_layer_rows_supported(8)
+    assert not muse_spark_layer_rows_supported(16)
+    assert prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=16) is None

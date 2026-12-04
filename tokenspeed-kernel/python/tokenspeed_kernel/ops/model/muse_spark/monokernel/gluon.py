@@ -456,11 +456,11 @@ if _muse_spark_launch_gfx1250 is not None:
         max_arch_version=ArchVersion(12, 5),
         vendors=frozenset({"amd"}),
     )
-    # One request's decode or verify (up to 8 rows), or two requests' (up to
-    # 16), a compile-time row count.
-    _MUSE_GFX1250_TRAITS = {
-        "rows": frozenset(range(1, _muse_spark_launch_gfx1250.MAX_ROWS + 1))
-    }
+    # One request's decode or verify, up to 8 rows. The layer plan holds 16
+    # (two requests' verifies), but those builds spill registers past the
+    # 512-VGPR ceiling, and gfx1250 monokernels that spill miscompile: a step
+    # of more rows keeps the regular path.
+    _MUSE_GFX1250_TRAITS = {"rows": frozenset(range(1, 9))}
 
     @register_kernel(
         "monokernel",

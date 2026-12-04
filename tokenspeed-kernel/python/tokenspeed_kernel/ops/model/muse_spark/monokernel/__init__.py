@@ -53,6 +53,7 @@ __all__ = [
     "muse_spark_layer_decode",
     "muse_spark_draft_supported",
     "muse_spark_stuck_record",
+    "muse_spark_layer_rows_supported",
     "muse_spark_stuck_record_supported",
     "prepare_muse_spark_draft_context",
     "prepare_muse_spark_draft_head",
@@ -77,6 +78,8 @@ class FusedDecodeLayer:
             ``whole_rows`` (store whole residual rows), ``draft_tap``
             (``tap``), ``projection_hand_off`` (``proj_in`` / ``proj_out``)
             and ``warm_next``.
+        max_rows: The most token rows a launch of this layer serves (the
+            ``max_rows`` it was prepared for).
     """
 
     decode: Any
@@ -84,6 +87,7 @@ class FusedDecodeLayer:
     scratch_pairs: int
     late_weights: torch.Tensor | None
     features: frozenset[str]
+    max_rows: int
 
 
 def _select(mode: str, max_rows: int, solution: str | None):
@@ -116,6 +120,7 @@ def _prepare(
         scratch_pairs=scratch_pairs,
         late_weights=late_weights,
         features=KernelRegistry.get().get_by_name(decode.name).features,
+        max_rows=max_rows,
     )
 
 
@@ -585,6 +590,17 @@ def muse_spark_draft_layer_decode(
 
 # Register the backends (side-effect imports).
 import tokenspeed_kernel.ops.model.muse_spark.monokernel.gluon  # noqa: E402,F401
+
+
+def muse_spark_layer_rows_supported(rows: int) -> bool:
+    """Whether a Muse Spark layer kernel here serves launches of up to
+    ``rows`` token rows (its registered ``rows`` traits)."""
+    try:
+        _select("muse_spark_layer_prepare", rows, None)
+        _select("muse_spark_layer_decode", rows, None)
+    except NoKernelFoundError:
+        return False
+    return True
 
 
 def muse_spark_stuck_record_supported() -> bool:
