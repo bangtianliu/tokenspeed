@@ -89,7 +89,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
     page_table: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    cos_sin: torch.Tensor,
+    cos_sin: torch.Tensor | None,
     compile_only: bool,
 ) -> None:
     """One step of one rank's layer for the rows of whole requests (a decode
@@ -118,8 +118,9 @@ def launch_gluon_muse_spark_layer_gfx1250(
         slot: int32 or int64 ``[rows]``: each token's KV cache slot.
         page_table: int32 ``[requests, pages]`` page tables, 64 tokens a page.
         k_cache, v_cache: BF16 or FP8 e4m3 (unit scale) ``[slots, 4, 64]``.
-        cos_sin: FP32 ``[positions, 64]`` rotary table (cos, then sin); the
-            full-attention (NoPE) layers do not read it.
+        cos_sin: FP32 ``[positions, 64]`` rotary table (cos, then sin) for
+            a sliding layer; None for a full-attention (NoPE) layer, which
+            does not read it.
         compile_only: Only compile the launch, without running it: the caller
             compiles on every rank, synchronizes them, then launches (a
             launch polls its peers for about a minute before it traps).
@@ -154,6 +155,14 @@ def launch_gluon_muse_spark_layer_gfx1250(
         )
     if k_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         raise ValueError(f"KV cache: BF16 or FP8 e4m3, not {k_cache.dtype}")
+    if cos_sin is None:
+        if not weights.full:
+            raise ValueError("cos_sin: a sliding layer rotates q and k")
+        # The kernel offsets the table pointer but a NoPE layer never loads
+        # through it: any FP32 tensor fills the operand.
+        cos_sin = h_out
+    else:
+        _check("cos_sin", cos_sin, (cos_sin.shape[0], HEAD_DIM), f32)
     plan = layer_plan(weights.full, rows, chain)
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(

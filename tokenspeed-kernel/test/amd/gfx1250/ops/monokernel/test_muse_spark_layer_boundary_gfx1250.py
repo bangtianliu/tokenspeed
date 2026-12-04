@@ -163,7 +163,9 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
             for compile_only in (True, False):
                 muse_spark_layer_decode(
                     prepared,
-                    **operands,
+                    # The regular model holds no rotary table for a NoPE
+                    # layer; the direct launch below passes the real one.
+                    **{**operands, "cos_sin": None if full else cs},
                     h_out=h_out,
                     a_out=a_out,
                     scratch=scratch,
