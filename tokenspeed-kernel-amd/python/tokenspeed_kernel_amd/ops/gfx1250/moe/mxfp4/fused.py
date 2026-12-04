@@ -3146,6 +3146,22 @@ _PREFILL_MXFP4_ACTIVATION_DOWN_TILES = {
     "xcd_swizzle": 8,
 }
 
+# Routed rows per expert, on average, from which MXFP4-activation prefill
+# takes 128-row tiles instead of 64: each weight tile then feeds twice the
+# rows. Muse Spark TP4 experts (256 experts, top-8, K 4096 / 1024), both
+# GEMMs: 4096 tokens (128 rows per expert) 312 -> 288 us, 8192 tokens
+# 537 -> 460, 16384 tokens 991 -> 814; even at 64 rows per expert and slower
+# at 32 (146 -> 197).
+_PREFILL_MXFP4_ACTIVATION_WIDE_BLOCK_M_ROWS = 128
+
+
+def _prefill_mxfp4_activation_block_m(routed_rows: int, num_experts: int) -> int:
+    """Row tile of MXFP4-activation prefill for ``routed_rows`` routes."""
+    if routed_rows >= _PREFILL_MXFP4_ACTIVATION_WIDE_BLOCK_M_ROWS * num_experts:
+        return 128
+    return _resolve_block_m(False, routed_rows, num_experts)
+
+
 # Programs per CU from which a decode down projection pairs its N tiles. Many
 # experts with a row or two each launch tens of 26 KB programs per CU; one
 # program streaming two N tiles through one TDM ring measured 35.0 -> 31.8 us
@@ -3382,6 +3398,10 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         else:
             gate_up_tiles = _PREFILL_MXFP4_ACTIVATION_GATE_UP_TILES
             down_tiles = _PREFILL_MXFP4_ACTIVATION_DOWN_TILES
+            if block_m is None:
+                block_m = _prefill_mxfp4_activation_block_m(
+                    int(topk_ids.numel()), num_experts
+                )
     launch = dict(block_m=block_m, decode=decode, partial_tdm=partial_tdm)
     use_wp_gate_up = use_wp_down = False
     # Pinned tiles or a decode choice other than the measured one select the

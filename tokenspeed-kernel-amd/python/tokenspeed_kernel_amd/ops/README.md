@@ -3636,8 +3636,11 @@ tiles are picked for resident programs and L2 sharing. Gate/up uses eight
 warps, since four would need ~560 VGPRs per wave and leave one program per
 WGP. Down loads 128-wide K steps, which divide its K of 384 exactly. Both
 swizzle tiles over the XCDs so the tiles that share an expert's weights or an
-activation tile share an L2. MXFP4-activation prefill keeps the earlier
-four-warp tile with 256-wide K steps until it is measured.
+activation tile share an L2. MXFP4-activation prefill runs eight warps over
+a two-buffer ring of 256-wide K steps, with 128-column gate/up and 256-column
+down tiles. Its rows tile by 64, or by 128 once the experts average 128
+routed rows each, so each weight tile feeds twice the rows (Muse Spark TP4,
+8192-token chunk: both GEMMs 537 -> 460 us).
 
 The launcher resolves the row tile from the gathered row count and expert
 count unless the caller pins it. The kernels mask ragged M and N edges rather

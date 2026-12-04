@@ -1801,6 +1801,62 @@ def test_gfx1250_mxfp4_decode_paired_down_tiles_match_single(
     assert torch.equal(paired, single)
 
 
+@pytest.mark.parametrize(
+    "routed_rows,block_m", [(1, 64), (127 * 8, 64), (128 * 8, 128), (4096 * 8, 128)]
+)
+def test_gfx1250_mxfp4_prefill_block_m_widens_at_128_rows_per_expert(
+    routed_rows: int, block_m: int
+) -> None:
+    assert gfx1250_fused._prefill_mxfp4_activation_block_m(routed_rows, 8) == block_m
+
+
+@pytest.mark.parametrize("num_tokens", [512, 700])
+def test_gfx1250_mxfp4_prefill_wide_block_m_matches_narrow(num_tokens: int) -> None:
+    """128-row prefill tiles must give the 64-row tiles' bits: a row's dot
+    products accumulate over K in the same order whatever the row tile."""
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE kernel")
+    generator = torch.Generator(device="cuda").manual_seed(20261206 + num_tokens)
+    hidden_size, intermediate_size, num_experts, top_k = 1024, 512, 8, 2
+    raw = make_mxfp4_moe_weights(num_experts, hidden_size, intermediate_size, generator)
+    module = _make_mxfp4_moe_module(raw)
+    preprocess_gluon_mxfp4_gfx1250_moe_weights({}, module)
+    hidden_states = torch.randn(
+        num_tokens,
+        hidden_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    scores = torch.rand(num_tokens, num_experts, device="cuda", generator=generator)
+    topk_weights, topk_ids = scores.topk(top_k, dim=-1)
+    assert (
+        gfx1250_fused._prefill_mxfp4_activation_block_m(num_tokens * top_k, num_experts)
+        == 128
+    )
+
+    def run(block_m: int | None) -> torch.Tensor:
+        return _gfx1250_static_moe(
+            hidden_states,
+            topk_weights,
+            topk_ids.to(torch.int32),
+            module.w13_weight_triton_tensor,
+            module.w2_weight_triton_tensor,
+            w13_mx_scale=module.w13_precision_config.b_mx_scale,
+            w2_mx_scale=module.w2_precision_config.b_mx_scale,
+            decode=False,
+            block_m=block_m,
+            activation_dtype="mxfp4",
+            do_finalize=False,
+        ).clone()
+
+    wide = run(None)
+    narrow = run(64)
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(narrow).item() > 0
+    assert torch.equal(wide, narrow)
+
+
 def _sparse_decode_moe_case(num_tokens: int):
     """Decode MoE inputs where most experts are idle, leaving padded blocks."""
     generator = torch.Generator(device="cuda").manual_seed(20261012 + num_tokens)
