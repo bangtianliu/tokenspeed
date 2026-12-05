@@ -41,7 +41,7 @@ __all__ = [
     "supports_gluon_gemv_a16w8_gfx1250",
 ]
 
-# Rows one launch takes; each 16-row tile streams the weight once.
+# Rows one launch takes.
 GEMV_A16W8_MAX_M = 32
 # MI455X, 8 rows, 8192-hidden projections: 64 columns (four waves) and
 # 256-byte K tiles eight deep led every shape swept.
@@ -53,6 +53,16 @@ _WARP_BASES = ((0, 1), (0, 2))
 # Two K splits when the column tiles leave half the CUs idle (8192 x 8192:
 # 7.4 us split, 8.9 unsplit) and each split keeps a full buffer ring.
 _NUM_CUS = 256
+# 17-32 rows as one 32-row tile once two 16-row tiles' programs pass one per
+# CU: the second tile's programs then run after the first's and stream the
+# weight from HBM again. Below that both tiles run together and share it
+# through L2, and the 16-row tile's lighter programs stay ahead. MI455X,
+# 32 rows, cold weights, us: 14336 x 8192 17.7 -> 13.1, 8192 x 7168 (split)
+# 12.7 -> 9.3, 50512 x 8192 65.0 -> 49.7; kept 16-row: 2560 x 8192 (split)
+# 7.3 against 8.8, 8192 x 2048 4.3 against 4.6. Six buffers keep the wider
+# stages within LDS (eight measured 0.2-0.6 us slower).
+_WIDE_BLOCK_M = 32
+_WIDE_NUM_BUFFERS = 6
 
 
 def _launch_metadata(grid, kernel, args):
@@ -240,6 +250,17 @@ def _split_k(n: int, k: int) -> int:
     return 1
 
 
+def _block_m(m: int, n: int, split_k: int) -> int:
+    """Rows per tile: one 32-row tile for 17-32 rows when two 16-row tiles'
+    programs would pass one per CU, else 16."""
+    if (
+        m > _BLOCK_M
+        and triton.cdiv(n, _BLOCK_N) * split_k * triton.cdiv(m, _BLOCK_M) > _NUM_CUS
+    ):
+        return _WIDE_BLOCK_M
+    return _BLOCK_M
+
+
 def launch_gluon_gemv_a16w8_gfx1250(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -278,8 +299,10 @@ def launch_gluon_gemv_a16w8_gfx1250(
         if split_k > 1
         else out
     )
+    block_m = _block_m(m, n, split_k)
+    num_buffers = _WIDE_NUM_BUFFERS if block_m == _WIDE_BLOCK_M else _NUM_BUFFERS
     gluon_gemv_a16w8_gfx1250[
-        (triton.cdiv(n, _BLOCK_N), split_k, triton.cdiv(m, _BLOCK_M))
+        (triton.cdiv(n, _BLOCK_N), split_k, triton.cdiv(m, block_m))
     ](
         x,
         weight,
@@ -291,10 +314,10 @@ def launch_gluon_gemv_a16w8_gfx1250(
         m * n,
         m,
         n,
-        BLOCK_M=_BLOCK_M,
+        BLOCK_M=block_m,
         BLOCK_N=_BLOCK_N,
         BLOCK_K=_BLOCK_K,
-        NUM_BUFFERS=min(_NUM_BUFFERS, k // _BLOCK_K // split_k),
+        NUM_BUFFERS=min(num_buffers, k // _BLOCK_K // split_k),
         K=k,
         SPLIT_K=split_k,
         WARP_BASES=_WARP_BASES,

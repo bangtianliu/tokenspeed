@@ -32,6 +32,8 @@ from tokenspeed_kernel.ops.gemm.native import (  # noqa: E402
     mv_fp8_weight_signature,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp8.gemv_a16w8 import (  # noqa: E402
+    _block_m,
+    _split_k,
     gluon_gemv_a16w8_gfx1250,
     launch_gluon_gemv_a16w8_gfx1250,
     supports_gluon_gemv_a16w8_gfx1250,
@@ -97,14 +99,49 @@ def test_mv_fp8_weight_selects_gluon_gemv_on_whole_k_tiles():
     )
 
 
-def test_gemv_a16w8_row_count_does_not_recompile():
-    q, scale = _quantize(torch.randn(1024, 4096, device="cuda"))
-    out = torch.empty(32, 1024, device="cuda", dtype=torch.bfloat16)
+@pytest.mark.parametrize(
+    "n,k,wide",
+    [
+        # DFlash2 draft shards at TP4: two 16-row tiles pass one program per CU.
+        (14336, 8192, True),
+        (8192, 7168, True),
+        (50512, 8192, True),
+        # Both 16-row tiles fit beside each other and share the weight in L2.
+        (2560, 8192, False),
+        (8192, 2048, False),
+    ],
+)
+def test_gemv_a16w8_rows_match_across_row_tiles(n, k, wide):
+    # 17-32 rows take one 32-row tile where two 16-row tiles would not fit on
+    # the CUs together; a row's bits do not depend on which tile computed it.
+    assert (_block_m(32, n, _split_k(n, k)) == 32) == wide
+    assert _block_m(16, n, _split_k(n, k)) == 16
+    torch.manual_seed(n + k)
+    q, scale = _quantize(torch.randn(n, k, device="cuda"))
+    x = torch.randn(32, k, device="cuda", dtype=torch.bfloat16)
+    rows32 = launch_gluon_gemv_a16w8_gfx1250(
+        x, q, scale, torch.empty(32, n, device="cuda", dtype=torch.bfloat16)
+    )
+    rows16 = launch_gluon_gemv_a16w8_gfx1250(
+        x[:16], q, scale, torch.empty(16, n, device="cuda", dtype=torch.bfloat16)
+    )
+    assert torch.equal(rows32[:16], rows16)
+    torch.testing.assert_close(
+        rows32, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
+    )
+
+
+@pytest.mark.parametrize("n", [1024, 28672])
+def test_gemv_a16w8_row_count_does_not_recompile(n):
+    q, scale = _quantize(torch.randn(n, 4096, device="cuda"))
+    out = torch.empty(32, n, device="cuda", dtype=torch.bfloat16)
     xs = {
         m: torch.randn(m, 4096, device="cuda", dtype=torch.bfloat16)
         for m in range(1, 33)
     }
+    # One binary per row tile: 1-16 rows, and 17-32 rows.
     launch_gluon_gemv_a16w8_gfx1250(xs[1], q, scale, out[:1])
+    launch_gluon_gemv_a16w8_gfx1250(xs[17], q, scale, out[:17])
     with assert_no_triton_compile(gluon_gemv_a16w8_gfx1250):
         for m, x in xs.items():
             launch_gluon_gemv_a16w8_gfx1250(x, q, scale, out[:m])
