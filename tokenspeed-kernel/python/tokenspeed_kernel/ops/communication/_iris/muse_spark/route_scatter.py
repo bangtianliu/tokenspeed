@@ -39,8 +39,10 @@ from tokenspeed_kernel.platform import current_platform
 
 MUSE_ROUTE_SCATTER_WIDTH = 4096
 MUSE_ROUTE_SCATTER_TOPK = 8
-# Decode and verify batches: eight requests of eight verify rows.
-MUSE_ROUTE_SCATTER_MAX_ROWS = 64
+# Decode and verify batches (eight requests of eight verify rows) and prefill
+# graphs of up to 256 tokens, whose route all-reduce RCCL served at ~100 us
+# per call inside Muse Spark's TP4 prefill graphs (86 rows).
+MUSE_ROUTE_SCATTER_MAX_ROWS = 256
 # Batches up to this many rows push every route to every peer and finish in
 # one peer hop; larger ones send each row's routes only to its owner, whose
 # narrower sums come back in a second hop.

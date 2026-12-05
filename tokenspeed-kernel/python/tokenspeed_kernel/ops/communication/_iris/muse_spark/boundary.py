@@ -32,7 +32,9 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
 )
 from tokenspeed_kernel.platform import current_platform
 
-MUSE_BOUNDARY_MAX_ROWS = 64
+# Decode and verify rows, and prefill graphs of up to 256 tokens: RCCL served
+# those (86 rows) at ~124 us per call inside Muse Spark's TP4 prefill graphs.
+MUSE_BOUNDARY_MAX_ROWS = 256
 # Muse's full Iris state (gfx950) hands larger batches to its owned-row and
 # row-scatter paths.
 MUSE_IRIS_STATE_BOUNDARY_MAX_ROWS = 26
