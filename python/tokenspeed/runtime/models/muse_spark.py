@@ -3034,12 +3034,6 @@ class MuseSparkDecoderLayer(nn.Module):
                 and owned_global_rows >= MUSE_OWNED_QKVG_MIN_TOKENS
             )
         else:
-            if ctx.forward_mode.is_mixed():
-                # One call writes K/V for extend rows only; decode rows lose theirs.
-                raise ValueError(
-                    "Muse Spark does not run mixed prefill/decode rounds; "
-                    "serve without --enable-mixed-batch"
-                )
             if hidden_states.shape[0] == 0:
                 if self.mlp.exchanges_rank_local_rows:
                     # Peers' expert exchange needs every EP rank, with or without rows.

@@ -1310,19 +1310,27 @@ def test_query_norm_keeps_the_checkpoint_scale_unrounded() -> None:
     assert q_norm.variance_epsilon == k_norm.variance_epsilon == 1e-5
 
 
-def test_mixed_rounds_are_rejected_before_any_attention_runs() -> None:
-    ctx = SimpleNamespace(forward_mode=SimpleNamespace(is_mixed=lambda: True))
-    with pytest.raises(ValueError, match="mixed"):
-        MuseSparkDecoderLayer.forward(
-            SimpleNamespace(),
-            torch.arange(3),
-            torch.zeros(3, 8),
-            ctx,
-            None,
-            None,
-            None,
-            None,
-        )
+@pytest.mark.parametrize("mode", ["MIXED", "EXTEND"])
+def test_mixed_rounds_run_like_extends(mode: str) -> None:
+    """A mixed round takes the layer path an extend does (the attention
+    prologue writes every row's K/V, see
+    test_attention_leaves_norm_rope_and_kv_write_to_the_prologue): a rank
+    with no rows hands its residual rows back."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    layer = SimpleNamespace(mlp=SimpleNamespace(exchanges_rank_local_rows=False))
+    rows = torch.zeros(0, 8)
+    out = MuseSparkDecoderLayer.forward(
+        layer,
+        torch.arange(0),
+        rows,
+        SimpleNamespace(forward_mode=ForwardMode[mode]),
+        None,
+        None,
+        None,
+        None,
+    )
+    assert out[0] is rows and out[1:] == (None, None)
 
 
 def test_packed_qkv_gate_loader_replicates_kv_heads_across_ranks() -> None:
