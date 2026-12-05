@@ -23,7 +23,12 @@
 from tokenspeed_kernel._triton import tl, triton
 
 
-@triton.jit(do_not_specialize=["rows", "extends", "slot_stride", "length_stride"])
+# A mixed prefill/decode round passes the decode rows' slots as a view past
+# the prefill rows, at any element offset: one binary serves both.
+@triton.jit(
+    do_not_specialize=["rows", "extends", "slot_stride", "length_stride"],
+    do_not_specialize_on_alignment=["slots"],
+)
 def _prepare_sampling_offsets(
     frontier,
     slots,

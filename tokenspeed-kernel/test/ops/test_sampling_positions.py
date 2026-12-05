@@ -36,21 +36,27 @@ def test_active_counts_reuse_the_preparation_kernel():
     lengths = torch.full((128,), 37, dtype=torch.int32, device="cuda")
     out = torch.zeros(257, dtype=torch.int64, device="cuda")
     prepare_sampling_offsets(frontier, slots, lengths, out=out)
+    # A mixed prefill/decode round passes the decode rows' slots as a view
+    # starting past the prefill rows (``first``), at any element offset.
     with assert_no_triton_compile(_prepare_sampling_offsets):
-        for rows in (1, 3, 16, 17, 65, 128):
-            for extends in (0, 1, rows):
-                before = out.clone()
-                prepare_sampling_offsets(
-                    frontier,
-                    slots[:rows],
-                    lengths[:extends] if extends else None,
-                    out=out,
-                )
-                expected = frontier[slots[:rows]].long() + 1
-                expected[:extends] += 36
-                assert torch.equal(out[slots[:rows]], expected)
-                assert out[0].item() == 0
-                assert torch.equal(out[rows + 1 :], before[rows + 1 :])
+        for first in (0, 3):
+            for rows in (1, 3, 16, 17, 65, 128 - first):
+                active = slots[first : first + rows]
+                for extends in (0, 1, rows):
+                    out.zero_()
+                    prepare_sampling_offsets(
+                        frontier,
+                        active,
+                        lengths[:extends] if extends else None,
+                        out=out,
+                    )
+                    expected = frontier[active].long() + 1
+                    expected[:extends] += 36
+                    assert torch.equal(out[active], expected)
+                    assert out[0].item() == 0
+                    untouched = torch.ones_like(out, dtype=torch.bool)
+                    untouched[active] = False
+                    assert not out[untouched].any()
 
 
 def _verify_coins(slots, seeds, positions, width):

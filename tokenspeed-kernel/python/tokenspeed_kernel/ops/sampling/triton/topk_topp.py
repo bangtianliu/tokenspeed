@@ -325,7 +325,9 @@ def _top_k_top_p_candidates_stage1_kernel(
         tl.store(candidate_ids_ptr + out_base, best_id)
 
 
-@triton.jit
+# A mixed prefill/decode round passes the verify rows' candidates as a view
+# past the prefill rows, at any element offset: one binary serves both.
+@triton.jit(do_not_specialize_on_alignment=["verify_candidates_ptr"])
 def _top_k_top_p_gumbel_stage2_kernel(
     candidate_ids_ptr,
     candidate_logits_ptr,
