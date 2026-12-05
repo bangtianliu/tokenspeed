@@ -230,10 +230,12 @@ def test_dense_batch_sizes_reuse_compilation(kda):
             a[:rows], b, split_k=2, counters=_counters(rows, n)
         )
 
-    # One 16-row chunk binary and one 64-row tile binary serve every batch.
+    # One binary per row tile serves every batch: a 16-row chunk, and for
+    # the dense projection a 32- and a 64-row tile, for the KDA one a 64-row.
     project(2)
+    project(24)
     project(40)
     with assert_no_triton_compile(_wmma_tdm_dense_kernel):
-        for rows in (1, 4, 8, 16, 32, 64):
+        for rows in (1, 4, 8, 16, 17, 32, 33, 64):
             actual = project(rows)
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)

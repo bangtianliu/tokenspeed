@@ -41,6 +41,8 @@ _LARGEM_WARP_PIPELINE_CLUSTER = (2, 2)
 # round-robin over them.
 _LARGEM_NUM_XCDS = 8
 _DENSE_M64_MIN_M = 17
+# Up to this many rows the multi-row tile is 32 rows tall; see _dense_row_tile.
+_DENSE_ROW_TILE_32_MAX_M = 32
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
 # This package runs on gfx1250, and that part has 256 CUs.
@@ -740,11 +742,23 @@ def _use_dense_m64_tile(m: int) -> bool:
     return _DENSE_M64_MIN_M <= m <= _DENSE_MAX_M
 
 
+def _dense_row_tile(m: int) -> int:
+    """Row tile of ``gluon_wmma_tdm_dense_gfx1250`` for 17 to 64 rows.
+
+    Through 32 rows a 32-row tile beats the 64-row one: A's share of each
+    LDS stage halves, so the ring holds eight stages instead of six and more
+    of B streams in flight. MI455X, cold weights, graph replay, 32 rows:
+    4608 x 8192 11.4 -> 9.0 us, 8192 x 4096 7.8 -> 7.5, 6144 x 4096
+    7.3 -> 6.3, 2560 x 8192 11.4 -> 10.2 (2048 x 8192 9.1 against 9.3).
+    """
+    return 32 if m <= _DENSE_ROW_TILE_32_MAX_M else 64
+
+
 def use_gluon_wmma_dense_gfx1250(m: int, k: int, n: int) -> bool:
     """Return whether CDNA5 dense WMMA accepts this K3 projection shape.
 
     Up to 16 rows run as one 16-row tile. Past that, two 16-row tiles would
-    each re-read all of B, so 17 to 64 rows run as one 64-row tile that
+    each re-read all of B, so 17 to 64 rows run as one 32- or 64-row tile that
     streams B once; past that tile rocBLAS keeps the shape. Through 8192
     columns the 64-row tile gives each of the 256 CUs one 32-column block;
     wider outputs need a second round of blocks, so rocBLAS keeps those too.
@@ -844,7 +858,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             A,
             B,
             out,
-            block_m=64,
+            block_m=_dense_row_tile(m),
             block_n=32,
             block_k=block_k,
             warp_bases=_WARP_BASES_4,
