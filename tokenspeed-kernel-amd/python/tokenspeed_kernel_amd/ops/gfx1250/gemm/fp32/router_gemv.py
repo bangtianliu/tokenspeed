@@ -47,15 +47,19 @@ _MIN_SPLIT_K_SPAN = 256
 
 # Row tiles by the largest row count each serves, as (BLOCK_M, waves,
 # loads). Swept on MI455X in HIP-graph replays over 16 weight copies,
-# 8192 x 256 router. Decode sizes stream the weight with the tensor data
-# mover into a four-deep LDS ring (3.5 us at 1 to 16 rows with the reduce,
-# against 5.0-5.7 with per-lane loads, which one wave per CU leaves
-# latency-bound); larger batches load K-contiguous rows and convert (7.5 us
-# at 160 rows, 30.9 at 1024 against hipBLASLt's 98 and 115 us).
+# 8192 x 256 router. Decode and verify sizes stream the weight with the
+# tensor data mover into a four-deep LDS ring (3.5 us at 1 to 16 rows with
+# the reduce, against 5.0-5.7 with per-lane loads, which one wave per CU
+# leaves latency-bound); through 64 rows it still beats K-contiguous loads
+# (with the fused top-k reduce, 32 rows 8.1 -> 6.2 us, 48 rows 8.6 -> 6.9,
+# and with 32-row tiles 64 rows 8.4 -> 7.3). Larger batches load
+# K-contiguous rows and convert (7.5 us at 160 rows, 30.9 at 1024 against
+# hipBLASLt's 98 and 115 us).
 _TDM = "tdm"
 _COALESCED = "coalesced"
 _TILE_CONFIGS: tuple[tuple[int, tuple[int, int, str]], ...] = (
-    (16, (16, 2, _TDM)),
+    (48, (16, 2, _TDM)),
+    (64, (32, 2, _TDM)),
     (512, (16, 2, _COALESCED)),
     (MAX_ROWS, (32, 2, _COALESCED)),
 )

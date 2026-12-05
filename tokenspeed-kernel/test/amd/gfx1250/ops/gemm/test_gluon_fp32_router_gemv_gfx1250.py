@@ -56,7 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.sigmoid_bias_topk import (  # noqa: E
 MULTIPLIER = 0.17677669529663687
 # Decode, verify and owned-row batches of the 8192 x 256 Muse Spark router,
 # covering each row-tile bucket and ragged last tiles.
-MUSE_ROWS = (1, 8, 17, 104, 513, MAX_ROWS)
+MUSE_ROWS = (1, 8, 17, 48, 64, 104, 513, MAX_ROWS)
 
 
 def _problem(rows: int, hidden: int, columns: int, seed: int):
@@ -110,7 +110,7 @@ def test_logits_do_not_depend_on_the_batch() -> None:
     x, weight = _problem(MAX_ROWS, hidden, columns, 7)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
     full = _launch(x, prepared)
-    for rows in (1, 5, 16, 17, 300, 512, 513, 1000):
+    for rows in (1, 5, 16, 17, 48, 49, 64, 65, 300, 512, 513, 1000):
         part = _launch(x[:rows].contiguous(), prepared)
         assert torch.equal(part, full[:rows]), rows
 
@@ -135,10 +135,26 @@ def test_router_compiles_once_per_row_bucket() -> None:
     hidden, columns = 8192, 256
     x, weight = _problem(MAX_ROWS, hidden, columns, 17)
     prepared = transpose_fp32_router_weight_gfx1250(weight)
-    for rows in (1, 17, 513):
+    for rows in (1, 49, 65, 513):
         _launch(x[:rows].contiguous(), prepared)
     with assert_no_triton_compile(*KERNELS):
-        for rows in (2, 3, 9, 16, 40, 104, 160, 400, 512, 600, 1000, MAX_ROWS):
+        for rows in (
+            2,
+            3,
+            9,
+            16,
+            40,
+            48,
+            60,
+            64,
+            104,
+            160,
+            400,
+            512,
+            600,
+            1000,
+            MAX_ROWS,
+        ):
             _launch(x[:rows].contiguous(), prepared)
 
 
@@ -294,7 +310,7 @@ def test_fused_topk_compiles_once_per_row_bucket() -> None:
     )
     kernels = (*KERNELS, gluon_fp32_router_gemv_reduce_sigmoid_topk_gfx1250)
     with assert_no_triton_compile(*kernels):
-        for rows in (1, 2, 8, 16, 17, 33, 64, 104, 512, 513, MAX_ROWS):
+        for rows in (1, 2, 8, 16, 17, 33, 48, 49, 64, 65, 104, 512, 513, MAX_ROWS):
             _fused(x[:rows].contiguous(), prepared, bias, topk, True)
 
 
