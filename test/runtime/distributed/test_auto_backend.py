@@ -122,8 +122,9 @@ def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
     assert backend.producer_direct_max_bytes == 1024 * 1024
 
 
-def test_iris_ordinary_all_reduce_takes_1_mib_on_cdna5(monkeypatch):
-    """gfx1250 keeps 64 rows of an 8192-wide BF16 hidden state on Iris."""
+def test_iris_ordinary_all_reduce_takes_4_mib_on_cdna5(monkeypatch):
+    """gfx1250 keeps 256 rows of an 8192-wide BF16 hidden state (32 requests'
+    verify rows) on Iris, past the 1 MiB producer buffer."""
     monkeypatch.setattr(
         iris_module,
         "current_platform",
@@ -137,10 +138,11 @@ def test_iris_ordinary_all_reduce_takes_1_mib_on_cdna5(monkeypatch):
         dtype=torch.bfloat16,
     )
 
-    tensor.numel.return_value = 64 * 8192
+    tensor.numel.return_value = 256 * 8192
     assert backend.can_run(tensor, group)
-    tensor.numel.return_value = 64 * 8192 + 1
+    tensor.numel.return_value = 256 * 8192 + 1
     assert not backend.can_run(tensor, group)
+    assert backend.producer_direct_max_bytes == 1024 * 1024
 
 
 class _OrdinaryReduction:
@@ -190,6 +192,11 @@ def test_installed_reduction_serves_its_group_past_the_staged_limit(monkeypatch)
 
 
 def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
+    monkeypatch.setattr(
+        iris_module,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
+    )
     backend = IrisBackend(Mock(), producer_direct_max_bytes=256)
     group = (0, 1)
     state = SimpleNamespace(
@@ -204,9 +211,6 @@ def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
         backend.install(requested_group, state)
         return state
 
-    monkeypatch.setattr(
-        iris_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
-    )
     monkeypatch.setattr(backend, "_create", create)
     capacities = dict(
         staged_max_numel=512, producer_direct_max_numel=512, dtype=torch.bfloat16

@@ -49,11 +49,11 @@ if TYPE_CHECKING:
 
 _DEFAULT_PRODUCER_DIRECT_MAX_BYTES = 1024 * 1024
 _DEFAULT_ALL_REDUCE_MAX_BYTES = 512 * 1024
-# gfx1250 keeps 8 requests' 64 verify rows of an 8192-wide BF16 hidden state
-# (1 MiB) on Iris: RCCL served them at ~100 us per call inside Muse Spark's
-# TP4 decode graphs (11 us alone), and Muse's C8 decode rate rose 7.6% with
-# the drafter's reductions on Iris.
-_CDNA5_ALL_REDUCE_MAX_BYTES = 1024 * 1024
+# gfx1250 keeps up to 32 requests' 256 verify rows of an 8192-wide BF16
+# hidden state (4 MiB) on Iris: RCCL served them at ~100 us per call inside
+# Muse Spark's TP4 decode graphs (11 us alone), against 42 us for the staged
+# one-shot pull at 128 rows. Only the staging grows past the producer buffer.
+_CDNA5_ALL_REDUCE_MAX_BYTES = 4 * 1024 * 1024
 # Fewer decode rows keep the gathered owned top-k: the gather-merge's
 # whole-row round, which skewed rows take, costs more than it saves there.
 _TOPK_MERGE_MIN_ROWS = 48
@@ -82,9 +82,10 @@ class IrisBackend(CommBackend):
             else _DEFAULT_ALL_REDUCE_MAX_BYTES
         )
         self._max_numel = (
-            min(producer_direct_max_bytes, all_reduce_max_bytes)
-            // torch.bfloat16.itemsize
-        )
+            all_reduce_max_bytes
+            if current_platform().is_cdna5
+            else min(producer_direct_max_bytes, all_reduce_max_bytes)
+        ) // torch.bfloat16.itemsize
 
     @property
     def producer_direct_max_bytes(self) -> int:
