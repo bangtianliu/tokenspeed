@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.sampling import vocab_shard_topk, vocab_topk_merge
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (
     _vocab_shard_topk_kernel,
     _vocab_topk_merge_kernel,
+    merge_group_chunks,
 )
 from utils import assert_no_triton_compile
 
@@ -136,6 +137,15 @@ def test_shard_topk_splits_a_shard_wider_than_one_program(
         halo_out=None,
     )
     assert torch.equal(out, expected)
+
+
+def test_merge_groups_chunks_only_past_one_merge() -> None:
+    # A TP4 shard (25 chunks): top-128 merges groups of 5 chunks first, top-64
+    # (1600 candidates) in one level; a prime chunk count has no groups.
+    assert merge_group_chunks(25, 128) == 5
+    assert merge_group_chunks(25, 64) == 25
+    assert merge_group_chunks(23, 128) == 23
+    assert merge_group_chunks(1, 128) == 1
 
 
 def test_shard_topk_handles_a_shard_narrower_than_its_block(device: str) -> None:

@@ -311,15 +311,54 @@ def triton_vocab_shard_topk(
         VALUES=values_out is not None,
         num_warps=4,
     )
-    if chunks > 1:
-        # Chunk-major slots keep the lowest column first among equal values.
+    if chunks == 1:
+        return
+    group = merge_group_chunks(chunks, k)
+    if group < chunks:
+        # Each group of chunks first keeps its best k: the best k of the row
+        # are among them, and group-major, chunk-major slots keep the lowest
+        # column first among equal values.
+        groups = chunks // group
+        merged = out.new_empty((rows * groups, 2 * k))
         _launch_merge(
-            picks.view(rows, chunks, 2 * k).transpose(0, 1),
+            picks.view(rows * groups, group, 2 * k).transpose(0, 1),
             k,
             None,
-            out[:, k:],
-            out[:, :k],
+            merged[:, k:],
+            merged[:, :k],
         )
+        picks, chunks = merged, groups
+    # Chunk-major slots keep the lowest column first among equal values.
+    _launch_merge(
+        picks.view(rows, chunks, 2 * k).transpose(0, 1),
+        k,
+        None,
+        out[:, k:],
+        out[:, :k],
+    )
+
+
+# A row's merge sorts all of its candidates in one program. Past this many,
+# groups of chunks merge first, one program per row and group, then one per
+# row merges the groups: k 128 over 25 chunks (a TP4 shard of a 202048-token
+# vocabulary), MI455X, 8-64 rows: 18.8 us in one level, 10.8-11.3 in two
+# (groups of 5). k 64 over the same chunks (1600 candidates) merges in 7.3 us
+# in one level.
+_ONE_LEVEL_MAX_CANDIDATES = 2048
+_GROUP_MAX_CANDIDATES = 1024
+
+
+def merge_group_chunks(chunks: int, k: int) -> int:
+    """Chunks per first-level merge group: the most that divide ``chunks``
+    and hold at most ``_GROUP_MAX_CANDIDATES`` candidates, or ``chunks`` (one
+    level) when the row's candidates fit one merge or no such divisor
+    exists."""
+    if chunks * k <= _ONE_LEVEL_MAX_CANDIDATES:
+        return chunks
+    for group in range(chunks - 1, 1, -1):
+        if chunks % group == 0 and group * k <= _GROUP_MAX_CANDIDATES:
+            return group
+    return chunks
 
 
 @triton.jit(do_not_specialize=["softcap"])
