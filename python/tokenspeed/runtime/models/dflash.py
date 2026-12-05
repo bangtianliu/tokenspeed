@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
+    all_reduce_out_of_place,
     prepare_all_reduce_fusion,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping, MappingBase
@@ -96,6 +97,11 @@ def _draft_rope_cache_positions(
     # Raw draft positions can extend past the last admitted token.
     positions = spec_rope_positions(context, verify_width)
     return positions if positions != native_rows else None
+
+
+# Context rows that gather fc's columns through the zeroed workspace: the 64
+# verify rows of eight requests at eight draft tokens.
+_FC_GATHER_ROWS = 64
 
 
 class DFlashAttention(nn.Module):
@@ -508,6 +514,26 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             tp_group=mapping.attn.tp_group,
         )
         self.hidden_norm = RMSNorm(int(config.hidden_size), eps=eps)
+        # gfx1250: up to _FC_GATHER_ROWS rows gather fc's columns as an Iris
+        # all-reduce of a zeroed [rows, hidden] workspace holding this rank's
+        # columns, which sums to the gathered rows exactly. RCCL's column
+        # gather took ~58 us inside Muse Spark's TP4 decode graphs (plus two
+        # transposing copies). The reduction writes new storage, so the
+        # workspace keeps its zeros outside this rank's columns.
+        # A buffer, so it moves with the module (and keeps BF16 under .to()).
+        self.register_buffer(
+            "_fc_gather_workspace",
+            (
+                torch.zeros(
+                    (_FC_GATHER_ROWS, int(config.hidden_size)),
+                    dtype=torch.bfloat16,
+                    device=self.fc.weight.device,
+                )
+                if self.fc.tp_size > 1 and current_platform().is_cdna5
+                else None
+            ),
+            persistent=False,
+        )
         # Name the DFlash drafter reads off the draft model.
         self.block_size = read_checkpoint_block_size(config)
         self._residual_buffer: torch.Tensor | None = None
@@ -546,9 +572,20 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             The ``[num_tokens, hidden]`` context rows.
         """
         columns = self.fc(target_hidden)[0]
-        # Every rank holds the same rows, so skipping an empty gather is
-        # uniform across the group.
-        if self.fc.tp_size > 1 and columns.shape[0] > 0:
+        rows = columns.shape[0]
+        workspace = self._fc_gather_workspace
+        # Every rank holds the same rows, so skipping an empty gather, and the
+        # choice of gather, are uniform across the group.
+        if (
+            workspace is not None
+            and 0 < rows <= workspace.shape[0]
+            and columns.dtype == workspace.dtype
+        ):
+            width = columns.shape[1]
+            rank = self.fc.tp_rank
+            workspace[:rows, rank * width : (rank + 1) * width].copy_(columns)
+            columns = all_reduce_out_of_place(workspace[:rows], self.fc.tp_group)
+        elif self.fc.tp_size > 1 and rows > 0:
             columns = all_gather(columns, self.fc.tp_group, dim=-1)
         return self.hidden_norm(columns)
 

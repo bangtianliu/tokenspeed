@@ -318,6 +318,25 @@ def _check_projection(rank, world_size, port):
     )
     assert model.fc.weight.shape == (hidden // world_size, TAPS * hidden)
 
+    # gfx1250 gathers up to 64 rows' columns through a zeroed workspace and an
+    # Iris all-reduce, more rows through the column all-gather: both return
+    # the gathered columns bit for bit, and the workspace keeps its zeros
+    # outside this rank's columns.
+    for rows in (ROWS, 64, 80):
+        block = torch.randn(rows, TAPS * hidden, device=device).bfloat16()
+        local = model.fc(block)[0]
+        shards = [torch.empty_like(local) for _ in range(world_size)]
+        dist.all_gather(shards, local)
+        expected = model.hidden_norm(torch.cat(shards, dim=-1))
+        assert torch.equal(model.project_target_hidden(block), expected), rows
+    workspace = model._fc_gather_workspace
+    if workspace is not None:
+        width = hidden // world_size
+        outside = torch.cat(
+            (workspace[:, : rank * width], workspace[:, (rank + 1) * width :]), dim=1
+        )
+        assert not outside.any()
+
     # The projection: one GEMM over the concatenated taps on this rank's
     # output columns, then the column gather and the norm.
     concatenated = torch.cat(taps, dim=-1).bfloat16()
@@ -327,7 +346,6 @@ def _check_projection(rank, world_size, port):
     # kernel, which can round an output 1 BF16 step differently; the norm
     # passes that on as 1 step (measured on MI355X at TP 1/4/8).
     assert _bf16_steps_apart(projected, reference).max() <= 1
-
     # The capture sink: each tap copied as it lands, one projection and
     # write at the last tap, all on the current stream.
     spec_num_tokens = 4
