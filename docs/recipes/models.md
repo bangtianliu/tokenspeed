@@ -157,6 +157,7 @@ ts serve \
     --cudagraph-capture-sizes 1 2 3 4 5 6 8 \
     --max-cudagraph-capture-size 8 \
     --prefill-graph-max-tokens 1024 \
+    --enable-mixed-batch \
     --gpu-memory-utilization 0.85 \
     --sampling-backend triton \
     --disable-kvstore \
@@ -181,7 +182,11 @@ The two `DEBUG_HIP_*` variables change how HIP replays graphs (graph-owned
 hardware queues, kernels submitted without batching): 1-3% more decode tokens
 per second per request at 1-8 requests on MI455X.
 Prefill graphs (`--prefill-graph-max-tokens 1024`) keep short prompts'
-collectives on the fused Iris kernels rather than RCCL.
+collectives on the fused Iris kernels rather than RCCL, and
+`--enable-mixed-batch` runs the decode rows in the round that carries a new
+prompt's prefill instead of stalling them behind it (GSM8K, 4 / 8 requests:
+491.6 / 396.4 -> 496.6 / 405.1 decode tokens per second per request on
+MI455X).
 
 The FP8 KV cache uses unit scales: a per-tensor scaled FP8 cache has no gfx1250
 kernel yet. Drop the five `--speculative-*` flags and
