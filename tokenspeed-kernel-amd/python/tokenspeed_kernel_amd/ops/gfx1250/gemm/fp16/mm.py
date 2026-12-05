@@ -2031,9 +2031,10 @@ def _mm_a16w16_tiles(
 # (8 rows each) on dense projections, past the 64-row decode kernel.
 _DECODE_TILES_MIN_M = 65
 _DECODE_TILES_MAX_M = 320
-# Widest output past 128 rows: 16384 outputs ran 1.4x slower than hipBLASLt.
+# Widest output the 64-row tiles take: past 128 rows 16384 outputs ran 1.4x
+# slower than hipBLASLt.
 _DECODE_TILES_WIDE_MAX_N = 8192
-# Shortest K at which up to 128 rows take the split 128 x 64 tiles.
+# Shortest K at which up to 128 rows of a wider output take split 128 x 64 tiles.
 _DECODE_TILES_SPLIT_MIN_K = 4096
 
 
@@ -2043,27 +2044,26 @@ def _mm_a16w16_decode_tiles(
     """Return dense tiles for 65 to 320 rows, or None outside them.
 
     One wave of programs on the CUs, each with four warps in a 2x2 grid of
-    WMMA tiles. Up to 128 rows, a 128 x 64 tile splits K as deeply as the
-    CUs allow, so each program reads only its K slice of the activations;
-    with K below 4096 the split's reduction costs more than it saves, and
-    ``_mm_a16w16_tiles`` keeps the batch. Past 128 rows, 64-row tiles with
-    256-wide K steps cover the batch, widening to 128 columns, then 128 rows,
-    while they overfill the CUs (up to 8192 outputs); K splits only into
-    whole CU waves, and tiles that still overfill them are left to
-    ``_mm_a16w16_tiles``. In
-    cold-weight HIP-graph replays of Muse Spark's projections (256 to 8192
-    outputs, K 1024 to 8192) this ran 1.1x to 2.3x faster than
-    ``_mm_a16w16_tiles`` where it applies.
+    WMMA tiles. 64-row tiles with 256-wide K steps cover the batch, widening
+    to 128 columns, then 128 rows, while they overfill the CUs (up to 8192
+    outputs); K splits only into whole CU waves, and tiles that still
+    overfill them are left to ``_mm_a16w16_tiles``. In cold-weight HIP-graph
+    replays of Muse Spark's projections (256 to 8192 outputs, K 1024 to 8192)
+    this ran 1.1x to 2.3x faster than ``_mm_a16w16_tiles`` where it applies.
+    Up to 128 rows it also beat 128 x 64 tiles split K as deeply as the CUs
+    allow, which read each activation slice once but twice the weight tiles
+    per program: MI455X, us at 128 rows, 4608 x 8192 21.0 -> 15.8, 8192 x
+    4096 15.2 -> 10.3, 8192 x 2048 7.9 -> 5.7, 2048 x 8192 11.0 -> 8.7,
+    1024 x 8192 8.6 -> 6.5. Outputs wider than 8192 keep those split tiles up
+    to 128 rows (with K from 4096) and are not tiled here past them.
     """
     if not _DECODE_TILES_MIN_M <= m <= _DECODE_TILES_MAX_M:
         return None
-    if m <= 128:
-        if k < _DECODE_TILES_SPLIT_MIN_K:
+    if n > _DECODE_TILES_WIDE_MAX_N:
+        if m > 128 or k < _DECODE_TILES_SPLIT_MIN_K:
             return None
         block_m, block_n, block_k = 128, 64, 128
     else:
-        if n > _DECODE_TILES_WIDE_MAX_N:
-            return None
         block_m, block_n = 64, 64
         if triton.cdiv(m, block_m) * triton.cdiv(n, block_n) > _NUM_CUS:
             block_n = 128

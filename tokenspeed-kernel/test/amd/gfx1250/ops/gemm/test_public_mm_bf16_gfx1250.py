@@ -168,17 +168,27 @@ def test_decode_tiles_match_reference(m, n, k, out_dtype) -> None:
         )
 
 
-def test_decode_tiles_leave_short_k_and_wide_outputs_to_the_general_tiles() -> None:
+def test_decode_tiles_cover_the_batch_with_64_row_tiles() -> None:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         _mm_a16w16_decode_tiles,
     )
 
-    # Up to 128 rows a K below 4096 is not split; past 128 rows, outputs wider
-    # than 8192 and grids past the CUs are not tiled here.
-    assert _mm_a16w16_decode_tiles(104, 8192, 2048) is None
+    def tiles(m, n, k):
+        block_m, block_n, _, _, _, split_k = _mm_a16w16_decode_tiles(m, n, k)
+        return block_m, block_n, split_k
+
+    # 64 x 64 tiles, split K only into whole CU waves (256 CUs).
+    assert tiles(104, 1024, 8192) == (64, 64, 8)
+    assert tiles(128, 2304, 8192) == (64, 64, 2)
+    assert tiles(128, 8192, 2048) == (64, 64, 1)
+    assert tiles(96, 4096, 8192) == (64, 64, 2)
+    # Overfilling 64 x 64 tiles widen to 128 columns, then 128 rows.
+    assert tiles(256, 4608, 8192) == (64, 128, 1)
+    assert tiles(320, 8192, 4096) == (128, 128, 1)
+    # Wider outputs keep split 128 x 64 tiles up to 128 rows, from K 4096.
+    assert tiles(104, 12288, 8192) == (128, 64, 1)
+    assert _mm_a16w16_decode_tiles(104, 12288, 2048) is None
     assert _mm_a16w16_decode_tiles(160, 16384, 8192) is None
+    # Outside 65 to 320 rows.
     assert _mm_a16w16_decode_tiles(64, 1024, 8192) is None
     assert _mm_a16w16_decode_tiles(321, 1024, 8192) is None
-    block_m, block_n, _, _, _, split_k = _mm_a16w16_decode_tiles(104, 1024, 8192)
-    # One wave: 16 column tiles split K 16 ways.
-    assert (block_m, block_n, split_k) == (128, 64, 16)
