@@ -23,6 +23,8 @@ routed RMSNorm and top-k sum, one launch per MoE layer."""
 
 from __future__ import annotations
 
+import itertools
+
 import torch
 from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes
@@ -43,6 +45,28 @@ MUSE_ROUTE_SCATTER_TOPK = 8
 MUSE_ROUTE_SCATTER_MAX_ROWS = 256
 # Sixteen waves keep a row's eight routes from four ranks in registers.
 _WAVES = 16
+# Sender workgroups per row, most first; each divides the eight routes.
+_SENDER_CHOICES = (8, 4, 2, 1)
+# Dispatch waves of workgroups (one per CU) a launch spreads its senders over.
+_SENDER_WAVES = 2
+
+
+def route_scatter_senders(rows: int, compute_units: int) -> int:
+    """Sender workgroups per row for a launch of ``rows`` rows.
+
+    The most senders whose ``rows * (senders + 1)`` workgroups fit two
+    dispatch waves. More short senders hide the remote-store latency of a
+    small batch; past two waves their dispatch costs more than they save.
+    MI455X TP4 (256 CUs), graph replay, 8 / 4 / 2 / 1 senders: 32 rows
+    14.9 / 15.9 / 20.7 / 29.9 us, 64 rows 19.0 / 16.8 / 21.2 / 31.0,
+    128 rows 28.3 / 24.9 / 22.3 / 32.0, 256 rows 57.3 / 51.2 / 43.0 / 33.1.
+    """
+    for senders in _SENDER_CHOICES:
+        if rows * (senders + 1) <= _SENDER_WAVES * compute_units:
+            return senders
+    return _SENDER_CHOICES[-1]
+
+
 # A BF16 pair whose halves are both negative zero: an empty mailbox word.
 _EMPTY = gl.constexpr(0x80008000)
 
@@ -322,20 +346,27 @@ def iris_fused_lamport_route_scatter_muse_moetail(
     NUM_WARPS: gl.constexpr,
     WARP_SIZE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    SENDERS: gl.constexpr,
 ):
     """Reduce expert-TP partial routes on each row's owner, normalize and sum
     them there, and hand every rank the BF16 sums.
 
-    Grid (rows, TOPK + 1). Row ``r``'s owner is rank ``r % WORLD_SIZE``.
-    Workgroup ``(r, s < TOPK)`` pushes this rank's partial route ``s`` of row
-    ``r``, read through ``route_map`` (-1: zeros), into the owner's route
-    mailbox; without a map (``HAS_MAP`` off) route ``s`` of row ``r`` is
-    routes row ``r * TOPK + s``. The last workgroup of a row, on the owner, waits for the peers'
-    routes, sums each in FP32 rank order, rounds to BF16, applies the routed
-    RMSNorm and route weight, sums the routes in FP32 and pushes the
-    BF16 row to every peer; on the other ranks it waits for that row. Waiting
-    workgroups are the last role so that every sender dispatches first.
-    ``epochs`` holds one stage of three per workgroup.
+    Grid (rows, SENDERS + 1). Row ``r``'s owner is rank ``r % WORLD_SIZE``.
+    Workgroup ``(r, j < SENDERS)`` pushes this rank's partial routes ``s`` of
+    row ``r`` with ``s // (TOPK // SENDERS) == j``, read through ``route_map``
+    (-1: zeros), into the owner's route mailbox; without a map (``HAS_MAP``
+    off) route ``s`` of row ``r`` is routes row ``r * TOPK + s``. The last
+    workgroup of a row, on the owner, waits for the peers' routes, sums each
+    in FP32 rank order, rounds to BF16, applies the routed RMSNorm and route
+    weight, sums the routes in FP32 and pushes the BF16 row to every peer; on
+    the other ranks it waits for that row. Waiting workgroups are the last
+    role so that every sender dispatches first.
+
+    ``epochs`` holds one stage of three per row, which every workgroup of
+    the row reads and only the waiting one advances: on the owner the
+    senders send nothing, and elsewhere the row's sum arrives only after the
+    owner received this rank's routes, which its senders pushed after
+    reading the stage. Launches may therefore use any ``SENDERS``.
     """
     gl.static_assert(WORLD_SIZE == 4 or WORLD_SIZE == 8)
     gl.static_assert(WIDTH % 2 == 0)
@@ -348,7 +379,7 @@ def iris_fused_lamport_route_scatter_muse_moetail(
     )
     row = gl.program_id(0)
     role = gl.program_id(1)
-    epoch = epochs + row * (TOPK + 1) + role
+    epoch = epochs + row
     stage = (gl.load(epoch).to(gl.uint32) % 3).to(gl.int32)
     owner = row % WORLD_SIZE
     routes_words = routes.to(gl.pointer_type(gl.uint32), bitcast=True)
@@ -356,27 +387,28 @@ def iris_fused_lamport_route_scatter_muse_moetail(
     route_words_box = route_box.to(gl.pointer_type(gl.uint32), bitcast=True)
     sum_words_box = sum_box.to(gl.pointer_type(gl.uint32), bitcast=True)
     output_words = output.to(gl.pointer_type(gl.uint32), bitcast=True)
-    if role < TOPK:
+    if role < SENDERS:
         if owner != RANK:
-            _route_scatter_send(
-                routes_words,
-                route_map,
-                route_words_box,
-                heaps,
-                half_stride,
-                row,
-                role,
-                owner,
-                stage,
-                RANK,
-                WORLD_SIZE,
-                PAIRS,
-                TOPK,
-                BOX_ROWS,
-                HAS_MAP,
-                layout,
-                PEER_SIGNAL_STORE_CACHE,
-            )
+            for k in gl.static_range(TOPK // SENDERS):
+                _route_scatter_send(
+                    routes_words,
+                    route_map,
+                    route_words_box,
+                    heaps,
+                    half_stride,
+                    row,
+                    role * (TOPK // SENDERS) + k,
+                    owner,
+                    stage,
+                    RANK,
+                    WORLD_SIZE,
+                    PAIRS,
+                    TOPK,
+                    BOX_ROWS,
+                    HAS_MAP,
+                    layout,
+                    PEER_SIGNAL_STORE_CACHE,
+                )
     elif owner == RANK:
         _route_scatter_own(
             routes_words,
@@ -419,9 +451,10 @@ def iris_fused_lamport_route_scatter_muse_moetail(
             WARP_SIZE,
             layout,
         )
-    # Every wave has used its stage before the barrier.
-    gl.barrier()
-    gl.store(epoch, (stage + 1) % 3)
+    if role == SENDERS:
+        # Every wave has used its stage before the barrier.
+        gl.barrier()
+        gl.store(epoch, (stage + 1) % 3)
 
 
 class MuseLamportRouteScatter:
@@ -480,12 +513,11 @@ class MuseLamportRouteScatter:
         self.sum_box = peers.ctx.empty(sum_shape, dtype=torch.bfloat16)
         for box in (self.route_box, self.sum_box):
             box.view(torch.int16).fill_(-32768)
-        # One stage counter per workgroup, advanced only by the kernel.
-        self.epochs = torch.zeros(
-            (max_rows, MUSE_ROUTE_SCATTER_TOPK + 1),
-            dtype=torch.int32,
-            device=peers.device,
-        )
+        self._compute_units = torch.cuda.get_device_properties(
+            peers.device
+        ).multi_processor_count
+        # One stage counter per row, advanced only by the kernel.
+        self.epochs = torch.zeros((max_rows,), dtype=torch.int32, device=peers.device)
 
     def can_run(
         self,
@@ -567,6 +599,7 @@ class MuseLamportRouteScatter:
             num_tokens,
             eps,
             weight_offset,
+            senders=route_scatter_senders(num_tokens, self._compute_units),
             compile_only=False,
         )
         return output
@@ -578,12 +611,18 @@ class MuseLamportRouteScatter:
         eps: float,
         weight_offset: float,
     ) -> None:
-        """Compile the mapped and token-order variants without running them, for ``routes`` of the serving storage kind, so a first
-        decode batch does not compile one while peers wait."""
+        """Compile the mapped and token-order variants of every sender count
+        a launch of up to ``max_rows`` rows takes, without running them, for
+        ``routes`` of the serving storage kind, so a first decode batch does
+        not compile one while peers wait."""
         device = self.peers.device
         topk = MUSE_ROUTE_SCATTER_TOPK
         maps = (None, torch.empty((topk,), dtype=torch.int32, device=device))
-        for route_map in maps:
+        sender_counts = {
+            route_scatter_senders(rows, self._compute_units)
+            for rows in range(1, self.max_rows + 1)
+        }
+        for route_map, senders in itertools.product(maps, sorted(sender_counts)):
             self._launch(
                 routes,
                 route_map,
@@ -595,6 +634,7 @@ class MuseLamportRouteScatter:
                 1,
                 eps,
                 weight_offset,
+                senders=senders,
                 compile_only=True,
             )
 
@@ -609,6 +649,7 @@ class MuseLamportRouteScatter:
         eps: float,
         weight_offset: float,
         *,
+        senders: int,
         compile_only: bool,
     ) -> None:
         kernel = iris_fused_lamport_route_scatter_muse_moetail
@@ -639,8 +680,9 @@ class MuseLamportRouteScatter:
             WARP_SIZE=self._warp_size,
             PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
             num_warps=_WAVES,
+            SENDERS=senders,
         )
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
-            kernel[(num_tokens, MUSE_ROUTE_SCATTER_TOPK + 1)](*args, **options)
+            kernel[(num_tokens, senders + 1)](*args, **options)

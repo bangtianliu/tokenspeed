@@ -157,10 +157,15 @@ def _worker(rank, world_size, port, errors):
             )
 
         # Eager: fewer rows than ranks, uneven owners, the row limit, padded
-        # expert rows, map-less routes, and enough calls per row to wrap the
-        # three-stage rotation.
+        # expert rows, map-less routes, enough calls per row to wrap the
+        # three-stage rotation, and every sender count (on 256 CUs: 8 to 56
+        # rows, 4 to 102, 2 to 170, 1 to 256) with its first and last row
+        # counts, interleaved, so rows' stages advance under several counts.
         call = 0
-        for rows in (1, 2, 5, 8, 1, 64, 3, 1, 16, 16, 33):
+        for rows in (
+            *(1, 2, 5, 8, 1, 64, 3, 1, 16, 16, 33),
+            *(56, 57, 102, 103, 170, 171, 256, 1, 64, 128, 256, 57, 171, 3),
+        ):
             padded = WIDTH + 128 if call % 3 == 1 else WIDTH
             actual = run(rows, call, padded, mapped=call % 2 == 0)
             _check(actual, _reference(rows, call, world_size, norm, device, padded))
@@ -173,7 +178,7 @@ def _worker(rank, world_size, port, errors):
 
         # Graph replay with fresh data each time; one rank lags so peers
         # wait in the mailboxes.
-        rows_sequence = (8, 1, 16)
+        rows_sequence = (8, 1, 16, 128, 256, 40)
         inputs = []
         for index, rows in enumerate(rows_sequence):
             routes, route_map, weights = _problem(rows, index, rank, device, WIDTH)
@@ -205,7 +210,7 @@ def _worker(rank, world_size, port, errors):
 
         # Rows reach the kernel only through the grid.
         with assert_no_triton_compile(iris_fused_lamport_route_scatter_muse_moetail):
-            for rows in (3, 7, 40):
+            for rows in (3, 7, 40, 60, 120, 200):
                 actual = run(rows, call, WIDTH, mapped=True)
                 _check(actual, _reference(rows, call, world_size, norm, device, WIDTH))
                 call += 1
@@ -215,6 +220,17 @@ def _worker(rank, world_size, port, errors):
         errors[rank] = traceback.format_exc()
     finally:
         dist.destroy_process_group()
+
+
+def test_route_scatter_senders_fill_two_dispatch_waves():
+    """Each launch keeps rows * (senders + 1) workgroups within twice the CUs,
+    with the most senders that allow it."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.route_scatter import (
+        route_scatter_senders,
+    )
+
+    rows = (1, 56, 57, 102, 103, 170, 171, 256)
+    assert [route_scatter_senders(r, 256) for r in rows] == [8, 8, 4, 4, 2, 2, 1, 1]
 
 
 @pytest.mark.parametrize("world_size", [4])
