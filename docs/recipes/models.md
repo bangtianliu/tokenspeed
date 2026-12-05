@@ -138,7 +138,9 @@ dimension. The launch below adds the DFlash2 draft and an FP8 KV cache, as on
 MI355X:
 
 ```bash
-NCCL_GRAPH_REGISTER=0 ts serve \
+NCCL_GRAPH_REGISTER=0 \
+DEBUG_HIP_FORCE_GRAPH_QUEUES=1 DEBUG_HIP_GRAPH_BATCH_SIZE=1 \
+ts serve \
     --model amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
     --served-model-name muse-spark \
     --tp 4 \
@@ -154,7 +156,7 @@ NCCL_GRAPH_REGISTER=0 ts serve \
     --chunked-prefill-size 8192 \
     --cudagraph-capture-sizes 1 2 3 4 5 6 8 \
     --max-cudagraph-capture-size 8 \
-    --disable-prefill-graph \
+    --prefill-graph-max-tokens 1024 \
     --gpu-memory-utilization 0.85 \
     --sampling-backend triton \
     --disable-kvstore \
@@ -174,6 +176,12 @@ NCCL_GRAPH_REGISTER=0 ts serve \
 user-buffer registration fails while capturing the all-gather of the
 vocabulary-sharded logits (`hipErrorInvalidValue` during startup). TokenSpeed
 does not set it itself.
+
+The two `DEBUG_HIP_*` variables change how HIP replays graphs (graph-owned
+hardware queues, kernels submitted without batching): 1-3% more decode tokens
+per second per request at 1-8 requests on MI455X.
+Prefill graphs (`--prefill-graph-max-tokens 1024`) keep short prompts'
+collectives on the fused Iris kernels rather than RCCL.
 
 The FP8 KV cache uses unit scales: a per-tensor scaled FP8 cache has no gfx1250
 kernel yet. Drop the five `--speculative-*` flags and
