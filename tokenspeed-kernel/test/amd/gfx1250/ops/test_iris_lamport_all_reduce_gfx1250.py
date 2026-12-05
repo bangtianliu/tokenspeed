@@ -81,7 +81,7 @@ def _worker(rank, world_size, port, errors):
         state = create_iris_state(
             group=dist.group.WORLD,
             rank_in_group=rank,
-            staged_max_numel=128 * HIDDEN,
+            staged_max_numel=300 * HIDDEN,
             producer_direct_max_numel=0,
             dtype=torch.bfloat16,
             heap_size=None,
@@ -99,18 +99,18 @@ def _worker(rank, world_size, port, errors):
         # Eager: grids that grow and shrink between calls, a partial tile,
         # and enough calls per tile to wrap the stage rotation several times.
         call = 0
-        for rows in (1, 8, 64, 3, 64, 1, 17, 8, 8, 8, 2, 64, 1):
+        for rows in (1, 8, 64, 3, 256, 1, 129, 8, 8, 8, 2, 200, 1):
             local = _payload(rows, call, rank, device)
             check(iris_all_reduce(state, local, safe=True), rows, call)
             call += 1
         # Past the mailbox's capacity the staged pull serves the payload.
-        local = _payload(100, call, rank, device)
-        check(iris_all_reduce(state, local, safe=True), 100, call)
+        local = _payload(300, call, rank, device)
+        check(iris_all_reduce(state, local, safe=True), 300, call)
         call += 1
 
         # Out of place, through the Lamport mailbox and past it: the sum lands
         # in new storage and the input keeps its values.
-        for rows in (1, 8, 100):
+        for rows in (1, 200, 300):
             local = _payload(rows, call, rank, device)
             before = local.clone()
             out = iris_all_reduce_out_of_place(state, local)
@@ -121,7 +121,7 @@ def _worker(rank, world_size, port, errors):
 
         # Graph replay with fresh data each time, two sizes interleaved.
         small = torch.empty(8, HIDDEN, dtype=torch.bfloat16, device=device)
-        large = torch.empty(40, HIDDEN, dtype=torch.bfloat16, device=device)
+        large = torch.empty(200, HIDDEN, dtype=torch.bfloat16, device=device)
         torch.cuda.synchronize()
         dist.barrier()
         graph = torch.cuda.CUDAGraph()
@@ -131,7 +131,7 @@ def _worker(rank, world_size, port, errors):
             iris_all_reduce(state, small, safe=False)
         for replay in range(5):
             small.copy_(_payload(8, call, rank, device))
-            large.copy_(_payload(40, call + 1, rank, device))
+            large.copy_(_payload(200, call + 1, rank, device))
             torch.cuda.synchronize()
             dist.barrier()
             graph.replay()
@@ -142,7 +142,7 @@ def _worker(rank, world_size, port, errors):
             torch.testing.assert_close(
                 small, (once * world_size).to(torch.bfloat16), atol=0, rtol=0
             )
-            check(large, 40, call + 1)
+            check(large, 200, call + 1)
             call += 2
         torch.cuda.synchronize()
         dist.barrier()
