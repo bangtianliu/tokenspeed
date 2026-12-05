@@ -133,6 +133,47 @@ def _validate(
 
 
 @triton.jit
+def _expert_tiles(
+    expert_counts_ptr,
+    num_experts,
+    num_n_tiles,
+    BLOCK_M: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
+):
+    """Each local expert's route count and output tile count."""
+    experts = tl.arange(0, EXPERT_BLOCK)
+    counts = tl.load(expert_counts_ptr + experts, mask=experts < num_experts, other=0)
+    return counts, tl.cdiv(counts, BLOCK_M) * num_n_tiles
+
+
+@triton.jit
+def _tile_expert(
+    tile_idx,
+    expert_counts_ptr,
+    num_experts,
+    num_n_tiles,
+    BLOCK_M: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
+):
+    """The expert owning global tile ``tile_idx``, its first tile and its
+    route count. Experts own consecutive tiles in expert order.
+
+    The counts are searched as one vector rather than walked expert by
+    expert, which cost a dependent load per expert in every program; they
+    are reloaded per tile so they stay out of registers across the K loop.
+    """
+    counts, expert_tiles = _expert_tiles(
+        expert_counts_ptr, num_experts, num_n_tiles, BLOCK_M, EXPERT_BLOCK
+    )
+    tile_ends = tl.cumsum(expert_tiles, axis=0)
+    expert_id = tl.sum((tile_ends <= tile_idx).to(tl.int32), axis=0)
+    experts = tl.arange(0, EXPERT_BLOCK)
+    problem_start = tl.sum(tl.where(experts < expert_id, expert_tiles, 0), axis=0)
+    group_m = tl.sum(tl.where(experts == expert_id, counts, 0), axis=0)
+    return expert_id, problem_start, group_m
+
+
+@triton.jit
 def _stage1_kernel(
     x_ptr,
     w13_ptr,
@@ -152,81 +193,78 @@ def _stage1_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
 ):
     route_count = num_tokens * top_k
+    num_n_tiles = tl.cdiv(intermediate_size, BLOCK_N)
+    _, expert_tiles = _expert_tiles(
+        expert_counts_ptr, num_experts, num_n_tiles, BLOCK_M, EXPERT_BLOCK
+    )
+    num_tiles = tl.sum(expert_tiles, axis=0)
     tile_idx = tl.program_id(0)
-    problem_start = 0
+    while tile_idx < num_tiles:
+        expert_id, problem_start, group_m = _tile_expert(
+            tile_idx, expert_counts_ptr, num_experts, num_n_tiles, BLOCK_M, EXPERT_BLOCK
+        )
+        tile_in_problem = tile_idx - problem_start
+        tile_m = tile_in_problem // num_n_tiles
+        tile_n = tile_in_problem % num_n_tiles
+        local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = local_rows < group_m
+        route_ids = tl.load(
+            expert_route_ids_ptr + expert_id * route_count + local_rows,
+            mask=row_mask,
+            other=-1,
+        ).to(tl.int32)
+        token_ids = tl.where(row_mask, route_ids // top_k, 0).to(tl.int32)
+        n_offset = tile_n * BLOCK_N
+        gate_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        up_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    for expert_id in range(num_experts):
-        group_m = tl.load(expert_counts_ptr + expert_id)
-        num_m_tiles = tl.cdiv(group_m, BLOCK_M)
-        num_n_tiles = tl.cdiv(intermediate_size, BLOCK_N)
-        problem_tiles = num_m_tiles * num_n_tiles
-
-        while tile_idx >= problem_start and tile_idx < problem_start + problem_tiles:
-            tile_in_problem = tile_idx - problem_start
-            tile_m = tile_in_problem // num_n_tiles
-            tile_n = tile_in_problem % num_n_tiles
-            local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
-            row_mask = local_rows < group_m
-            route_ids = tl.load(
-                expert_route_ids_ptr + expert_id * route_count + local_rows,
-                mask=row_mask,
-                other=-1,
-            ).to(tl.int32)
-            token_ids = tl.where(row_mask, route_ids // top_k, 0).to(tl.int32)
-            n_offset = tile_n * BLOCK_N
-            gate_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-            up_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-
-            for k_offset in range(0, hidden_size, BLOCK_K):
-                x = tl.load(
-                    x_ptr
-                    + token_ids[:, None] * hidden_size
-                    + k_offset
-                    + tl.arange(0, BLOCK_K)[None, :],
-                    mask=row_mask[:, None],
-                    other=0.0,
-                )
-                # Advance the base in int64: one expert's w13 stride passes 2^31.
-                w13_expert = w13_ptr + expert_id.to(tl.int64) * (
-                    2 * intermediate_size * hidden_size
-                )
-                weight_offsets = (
-                    (n_offset + tl.arange(0, BLOCK_N))[:, None] * hidden_size
-                    + k_offset
-                    + tl.arange(0, BLOCK_K)[None, :]
-                )
-                gate = tl.load(w13_expert + weight_offsets)
-                up = tl.load(
-                    w13_expert + weight_offsets + intermediate_size * hidden_size
-                )
-                gate_acc += tl.dot(x, gate.T)
-                up_acc += tl.dot(x, up.T)
-
-            if ACTIVATION == "situ":
-                gate = gate_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
-                up = up_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
-                gate = situ_beta * libdevice.tanh(gate / situ_beta) * tl.sigmoid(gate)
-                if HAS_LINEAR_BETA:
-                    up = situ_linear_beta * libdevice.tanh(up / situ_linear_beta)
-                activated = (gate * up).to(inter_ptr.dtype.element_ty)
-            else:
-                if ROUND_GEMM_OUTPUTS:
-                    gate_acc = gate_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
-                    up_acc = up_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
-                activated = (gate_acc * tl.sigmoid(gate_acc) * up_acc).to(
-                    inter_ptr.dtype.element_ty
-                )
-            inter_offsets = (
-                route_ids[:, None] * intermediate_size
-                + n_offset
-                + tl.arange(0, BLOCK_N)[None, :]
+        for k_offset in range(0, hidden_size, BLOCK_K):
+            x = tl.load(
+                x_ptr
+                + token_ids[:, None] * hidden_size
+                + k_offset
+                + tl.arange(0, BLOCK_K)[None, :],
+                mask=row_mask[:, None],
+                other=0.0,
             )
-            tl.store(inter_ptr + inter_offsets, activated, mask=row_mask[:, None])
-            tile_idx += tl.num_programs(0)
+            # Advance the base in int64: one expert's w13 stride passes 2^31.
+            w13_expert = w13_ptr + expert_id.to(tl.int64) * (
+                2 * intermediate_size * hidden_size
+            )
+            weight_offsets = (
+                (n_offset + tl.arange(0, BLOCK_N))[:, None] * hidden_size
+                + k_offset
+                + tl.arange(0, BLOCK_K)[None, :]
+            )
+            gate = tl.load(w13_expert + weight_offsets)
+            up = tl.load(w13_expert + weight_offsets + intermediate_size * hidden_size)
+            gate_acc += tl.dot(x, gate.T)
+            up_acc += tl.dot(x, up.T)
 
-        problem_start += problem_tiles
+        if ACTIVATION == "situ":
+            gate = gate_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
+            up = up_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
+            gate = situ_beta * libdevice.tanh(gate / situ_beta) * tl.sigmoid(gate)
+            if HAS_LINEAR_BETA:
+                up = situ_linear_beta * libdevice.tanh(up / situ_linear_beta)
+            activated = (gate * up).to(inter_ptr.dtype.element_ty)
+        else:
+            if ROUND_GEMM_OUTPUTS:
+                gate_acc = gate_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
+                up_acc = up_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
+            activated = (gate_acc * tl.sigmoid(gate_acc) * up_acc).to(
+                inter_ptr.dtype.element_ty
+            )
+        inter_offsets = (
+            route_ids[:, None] * intermediate_size
+            + n_offset
+            + tl.arange(0, BLOCK_N)[None, :]
+        )
+        tl.store(inter_ptr + inter_offsets, activated, mask=row_mask[:, None])
+        tile_idx += tl.num_programs(0)
 
 
 @triton.jit
@@ -244,64 +282,61 @@ def _stage2_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
 ):
     route_count = num_tokens * top_k
+    num_n_tiles = tl.cdiv(hidden_size, BLOCK_N)
+    _, expert_tiles = _expert_tiles(
+        expert_counts_ptr, num_experts, num_n_tiles, BLOCK_M, EXPERT_BLOCK
+    )
+    num_tiles = tl.sum(expert_tiles, axis=0)
     tile_idx = tl.program_id(0)
-    problem_start = 0
+    while tile_idx < num_tiles:
+        expert_id, problem_start, group_m = _tile_expert(
+            tile_idx, expert_counts_ptr, num_experts, num_n_tiles, BLOCK_M, EXPERT_BLOCK
+        )
+        tile_in_problem = tile_idx - problem_start
+        tile_m = tile_in_problem // num_n_tiles
+        tile_n = tile_in_problem % num_n_tiles
+        local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = local_rows < group_m
+        route_ids = tl.load(
+            expert_route_ids_ptr + expert_id * route_count + local_rows,
+            mask=row_mask,
+            other=-1,
+        ).to(tl.int32)
+        route_ids = tl.where(row_mask, route_ids, -1).to(tl.int32)
+        n_offset = tile_n * BLOCK_N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    for expert_id in range(num_experts):
-        group_m = tl.load(expert_counts_ptr + expert_id)
-        num_m_tiles = tl.cdiv(group_m, BLOCK_M)
-        num_n_tiles = tl.cdiv(hidden_size, BLOCK_N)
-        problem_tiles = num_m_tiles * num_n_tiles
-
-        while tile_idx >= problem_start and tile_idx < problem_start + problem_tiles:
-            tile_in_problem = tile_idx - problem_start
-            tile_m = tile_in_problem // num_n_tiles
-            tile_n = tile_in_problem % num_n_tiles
-            local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
-            row_mask = local_rows < group_m
-            route_ids = tl.load(
-                expert_route_ids_ptr + expert_id * route_count + local_rows,
-                mask=row_mask,
-                other=-1,
-            ).to(tl.int32)
-            route_ids = tl.where(row_mask, route_ids, -1).to(tl.int32)
-            n_offset = tile_n * BLOCK_N
-            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-
-            for k_offset in range(0, intermediate_size, BLOCK_K):
-                intermediate_offsets = (
-                    route_ids[:, None] * intermediate_size
-                    + k_offset
-                    + tl.arange(0, BLOCK_K)[None, :]
-                )
-                intermediate = tl.load(
-                    inter_ptr + intermediate_offsets,
-                    mask=row_mask[:, None],
-                    other=0.0,
-                )
-                # Advance the base in int64: one expert's w2 stride passes 2^31.
-                w2_expert = w2_ptr + expert_id.to(tl.int64) * (
-                    hidden_size * intermediate_size
-                )
-                weight_offsets = (
-                    (n_offset + tl.arange(0, BLOCK_N))[:, None] * intermediate_size
-                    + k_offset
-                    + tl.arange(0, BLOCK_K)[None, :]
-                )
-                weight = tl.load(w2_expert + weight_offsets)
-                acc += tl.dot(intermediate, weight.T)
-
-            output_offsets = (
-                route_ids[:, None] * hidden_size
-                + n_offset
-                + tl.arange(0, BLOCK_N)[None, :]
+        for k_offset in range(0, intermediate_size, BLOCK_K):
+            intermediate_offsets = (
+                route_ids[:, None] * intermediate_size
+                + k_offset
+                + tl.arange(0, BLOCK_K)[None, :]
             )
-            tl.store(route_output_ptr + output_offsets, acc, mask=row_mask[:, None])
-            tile_idx += tl.num_programs(0)
+            intermediate = tl.load(
+                inter_ptr + intermediate_offsets,
+                mask=row_mask[:, None],
+                other=0.0,
+            )
+            # Advance the base in int64: one expert's w2 stride passes 2^31.
+            w2_expert = w2_ptr + expert_id.to(tl.int64) * (
+                hidden_size * intermediate_size
+            )
+            weight_offsets = (
+                (n_offset + tl.arange(0, BLOCK_N))[:, None] * intermediate_size
+                + k_offset
+                + tl.arange(0, BLOCK_K)[None, :]
+            )
+            weight = tl.load(w2_expert + weight_offsets)
+            acc += tl.dot(intermediate, weight.T)
 
-        problem_start += problem_tiles
+        output_offsets = (
+            route_ids[:, None] * hidden_size + n_offset + tl.arange(0, BLOCK_N)[None, :]
+        )
+        tl.store(route_output_ptr + output_offsets, acc, mask=row_mask[:, None])
+        tile_idx += tl.num_programs(0)
 
 
 @dataclass(frozen=True)
@@ -482,6 +517,7 @@ def _route_outputs(
         BLOCK_M=stage1.block_m,
         BLOCK_N=stage1.block_n,
         BLOCK_K=stage1.block_k,
+        EXPERT_BLOCK=triton.next_power_of_2(num_experts),
         num_warps=stage1.num_warps,
         num_stages=stage1.num_stages,
         enable_fp_fusion=not round_intermediates,
@@ -500,6 +536,7 @@ def _route_outputs(
         BLOCK_M=stage2.block_m,
         BLOCK_N=stage2.block_n,
         BLOCK_K=stage2.block_k,
+        EXPERT_BLOCK=triton.next_power_of_2(num_experts),
         num_warps=stage2.num_warps,
         num_stages=stage2.num_stages,
     )
