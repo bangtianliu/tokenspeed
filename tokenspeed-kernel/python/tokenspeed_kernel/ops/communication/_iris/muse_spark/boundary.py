@@ -47,6 +47,8 @@ _SENDER_CHOICES = (8, 4, 2, 1)
 # From this many rows, staggering each sender's peer order spreads link load.
 MUSE_BOUNDARY_ROTATE_MIN_ROWS = 5
 _WAVES = 16
+# Dispatch waves a launch may span when no sender count fits one.
+_MULTI_WAVE_LIMIT = 3
 
 
 def boundary_senders(rows: int, compute_units: int) -> int:
@@ -58,10 +60,19 @@ def boundary_senders(rows: int, compute_units: int) -> int:
     27 rows but 16.5 us at 32; 4 senders take 8.6-8.9 us at 32-48 rows and 2
     senders 10.0-10.2 us at 56-64, against 11.8-14.1 us for an RCCL all-reduce
     plus the separate boundary.
+
+    When neither 8, 4 nor 2 senders fit one wave, the most within three waves:
+    a single sender per row pushes its whole row to every peer and is bound by
+    that one workgroup's latency. MI455X TP4, graph replay, 1 / 2 / 4 senders:
+    96 rows 23.9 / 18.9 / 17.3 us, 128 rows 25.1 / 21.2 / 15.5, 160 rows
+    29.3 / 21.1 / 22.3, 256 rows 33.1 / 19.9 / 27.3.
     """
-    for senders in _SENDER_CHOICES:
-        if rows * (senders + 1) <= compute_units:
-            return senders
+    # One sender per row is the last resort even where it fits one wave.
+    shared = _SENDER_CHOICES[:-1]
+    for limit in (compute_units, _MULTI_WAVE_LIMIT * compute_units):
+        for senders in shared:
+            if rows * (senders + 1) <= limit:
+                return senders
     return _SENDER_CHOICES[-1]
 
 
