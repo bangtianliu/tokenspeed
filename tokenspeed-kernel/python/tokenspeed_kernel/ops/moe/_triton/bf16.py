@@ -31,6 +31,11 @@ from tokenspeed_kernel.ops.moe._triton.common import (
     _validate_topk,
 )
 
+# CDNA5 token counts that take the 16-row decode tiles in _route_outputs;
+# fewer keep the generic tiles, more the 128 x 256 prefill tiles.
+_CDNA5_DECODE_MIN_TOKENS = 3
+_CDNA5_DECODE_MAX_TOKENS = 512
+
 
 def _check_route_tensors(
     x: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor, topk_ids: torch.Tensor
@@ -397,30 +402,34 @@ def _route_outputs(
         )
     elif (
         current_platform().is_cdna5
-        and 4 <= num_tokens <= 16
+        and _CDNA5_DECODE_MIN_TOKENS <= num_tokens <= _CDNA5_DECODE_MAX_TOKENS
         and intermediate_size % 128 == 0
         and hidden_size % 128 == 0
     ):
-        # MI455X decode, Muse Spark's BF16 expert layers at TP4 (256 experts,
-        # hidden 4096, intermediate 1024, top-8): wider column tiles and two
-        # to four programs a CU keep more weight in flight. Graph replay of
-        # both stages: 8 tokens 267 -> 174 us, 4 tokens 158 -> 123 us; at one
-        # or two tokens the generic tiles stay faster (92 against 107 us).
-        # Rows and K order are unchanged.
-        stage1 = _StageTiles(16, 128, 64, 3, 8, 2)
-        stage2 = _StageTiles(16, 128, 128, 2, 4, 4)
+        # MI455X decode and verify, Muse Spark's BF16 expert layers at TP4
+        # (256 experts, hidden 4096, intermediate 1024, top-8): 16-row tiles,
+        # since a batch this size routes only a few rows to each expert, with
+        # wider column tiles, four-stage pipelines and two to four programs a
+        # CU to keep more weight in flight. Graph replay of both stages,
+        # uniform routing, against the generic tiles below 17 tokens and the
+        # 128 x 256 tiles above: 3 tokens 152 -> 115 us, 8 tokens 270 -> 165,
+        # 17 tokens 408 -> 263, 64 tokens 738 -> 450, 512 tokens 819 -> 701;
+        # 640 tokens 851 against 829. At one or two tokens the generic tiles
+        # stay faster (94 against 103 us). Rows and K order are unchanged.
+        stage1 = _StageTiles(16, 128, 64, 4, 8, 2)
+        stage2 = _StageTiles(16, 128, 64, 4, 4, 4)
     elif (
         current_platform().is_cdna5
-        and num_tokens > 16
+        and num_tokens > _CDNA5_DECODE_MAX_TOKENS
         and intermediate_size % 256 == 0
         and hidden_size % 256 == 0
     ):
-        # MI455X verify and prefill batches, same expert layers: 128 x 256
-        # tiles with 32-wide K steps, three stages and two programs a CU for
-        # both stages. Both stages, uniform routing: 24 tokens 726 -> 549 us,
-        # 848 tokens 1307 -> 847, an 8192-token prefill chunk 5793 -> 2421,
-        # 16384 tokens 10813 -> 4248. 64-row tiles lose from 2048 tokens.
-        # Rows and K order are unchanged.
+        # MI455X prefill batches, same expert layers: 128 x 256 tiles with
+        # 32-wide K steps, three stages and two programs a CU for both
+        # stages. Both stages, uniform routing: 848 tokens 1307 -> 847 us,
+        # an 8192-token prefill chunk 5793 -> 2421, 16384 tokens
+        # 10813 -> 4248. 64-row tiles lose from 2048 tokens. Rows and K
+        # order are unchanged.
         stage1 = _StageTiles(128, 256, 32, 3, 8, 2)
         stage2 = _StageTiles(128, 256, 32, 3, 8, 2)
     else:

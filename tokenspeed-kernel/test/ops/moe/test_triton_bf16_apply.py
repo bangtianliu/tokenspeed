@@ -204,11 +204,12 @@ def test_triton_bf16_moe_matches_torch(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-@pytest.mark.parametrize("num_tokens", [17, 300])
+@pytest.mark.parametrize("num_tokens", [3, 17, 300, 512, 600])
 def test_triton_bf16_moe_wide_tiles_match_torch(num_tokens: int) -> None:
-    """Widths that are multiples of 256 past 16 tokens: on gfx1250 both
-    stages run 128 x 256 tiles, here with partial row tiles (17 tokens give
-    each expert at most 17 routes, 300 tokens 150 on average)."""
+    """Widths that are multiples of 256: on gfx1250, 3 to 512 tokens run the
+    16-row decode tiles and more run 128 x 256 tiles, both stages, here with
+    partial row tiles (17 tokens give each expert at most 17 routes, 300
+    tokens 150 on average, 600 tokens 300)."""
     generator = torch.Generator(device="cuda").manual_seed(3)
     hidden, intermediate, num_experts = 512, 256, 4
     x = torch.randn(
