@@ -23,8 +23,6 @@ routed RMSNorm and top-k sum, one launch per MoE layer."""
 
 from __future__ import annotations
 
-import itertools
-
 import torch
 from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes
@@ -43,10 +41,6 @@ MUSE_ROUTE_SCATTER_TOPK = 8
 # graphs of up to 256 tokens, whose route all-reduce RCCL served at ~100 us
 # per call inside Muse Spark's TP4 prefill graphs (86 rows).
 MUSE_ROUTE_SCATTER_MAX_ROWS = 256
-# Batches up to this many rows push every route to every peer and finish in
-# one peer hop; larger ones send each row's routes only to its owner, whose
-# narrower sums come back in a second hop.
-MUSE_ROUTE_SCATTER_ONE_SHOT_MAX_ROWS = 16
 # Sixteen waves keep a row's eight routes from four ranks in registers.
 _WAVES = 16
 # A BF16 pair whose halves are both negative zero: an empty mailbox word.
@@ -108,36 +102,24 @@ def _route_scatter_send(
     PAIRS: gl.constexpr,
     TOPK: gl.constexpr,
     BOX_ROWS: gl.constexpr,
-    ONE_SHOT: gl.constexpr,
     HAS_MAP: gl.constexpr,
     layout: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
-    """Push this rank's partial route ``slot`` of ``row`` to the row's owner,
-    or with ``ONE_SHOT`` to every peer."""
+    """Push this rank's partial route ``slot`` of ``row`` to the row's owner."""
     pair = gl.arange(0, PAIRS, layout=layout)
     local = _route_words(
         routes_words, route_map, row * TOPK + slot, half_stride, pair, HAS_MAP
     )
-    index = row if ONE_SHOT else row // WORLD_SIZE
     box = (
-        ((stage * WORLD_SIZE + RANK) * BOX_ROWS + index) * TOPK + slot
+        ((stage * WORLD_SIZE + RANK) * BOX_ROWS + row // WORLD_SIZE) * TOPK + slot
     ) * PAIRS + pair
     offset = route_words_box.to(gl.uint64) - _iris_group_heap_base(RANK, heaps)
-    for delta in gl.static_range(1, WORLD_SIZE if ONE_SHOT else 2):
-        if ONE_SHOT:
-            peer = (RANK + delta) % WORLD_SIZE
-        else:
-            peer = owner
-        destination = gl.multiple_of(
-            (_iris_group_heap_base(peer, heaps) + offset).to(
-                gl.pointer_type(gl.uint32)
-            ),
-            16,
-        )
-        gl.amd.cdna4.buffer_store(
-            local, destination, box, cache=PEER_SIGNAL_STORE_CACHE
-        )
+    destination = gl.multiple_of(
+        (_iris_group_heap_base(owner, heaps) + offset).to(gl.pointer_type(gl.uint32)),
+        16,
+    )
+    gl.amd.cdna4.buffer_store(local, destination, box, cache=PEER_SIGNAL_STORE_CACHE)
 
 
 @gluon.jit
@@ -159,7 +141,6 @@ def _route_scatter_own(
     TOPK: gl.constexpr,
     MAX_ROWS: gl.constexpr,
     BOX_ROWS: gl.constexpr,
-    ONE_SHOT: gl.constexpr,
     EPS: gl.constexpr,
     WEIGHT_OFFSET: gl.constexpr,
     HAS_MAP: gl.constexpr,
@@ -170,7 +151,7 @@ def _route_scatter_own(
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """Complete the row's routes, normalize, weight and sum them, and publish
-    the sum to the peers unless every rank computed it (``ONE_SHOT``).
+    the sum to the peers.
 
     Each thread holds the same columns of all TOPK routes, so the routes'
     variances take one workgroup reduction and their weighted sum none.
@@ -210,9 +191,8 @@ def _route_scatter_own(
         .to(gl.bfloat16)
         .to(gl.float32)
     )
-    index = row if ONE_SHOT else row // WORLD_SIZE
     box = (
-        (stage * WORLD_SIZE * BOX_ROWS + index) * TOPK + slots[:, None]
+        (stage * WORLD_SIZE * BOX_ROWS + row // WORLD_SIZE) * TOPK + slots[:, None]
     ) * PAIRS + pair
     PEER_STRIDE: gl.constexpr = BOX_ROWS * TOPK * PAIRS
     # Every peer's TOPK routes; each wave polls its own words.
@@ -281,7 +261,7 @@ def _route_scatter_own(
     gl.amd.cdna4.buffer_store(words, output_words, row * PAIRS + flat)
     box = ((stage * WORLD_SIZE + RANK) * MAX_ROWS + row) * PAIRS + flat
     offset = sum_words_box.to(gl.uint64) - _iris_group_heap_base(RANK, heaps)
-    for delta in gl.static_range(1, 1 if ONE_SHOT else WORLD_SIZE):
+    for delta in gl.static_range(1, WORLD_SIZE):
         peer = (RANK + delta) % WORLD_SIZE
         destination = gl.multiple_of(
             (_iris_group_heap_base(peer, heaps) + offset).to(
@@ -338,7 +318,6 @@ def iris_fused_lamport_route_scatter_muse_moetail(
     EPS: gl.constexpr,
     WEIGHT_OFFSET: gl.constexpr,
     HAS_MAP: gl.constexpr,
-    ONE_SHOT: gl.constexpr,
     WORDS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     WARP_SIZE: gl.constexpr,
@@ -356,19 +335,13 @@ def iris_fused_lamport_route_scatter_muse_moetail(
     RMSNorm and route weight, sums the routes in FP32 and pushes the
     BF16 row to every peer; on the other ranks it waits for that row. Waiting
     workgroups are the last role so that every sender dispatches first.
-    With ``ONE_SHOT`` every rank pushes its routes to every peer and computes
-    every row itself: one peer hop instead of two, for batches whose route
-    bytes cost less than the second hop's latency.
     ``epochs`` holds one stage of three per workgroup.
     """
     gl.static_assert(WORLD_SIZE == 4 or WORLD_SIZE == 8)
     gl.static_assert(WIDTH % 2 == 0)
     PAIRS: gl.constexpr = WIDTH // 2
-    # Rows of a sender's route mailbox: every row in one shot, else a
-    # owner's share.
-    BOX_ROWS: gl.constexpr = (
-        MAX_ROWS if ONE_SHOT else (MAX_ROWS + WORLD_SIZE - 1) // WORLD_SIZE
-    )
+    # Rows of a sender's route mailbox: an owner's share.
+    BOX_ROWS: gl.constexpr = (MAX_ROWS + WORLD_SIZE - 1) // WORLD_SIZE
     gl.static_assert(PAIRS == WORDS_PER_THREAD * WARP_SIZE * NUM_WARPS)
     layout: gl.constexpr = gl.BlockedLayout(
         [WORDS_PER_THREAD], [WARP_SIZE], [NUM_WARPS], [0]
@@ -384,7 +357,7 @@ def iris_fused_lamport_route_scatter_muse_moetail(
     sum_words_box = sum_box.to(gl.pointer_type(gl.uint32), bitcast=True)
     output_words = output.to(gl.pointer_type(gl.uint32), bitcast=True)
     if role < TOPK:
-        if ONE_SHOT or owner != RANK:
+        if owner != RANK:
             _route_scatter_send(
                 routes_words,
                 route_map,
@@ -400,12 +373,11 @@ def iris_fused_lamport_route_scatter_muse_moetail(
                 PAIRS,
                 TOPK,
                 BOX_ROWS,
-                ONE_SHOT,
                 HAS_MAP,
                 layout,
                 PEER_SIGNAL_STORE_CACHE,
             )
-    elif ONE_SHOT or owner == RANK:
+    elif owner == RANK:
         _route_scatter_own(
             routes_words,
             route_map,
@@ -424,7 +396,6 @@ def iris_fused_lamport_route_scatter_muse_moetail(
             TOPK,
             MAX_ROWS,
             BOX_ROWS,
-            ONE_SHOT,
             EPS,
             WEIGHT_OFFSET,
             HAS_MAP,
@@ -474,17 +445,11 @@ class MuseLamportRouteScatter:
 
     @staticmethod
     def _box_shapes(max_rows: int, world_size: int):
-        """Owner route, sum and one-shot route mailboxes."""
+        """Owner route and sum mailboxes."""
         route = (MUSE_ROUTE_SCATTER_TOPK, MUSE_ROUTE_SCATTER_WIDTH)
         return (
             (3, world_size, triton.cdiv(max_rows, world_size), *route),
             (3, world_size, max_rows, MUSE_ROUTE_SCATTER_WIDTH),
-            (
-                3,
-                world_size,
-                min(max_rows, MUSE_ROUTE_SCATTER_ONE_SHOT_MAX_ROWS),
-                *route,
-            ),
         )
 
     @staticmethod
@@ -509,15 +474,11 @@ class MuseLamportRouteScatter:
         self.max_rows = max_rows
         self._arch = iris_arch_policy()
         self._warp_size = triton.runtime.driver.active.get_current_target().warp_size
-        route_shape, sum_shape, one_shot_shape = self._box_shapes(
-            max_rows, peers.world_size
-        )
+        route_shape, sum_shape = self._box_shapes(max_rows, peers.world_size)
         # Three rotating slots; 0x8000 (negative zero) marks an empty element.
         self.route_box = peers.ctx.empty(route_shape, dtype=torch.bfloat16)
         self.sum_box = peers.ctx.empty(sum_shape, dtype=torch.bfloat16)
-        self.one_shot_box = peers.ctx.empty(one_shot_shape, dtype=torch.bfloat16)
-        self.one_shot_max_rows = one_shot_shape[2]
-        for box in (self.route_box, self.sum_box, self.one_shot_box):
+        for box in (self.route_box, self.sum_box):
             box.view(torch.int16).fill_(-32768)
         # One stage counter per workgroup, advanced only by the kernel.
         self.epochs = torch.zeros(
@@ -606,7 +567,6 @@ class MuseLamportRouteScatter:
             num_tokens,
             eps,
             weight_offset,
-            one_shot=num_tokens <= self.one_shot_max_rows,
             compile_only=False,
         )
         return output
@@ -618,13 +578,12 @@ class MuseLamportRouteScatter:
         eps: float,
         weight_offset: float,
     ) -> None:
-        """Compile the mapped and token-order variants of both modes without
-        running them, for ``routes`` of the serving storage kind, so a first
+        """Compile the mapped and token-order variants without running them, for ``routes`` of the serving storage kind, so a first
         decode batch does not compile one while peers wait."""
         device = self.peers.device
         topk = MUSE_ROUTE_SCATTER_TOPK
         maps = (None, torch.empty((topk,), dtype=torch.int32, device=device))
-        for route_map, one_shot in itertools.product(maps, (False, True)):
+        for route_map in maps:
             self._launch(
                 routes,
                 route_map,
@@ -636,7 +595,6 @@ class MuseLamportRouteScatter:
                 1,
                 eps,
                 weight_offset,
-                one_shot=one_shot,
                 compile_only=True,
             )
 
@@ -651,7 +609,6 @@ class MuseLamportRouteScatter:
         eps: float,
         weight_offset: float,
         *,
-        one_shot: bool,
         compile_only: bool,
     ) -> None:
         kernel = iris_fused_lamport_route_scatter_muse_moetail
@@ -662,7 +619,7 @@ class MuseLamportRouteScatter:
             route_weights,
             norm_weight,
             output,
-            self.one_shot_box if one_shot else self.route_box,
+            self.route_box,
             self.sum_box,
             self.epochs,
             self.peers.addresses[: self.peers.world_size],
@@ -673,12 +630,10 @@ class MuseLamportRouteScatter:
             WORLD_SIZE=self.peers.world_size,
             WIDTH=MUSE_ROUTE_SCATTER_WIDTH,
             TOPK=MUSE_ROUTE_SCATTER_TOPK,
-            # In one shot the rows bound only the route mailbox.
-            MAX_ROWS=self.one_shot_max_rows if one_shot else self.max_rows,
+            MAX_ROWS=self.max_rows,
             EPS=eps,
             WEIGHT_OFFSET=weight_offset,
             HAS_MAP=route_map is not None,
-            ONE_SHOT=one_shot,
             WORDS_PER_THREAD=MUSE_ROUTE_SCATTER_WIDTH // (2 * _WAVES * self._warp_size),
             NUM_WARPS=_WAVES,
             WARP_SIZE=self._warp_size,
