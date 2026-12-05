@@ -120,7 +120,9 @@ __all__ = [
     "fp32_router_gemv",
     "fp32_router_gemv_counters",
     "fp32_router_gemv_execute",
+    "fp32_router_gemv_execute_sigmoid_topk",
     "fp32_router_gemv_execute_with_mm",
+    "fp32_router_gemv_sigmoid_topk_supported",
     "fp32_router_gemv_plan",
     "fp32_router_gemv_with_mm_supported",
     "fp32_router_gemv_process_weight",
@@ -4995,3 +4997,132 @@ def fp32_router_gemv_execute_with_mm(
             f"{tuple(x.shape)} and a {tuple(mm_b.shape)} GEMM"
         )
     return kernel(x, prepared_weight, multiplier, mm_a, mm_b, mm_out)
+
+
+def _select_fp32_router_gemv_sigmoid_topk(
+    plan: _FP32RouterGEMVPlan,
+    x: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+) -> SelectedKernel | None:
+    """Select the launch pair that runs the router and its top-k, or None."""
+    if (
+        x.ndim != 2
+        or x.shape[1] != plan.hidden_size
+        or x.dtype != plan.dtype
+        or not x.is_contiguous()
+        or not x.is_cuda
+        or correction_bias.shape != (plan.output_size,)
+        or correction_bias.dtype != torch.float32
+        or correction_bias.device != x.device
+        or not correction_bias.is_contiguous()
+        # An exact top-k or router choice keeps the separate launches.
+        or resolve_kernel_override("moe", "sigmoid_bias_topk", None) is not None
+        or resolve_kernel_override("gemm", "prepared_fp32_router_gemv", None)
+        is not None
+    ):
+        return None
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "prepared_fp32_router_gemv_sigmoid_topk",
+            dense_format_signature(
+                ("x", "weight", "correction_bias"),
+                (x.dtype, plan.dtype, correction_bias.dtype),
+            ),
+            traits={
+                "m": x.shape[0],
+                "router_n": plan.output_size,
+                "router_k": plan.hidden_size,
+                "topk": topk,
+            },
+        )
+    except NoKernelFoundError:
+        return None
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    # The launches read the plan's prepared weight, so they only stand in for
+    # the router the plan selected.
+    if (
+        spec is None
+        or spec.weight_preprocessor is not plan.weight_preprocessor
+        or plan.kernel.name not in spec.traits.get("router_kernel", frozenset())
+    ):
+        return None
+    return kernel
+
+
+def fp32_router_gemv_sigmoid_topk_supported(
+    plan: object,
+    x: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+) -> bool:
+    """Return whether :func:`fp32_router_gemv_execute_sigmoid_topk` serves these operands.
+
+    Args:
+        plan: Opaque router GEMV plan.
+        x: FP32 router rows.
+        correction_bias: FP32 selection-only bias ``[outputs]``.
+        topk: Experts selected per token.
+
+    Returns:
+        ``True`` when the router and its biased-sigmoid top-k can share launches.
+    """
+    return (
+        _select_fp32_router_gemv_sigmoid_topk(
+            _require_fp32_router_gemv_plan(plan), x, correction_bias, topk
+        )
+        is not None
+    )
+
+
+def fp32_router_gemv_execute_sigmoid_topk(
+    plan: object,
+    x: torch.Tensor,
+    prepared_weight: torch.Tensor,
+    multiplier: float,
+    correction_bias: torch.Tensor,
+    topk: int,
+    routed_scaling_factor: float,
+    renormalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project router rows and select each token's biased-sigmoid top-k.
+
+    Where :func:`fp32_router_gemv_sigmoid_topk_supported` holds, the router
+    GEMV's reduce also selects the experts, so the separate top-k launch
+    (``moe_topk`` with ``score_function="sigmoid"``) does not run. Selection
+    scores are ``sigmoid(logit) + bias``, ties take the lowest expert, and
+    weights are the selected sigmoids, divided by their sum with
+    ``renormalize``, times ``routed_scaling_factor``.
+
+    Args:
+        plan: Opaque router GEMV plan.
+        x: Contiguous FP32 router rows.
+        prepared_weight: Result of :func:`fp32_router_gemv_process_weight`.
+        multiplier: Scale applied to the router logits.
+        correction_bias: Contiguous FP32 selection-only bias ``[outputs]``.
+        topk: Experts selected per token.
+        routed_scaling_factor: Scale applied to the selected weights.
+        renormalize: Whether the selected weights sum to one before scaling.
+
+    Returns:
+        ``(logits, topk_weights, topk_ids)``: FP32 ``[rows, outputs]``, FP32
+        ``[rows, topk]`` and INT32 ``[rows, topk]``.
+    """
+    typed_plan = _require_fp32_router_gemv_plan(plan)
+    kernel = _select_fp32_router_gemv_sigmoid_topk(typed_plan, x, correction_bias, topk)
+    if kernel is None:
+        raise ValueError(
+            "fp32_router_gemv_execute_sigmoid_topk needs supported operands "
+            "(see fp32_router_gemv_sigmoid_topk_supported), got router rows "
+            f"{tuple(x.shape)} and top-{topk}"
+        )
+    return kernel(
+        x,
+        prepared_weight,
+        multiplier,
+        correction_bias,
+        topk,
+        routed_scaling_factor,
+        renormalize,
+    )

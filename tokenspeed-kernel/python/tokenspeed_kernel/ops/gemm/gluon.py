@@ -1665,6 +1665,12 @@ if platform.is_cdna5:
         launch_gluon_fp32_router_gemv_gfx1250 as _fp32_router_gemv_gfx1250_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
+        launch_gluon_fp32_router_gemv_sigmoid_topk_gfx1250 as _fp32_router_gemv_sigmoid_topk_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
+        supports_gluon_fp32_router_gemv_sigmoid_topk_gfx1250 as _supports_router_gemv_sigmoid_topk_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (
         transpose_fp32_router_weight_gfx1250 as _transpose_fp32_router_weight_gfx1250,
     )
 
@@ -1703,6 +1709,70 @@ if platform.is_cdna5:
         del enable_pdl, counters
         return _fp32_router_gemv_gfx1250_impl(
             x, weight, multiplier, warm_variants=is_warming_up()
+        )
+
+    def _supports_router_gemv_sigmoid_topk_problem(
+        m: int, router_n: int, router_k: int, topk: int
+    ) -> bool:
+        return _supports_router_gemv_sigmoid_topk_gfx1250(m, router_k, router_n, topk)
+
+    @register_kernel(
+        "gemm",
+        "prepared_fp32_router_gemv_sigmoid_topk",
+        name="gluon_fp32_router_gemv_sigmoid_topk_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.float32),
+                    weight=dense_tensor_format(torch.float32),
+                    correction_bias=dense_tensor_format(torch.float32),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            # The plan's router this pair replaces: same GEMM, same weight.
+            "router_kernel": frozenset({"gluon_fp32_router_gemv_gfx1250"}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _supports_router_gemv_sigmoid_topk_problem,
+                        "m",
+                        "router_n",
+                        "router_k",
+                        "topk",
+                    )
+                }
+            ),
+        },
+        weight_preprocessor=_transpose_fp32_router_weight_gfx1250,
+    )
+    def gluon_fp32_router_gemv_sigmoid_topk_gfx1250(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        multiplier: float,
+        correction_bias: torch.Tensor,
+        topk: int,
+        routed_scaling_factor: float,
+        renormalize: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the gfx1250 router GEMM; its reduce also picks the biased-sigmoid
+        top-k that ``gluon_sigmoid_bias_topk_route_gfx1250`` would, bit for bit."""
+        return _fp32_router_gemv_sigmoid_topk_gfx1250_impl(
+            x,
+            weight,
+            multiplier,
+            correction_bias,
+            topk,
+            routed_scaling_factor,
+            renormalize,
+            warm_variants=is_warming_up(),
         )
 
 

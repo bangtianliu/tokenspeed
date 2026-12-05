@@ -32,16 +32,25 @@ if not is_cdna5():
 from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     fp32_router_gemv_counters,
     fp32_router_gemv_execute,
+    fp32_router_gemv_execute_sigmoid_topk,
     fp32_router_gemv_plan,
     fp32_router_gemv_process_weight,
+    fp32_router_gemv_sigmoid_topk_supported,
 )
+from tokenspeed_kernel.ops.moe import moe_topk  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp32.router_gemv import (  # noqa: E402
     MAX_ROWS,
     gluon_fp32_router_gemv_gfx1250,
     gluon_fp32_router_gemv_reduce_gfx1250,
+    gluon_fp32_router_gemv_reduce_sigmoid_topk_gfx1250,
     gluon_fp32_router_gemv_tdm_gfx1250,
     launch_gluon_fp32_router_gemv_gfx1250,
+    launch_gluon_fp32_router_gemv_sigmoid_topk_gfx1250,
+    supports_gluon_fp32_router_gemv_sigmoid_topk_gfx1250,
     transpose_fp32_router_weight_gfx1250,
+)
+from tokenspeed_kernel_amd.ops.gfx1250.moe.sigmoid_bias_topk import (  # noqa: E402
+    launch_gluon_sigmoid_bias_topk_route_gfx1250,
 )
 
 MULTIPLIER = 0.17677669529663687
@@ -187,3 +196,168 @@ def test_planned_router_selects_gfx1250_and_replays_under_graph_capture() -> Non
                 rtol=0,
                 atol=_tolerance(hidden) * MULTIPLIER,
             )
+
+
+ROUTE_SCALE = 2.5
+
+
+def _fused(x, prepared, bias, topk, normalize):
+    return launch_gluon_fp32_router_gemv_sigmoid_topk_gfx1250(
+        x, prepared, MULTIPLIER, bias, topk, ROUTE_SCALE, normalize, warm_variants=False
+    )
+
+
+def _separate(x, prepared, bias, topk, normalize):
+    logits = _launch(x, prepared)
+    weights, ids = launch_gluon_sigmoid_bias_topk_route_gfx1250(
+        router_logits=logits,
+        correction_bias=bias,
+        topk=topk,
+        routed_scaling_factor=ROUTE_SCALE,
+        normalize_topk_weights=normalize,
+    )
+    return logits, weights, ids
+
+
+@pytest.mark.parametrize(
+    ("rows", "hidden", "columns", "topk", "normalize"),
+    [(r, 8192, 256, 8, True) for r in (1, 8, 16, 17, 32, 64, 104, 513, MAX_ROWS)]
+    # Unnormalized weights, ragged experts and K, top-16 of a wider router.
+    + [(24, 8192, 256, 8, False), (7, 4608, 80, 6, True), (37, 7168, 384, 16, True)],
+)
+def test_fused_topk_is_bitwise_the_separate_launches(
+    rows: int, hidden: int, columns: int, topk: int, normalize: bool
+) -> None:
+    """The fused reduce returns the GEMM's logits and the separate top-k's ids
+    and weights bit for bit."""
+    x, weight = _problem(rows, hidden, columns, 31 + rows + columns)
+    prepared = transpose_fp32_router_weight_gfx1250(weight)
+    bias = 0.05 * torch.randn(columns, device="cuda")
+    fused = _fused(x, prepared, bias, topk, normalize)
+    separate = _separate(x, prepared, bias, topk, normalize)
+    for name, got, want in zip(("logits", "weights", "ids"), fused, separate):
+        assert torch.equal(got, want), name
+
+
+def test_fused_topk_ties_take_the_lowest_expert() -> None:
+    """Rows of zeros give every expert the same score: the selection takes the
+    lowest ids, with a zero bias as with an equal one."""
+    rows, hidden, columns, topk = 9, 8192, 256, 8
+    x = torch.zeros(rows, hidden, device="cuda")
+    prepared = transpose_fp32_router_weight_gfx1250(
+        torch.randn(hidden, columns, device="cuda")
+    )
+    bias = torch.zeros(columns, device="cuda")
+    logits, weights, ids = _fused(x, prepared, bias, topk, True)
+    assert torch.equal(logits, torch.zeros_like(logits))
+    expected = torch.arange(topk, dtype=torch.int32, device="cuda").expand(rows, -1)
+    assert torch.equal(ids, expected)
+    torch.testing.assert_close(
+        weights, torch.full_like(weights, ROUTE_SCALE / topk), rtol=0, atol=0
+    )
+
+
+def test_fused_topk_supports_split_k_routers_up_to_max_rows() -> None:
+    assert supports_gluon_fp32_router_gemv_sigmoid_topk_gfx1250(64, 8192, 256, 8)
+    assert supports_gluon_fp32_router_gemv_sigmoid_topk_gfx1250(MAX_ROWS, 8192, 256, 8)
+    assert not supports_gluon_fp32_router_gemv_sigmoid_topk_gfx1250(
+        MAX_ROWS + 1, 8192, 256, 8
+    )
+    # K of one split leaves no partials for the selection to reduce.
+    assert not supports_gluon_fp32_router_gemv_sigmoid_topk_gfx1250(8, 256, 256, 8)
+    assert not supports_gluon_fp32_router_gemv_sigmoid_topk_gfx1250(8, 8192, 256, 17)
+    with pytest.raises(ValueError, match="does not serve"):
+        x = torch.zeros(4, 256, device="cuda")
+        _fused(
+            x,
+            torch.zeros(256, 256, device="cuda"),
+            torch.zeros(256, device="cuda"),
+            8,
+            True,
+        )
+
+
+def test_fused_topk_compiles_once_per_row_bucket() -> None:
+    hidden, columns, topk = 8192, 256, 8
+    x, weight = _problem(MAX_ROWS, hidden, columns, 41)
+    prepared = transpose_fp32_router_weight_gfx1250(weight)
+    bias = torch.zeros(columns, device="cuda")
+    launch_gluon_fp32_router_gemv_sigmoid_topk_gfx1250(
+        x[:4].contiguous(),
+        prepared,
+        MULTIPLIER,
+        bias,
+        topk,
+        ROUTE_SCALE,
+        True,
+        warm_variants=True,
+    )
+    kernels = (*KERNELS, gluon_fp32_router_gemv_reduce_sigmoid_topk_gfx1250)
+    with assert_no_triton_compile(*kernels):
+        for rows in (1, 2, 8, 16, 17, 33, 64, 104, 512, 513, MAX_ROWS):
+            _fused(x[:rows].contiguous(), prepared, bias, topk, True)
+
+
+def test_planned_router_topk_matches_router_and_moe_topk_under_graph_capture() -> None:
+    """Through the public APIs, the fused pair stands in for the planned router
+    followed by ``moe_topk`` sigmoid routing, bit for bit, in graph replays."""
+    hidden, columns, topk = 8192, 256, 8
+    plan = fp32_router_gemv_plan(
+        hidden_size=hidden,
+        output_size=columns,
+        dtype=torch.float32,
+        solution=None,
+        batch_invariant=False,
+    )
+    x, weight = _problem(64, hidden, columns, 43)
+    prepared = fp32_router_gemv_process_weight(plan, weight)
+    counters = fp32_router_gemv_counters(columns, x.device)
+    bias = 0.05 * torch.randn(columns, device="cuda")
+    sizes = (1, 8, 16, 24, 32, 64)
+    assert all(
+        fp32_router_gemv_sigmoid_topk_supported(plan, x[:rows], bias, topk)
+        for rows in sizes
+    )
+    assert not fp32_router_gemv_sigmoid_topk_supported(plan, x[:8], bias.double(), topk)
+
+    def separate(rows_in):
+        logits = fp32_router_gemv_execute(
+            plan, rows_in, prepared, MULTIPLIER, counters, False
+        )
+        weights, ids = moe_topk(
+            router_logits=logits,
+            top_k=topk,
+            score_function="sigmoid",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=ROUTE_SCALE,
+            correction_bias=bias,
+        )
+        return logits, weights, ids
+
+    inputs = {rows: x[:rows].clone() for rows in sizes}
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for rows in sizes:
+            fp32_router_gemv_execute_sigmoid_topk(
+                plan, inputs[rows], prepared, MULTIPLIER, bias, topk, ROUTE_SCALE, True
+            )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        outs = {
+            rows: fp32_router_gemv_execute_sigmoid_topk(
+                plan, inputs[rows], prepared, MULTIPLIER, bias, topk, ROUTE_SCALE, True
+            )
+            for rows in sizes
+        }
+    for _ in range(2):
+        for rows in sizes:
+            inputs[rows].normal_()
+        graph.replay()
+        torch.cuda.synchronize()
+        for rows in sizes:
+            for name, got, want in zip(
+                ("logits", "weights", "ids"), outs[rows], separate(inputs[rows])
+            ):
+                assert torch.equal(got, want), (rows, name)

@@ -397,6 +397,32 @@ and 35.7 us. An 8192-row prefill chunk (eight slices) takes 265 us against
 hipBLASLt's 308 us (2048 rows: 63 against 110), with a quarter of its error
 against an FP64 reference.
 
+### gfx1250 FP32 router with its biased-sigmoid top-k
+
+`gluon_fp32_router_gemv_sigmoid_topk_gfx1250` (same file) runs the router's
+split-K GEMM unchanged and replaces its reduce with
+`gluon_fp32_router_gemv_reduce_sigmoid_topk_gfx1250`, which also selects each
+token's experts, so the separate top-k launch does not run.
+`gemm.fp32_router_gemv_execute_sigmoid_topk` selects it in place of the
+planned router plus `moe_topk` sigmoid routing.
+
+#### Contract
+
+- Router operands as for the router GEMM, 1 to 1024 rows, a K long enough to
+  split (the selection reduces the split partials), at most 1024 experts and
+  top-16. The correction bias is contiguous FP32 `[N]`.
+- Returns the logits, the FP32 top-k weights and the INT32 ids, each bitwise
+  what the router GEMM followed by `gluon_sigmoid_bias_topk_route_gfx1250`
+  returns: scores are `sigmoid(logit) + bias`, NaNs are never picked, ties
+  take the lowest expert, and the weights are the selected sigmoids,
+  optionally divided by their sum, times the routed scaling factor.
+
+#### Algorithm
+
+One wave per token sums the token's split partials across every expert in
+split order and scales them, as the reduce does, stores the logits, then runs
+the top-k kernel's selection on them in registers.
+
 ### gfx950 FP32 router with a decode GEMM
 
 `gluon_fp32_router_gemv_mm_a16w16_gfx950` (`gemm/fp32/router_gemv.py`) runs

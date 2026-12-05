@@ -33,9 +33,11 @@ import torch.distributed as dist
 from tokenspeed_kernel.ops.gemm import (
     fp32_router_gemv_counters,
     fp32_router_gemv_execute,
+    fp32_router_gemv_execute_sigmoid_topk,
     fp32_router_gemv_execute_with_mm,
     fp32_router_gemv_plan,
     fp32_router_gemv_process_weight,
+    fp32_router_gemv_sigmoid_topk_supported,
     fp32_router_gemv_with_mm_supported,
     mm,
     mm_has_kernel_with_features,
@@ -1722,6 +1724,31 @@ class MuseSparkRouter(PreparedFP32RouterGEMV):
             torch.empty(num_experts, dtype=torch.float32), requires_grad=False
         )
 
+    def supports_topk(self, x: torch.Tensor, topk: int) -> bool:
+        """Whether :meth:`forward_topk` serves these rows."""
+        return (
+            self.prepared_weight is not None
+            and fp32_router_gemv_sigmoid_topk_supported(
+                self._plan, x, self.e_score_correction_bias, topk
+            )
+        )
+
+    def forward_topk(
+        self, x: torch.Tensor, topk: int, routed_scaling_factor: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Logits and the renormalized biased-sigmoid top-k, the router's
+        reduce selecting the experts; returns ``(logits, weights, ids)``."""
+        return fp32_router_gemv_execute_sigmoid_topk(
+            self._plan,
+            x,
+            self.prepared_weight,
+            self.multiplier,
+            self.e_score_correction_bias,
+            topk,
+            routed_scaling_factor,
+            True,
+        )
+
 
 class MuseSparkMoE(nn.Module):
     """Sharded SwiGLU experts with per-route post normalization.
@@ -2441,6 +2468,17 @@ class MuseSparkMoE(nn.Module):
             pdl_enabled(),
         )
 
+    def _route(
+        self, router_input: torch.Tensor, prepared: PreparedNvfp4Routing | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Router logits, top-k weights and ids. Without prepared GEMMs the
+        router's reduce can select the experts itself (gfx1250), sparing the
+        top-k a launch; the results are bitwise the same."""
+        if prepared is None and self.gate.supports_topk(router_input, self.topk):
+            return self.gate.forward_topk(router_input, self.topk, self.route_scale)
+        router_logits = self.gate(router_input, pdl_enabled())
+        return router_logits, *self._select_experts(router_logits, prepared)
+
     def _select_experts(
         self, router_logits: torch.Tensor, prepared: PreparedNvfp4Routing | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2579,14 +2617,13 @@ class MuseSparkMoE(nn.Module):
                     )
                     compressed_quantized = None
                 with fork.branch():
-                    router_logits = self.gate(router_input, pdl_enabled())
                     prepared = (
                         self.prepared_routing.get(hidden_states.shape[0])
                         if owned_global_rows is None
                         else None
                     )
-                    topk_weights, topk_ids = self._select_experts(
-                        router_logits, prepared
+                    router_logits, topk_weights, topk_ids = self._route(
+                        router_input, prepared
                     )
         if owned_global_rows is not None:
             iris = self.iris_state
@@ -2756,8 +2793,7 @@ class MuseSparkMoE(nn.Module):
                     self.pre_expert_proj(hidden_states), hidden_states.dtype
                 )
                 with fork.branch():
-                    router_logits = self.gate(router_input, pdl_enabled())
-                    topk_weights, topk_ids = self._select_experts(router_logits, None)
+                    _, topk_weights, topk_ids = self._route(router_input, None)
         else:
             compressed = hidden_states.new_empty((0, self.pre_expert_proj.output_size))
             topk_ids = torch.empty(
