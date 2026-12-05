@@ -184,9 +184,14 @@ def get_or_create_context(*, heap_size: int):
             # Only vmem_chunked maps peers on other hosts.
             allocator_type = "vmem_chunked"
         options = {} if allocator_type is None else {"allocator_type": allocator_type}
-        _context = iris.iris(
-            heap_size=size, device=torch.cuda.current_device(), **options
-        )
+        # A first collective may create the heap inside inference mode (a
+        # lazily prepared all-reduce in an encoder warmup). Iris updates the
+        # heap's peer-base tensor in place at every later peer refresh, which
+        # an inference tensor refuses outside inference mode.
+        with torch.inference_mode(False):
+            _context = iris.iris(
+                heap_size=size, device=torch.cuda.current_device(), **options
+            )
     return _context
 
 
