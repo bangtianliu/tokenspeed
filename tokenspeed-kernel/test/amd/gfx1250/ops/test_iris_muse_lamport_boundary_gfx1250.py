@@ -168,7 +168,7 @@ def _worker(rank, world_size, port, errors):
 
         # Eager: both peer orders (rotation from five rows), both norm forms,
         # every sender count (on 256 CUs: 8 to 28 rows, 4 to 51 and 86 to 153,
-        # 2 to 85 and 154 to 256) with
+        # 2 to 85 and 154 to 512) with
         # its first and last row counts, interleaved, and enough calls per
         # sender count to wrap each mailbox's three-stage rotation.
         call = 0
@@ -176,6 +176,7 @@ def _worker(rank, world_size, port, errors):
             *(1, 2, 5, 8, 1, 26, 3, 1, 8, 8),
             *(28, 29, 64, 51, 52, 32, 29, 64, 48, 52, 64, 28, 33),
             *(86, 153, 85, 154, 256, 100, 200, 86, 153, 154, 256, 51, 128, 256),
+            *(257, 512, 320, 154, 512, 384, 257, 256, 300),
         ):
             weight = (
                 None if rows > MUSE_WEIGHTED_BOUNDARY_MAX_ROWS or call % 2 else post
@@ -189,7 +190,7 @@ def _worker(rank, world_size, port, errors):
 
         # Graph replay with fresh data each time; one rank lags so peers
         # wait in the mailbox.
-        rows_sequence = (8, 1, 40, 64, 128, 256, 8)
+        rows_sequence = (8, 1, 40, 64, 128, 256, 384, 512, 8)
         branches = [
             torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
             for rows in rows_sequence
@@ -275,7 +276,8 @@ def test_muse_lamport_boundary_matches_unfused_path(world_size):
 
 def test_boundary_senders_fill_one_dispatch_wave():
     """Each launch keeps rows * (senders + 1) workgroups within the CUs, with
-    the most senders that allow it, else within three times the CUs."""
+    the most senders that allow it, else within three times the CUs, else
+    takes two senders."""
     from tokenspeed_kernel.ops.communication._iris.muse_spark.boundary import (
         boundary_senders,
     )
@@ -290,6 +292,13 @@ def test_boundary_senders_fill_one_dispatch_wave():
         2,
     ]
     # Past one wave: the most senders within three waves.
-    assert [
-        boundary_senders(rows, 256) for rows in (65, 85, 86, 153, 154, 256, 257)
-    ] == [2, 2, 4, 4, 2, 2, 1]
+    assert [boundary_senders(rows, 256) for rows in (65, 85, 86, 153, 154, 256)] == [
+        2,
+        2,
+        4,
+        4,
+        2,
+        2,
+    ]
+    # Past three waves: two senders, never one.
+    assert [boundary_senders(rows, 256) for rows in (257, 320, 512)] == [2, 2, 2]
