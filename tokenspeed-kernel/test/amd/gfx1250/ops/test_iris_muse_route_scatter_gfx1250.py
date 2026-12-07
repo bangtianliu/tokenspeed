@@ -159,12 +159,12 @@ def _worker(rank, world_size, port, errors):
         # Eager: fewer rows than ranks, uneven owners, the row limit, padded
         # expert rows, map-less routes, enough calls per row to wrap the
         # three-stage rotation, and every sender count (on 256 CUs: 8 to 56
-        # rows, 4 to 102, 2 to 170, 1 to 256) with its first and last row
+        # rows, 4 to 102, 2 to 170, 1 to 512) with its first and last row
         # counts, interleaved, so rows' stages advance under several counts.
         call = 0
         for rows in (
             *(1, 2, 5, 8, 1, 64, 3, 1, 16, 16, 33),
-            *(56, 57, 102, 103, 170, 171, 256, 1, 64, 128, 256, 57, 171, 3),
+            *(56, 57, 102, 103, 170, 171, 512, 1, 64, 128, 384, 57, 171, 3),
         ):
             padded = WIDTH + 128 if call % 3 == 1 else WIDTH
             actual = run(rows, call, padded, mapped=call % 2 == 0)

@@ -81,7 +81,7 @@ def _worker(rank, world_size, port, errors):
         state = create_iris_state(
             group=dist.group.WORLD,
             rank_in_group=rank,
-            staged_max_numel=300 * HIDDEN,
+            staged_max_numel=600 * HIDDEN,
             producer_direct_max_numel=0,
             dtype=torch.bfloat16,
             heap_size=None,
@@ -99,18 +99,18 @@ def _worker(rank, world_size, port, errors):
         # Eager: grids that grow and shrink between calls, a partial tile,
         # and enough calls per tile to wrap the stage rotation several times.
         call = 0
-        for rows in (1, 8, 64, 3, 256, 1, 129, 8, 8, 8, 2, 200, 1):
+        for rows in (1, 8, 64, 3, 256, 1, 129, 8, 512, 8, 8, 2, 300, 1):
             local = _payload(rows, call, rank, device)
             check(iris_all_reduce(state, local, safe=True), rows, call)
             call += 1
         # Past the mailbox's capacity the staged pull serves the payload.
-        local = _payload(300, call, rank, device)
-        check(iris_all_reduce(state, local, safe=True), 300, call)
+        local = _payload(600, call, rank, device)
+        check(iris_all_reduce(state, local, safe=True), 600, call)
         call += 1
 
         # Out of place, through the Lamport mailbox and past it: the sum lands
         # in new storage and the input keeps its values.
-        for rows in (1, 200, 300):
+        for rows in (1, 300, 600):
             local = _payload(rows, call, rank, device)
             before = local.clone()
             out = iris_all_reduce_out_of_place(state, local)

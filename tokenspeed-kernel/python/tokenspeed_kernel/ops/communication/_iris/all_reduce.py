@@ -234,13 +234,13 @@ class StagedLamport:
     8192-wide BF16 row at TP4, against 7.3 us here).
     """
 
-    # Decode-sized payloads: 256 rows of 8192, such as Muse Spark's DFlash
-    # draft all-reduces of up to 32 requests' 8 positions. The mailbox holds
-    # NUM_STAGES copies per rank (48 MiB at TP4); larger payloads keep the
-    # staged pull. MI455X TP4 graph replay, us, pull -> Lamport: 96 rows
+    # Decode-sized payloads: 512 rows of 8192, such as Muse Spark's DFlash
+    # draft all-reduces of up to 32 requests' 8 positions and mixed rounds
+    # that add a prompt to them. The mailbox holds NUM_STAGES copies per rank
+    # (96 MiB at TP4); larger payloads keep the staged pull. MI455X TP4 graph replay, us, pull -> Lamport: 96 rows
     # 43.1 -> 20.6, 128 rows 44.4 -> 24.9, 192 rows 51.1 -> 32.4, 256 rows
     # 52.4 -> 37.8; 64 rows and fewer are unchanged.
-    MAX_NUMEL = 256 * 8192
+    MAX_NUMEL = 512 * 8192
     BLOCK_SIZE = 1024
     NUM_SUBGROUPS = 4
     NUM_STAGES = 3

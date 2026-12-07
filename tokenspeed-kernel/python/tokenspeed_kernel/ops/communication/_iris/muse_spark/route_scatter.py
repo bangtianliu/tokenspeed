@@ -39,10 +39,11 @@ from tokenspeed_kernel.platform import current_platform
 
 MUSE_ROUTE_SCATTER_WIDTH = 4096
 MUSE_ROUTE_SCATTER_TOPK = 8
-# Decode and verify batches (eight requests of eight verify rows) and prefill
-# graphs of up to 256 tokens, whose route all-reduce RCCL served at ~100 us
-# per call inside Muse Spark's TP4 prefill graphs (86 rows).
-MUSE_ROUTE_SCATTER_MAX_ROWS = 256
+# Decode and verify batches (32 requests of eight verify rows), mixed rounds
+# that add a prompt's rows to them, and prefill graphs of up to 512 tokens,
+# whose route all-reduce RCCL served at ~100 us per call inside Muse Spark's
+# TP4 prefill graphs (86 rows).
+MUSE_ROUTE_SCATTER_MAX_ROWS = 512
 # Sixteen waves keep a row's eight routes from four ranks in registers.
 _WAVES = 16
 # Sender workgroups per row, most first; each divides the eight routes.
