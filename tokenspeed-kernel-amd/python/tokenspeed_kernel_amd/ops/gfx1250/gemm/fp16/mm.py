@@ -2027,10 +2027,12 @@ def _mm_a16w16_tiles(
     return 128, 64, 128, 4, _WARP_BASES_8, split_k
 
 
-# Rows the decode tiles below serve: verify batches of 9 to 40 requests
-# (8 rows each) on dense projections, past the 64-row decode kernel.
+# Rows the decode tiles below serve: verify batches of 9 to 64 requests
+# (8 rows each) on dense projections, past the 64-row decode kernel, and
+# mixed rounds that add prompt rows to them. 128 x 128 tiles of up to 8192
+# outputs still fit one CU wave at 512 rows.
 _DECODE_TILES_MIN_M = 65
-_DECODE_TILES_MAX_M = 320
+_DECODE_TILES_MAX_M = 512
 # Widest output the 64-row tiles take: past 128 rows 16384 outputs ran 1.4x
 # slower than hipBLASLt.
 _DECODE_TILES_WIDE_MAX_N = 8192
@@ -2041,7 +2043,7 @@ _DECODE_TILES_SPLIT_MIN_K = 4096
 def _mm_a16w16_decode_tiles(
     m: int, n: int, k: int
 ) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int] | None:
-    """Return dense tiles for 65 to 320 rows, or None outside them.
+    """Return dense tiles for 65 to 512 rows, or None outside them.
 
     One wave of programs on the CUs, each with four warps in a 2x2 grid of
     WMMA tiles. 64-row tiles with 256-wide K steps cover the batch, widening
@@ -2055,7 +2057,11 @@ def _mm_a16w16_decode_tiles(
     per program: MI455X, us at 128 rows, 4608 x 8192 21.0 -> 15.8, 8192 x
     4096 15.2 -> 10.3, 8192 x 2048 7.9 -> 5.7, 2048 x 8192 11.0 -> 8.7,
     1024 x 8192 8.6 -> 6.5. Outputs wider than 8192 keep those split tiles up
-    to 128 rows (with K from 4096) and are not tiled here past them.
+    to 128 rows (with K from 4096) and are not tiled here past them. From 321
+    to 512 rows these tiles beat hipBLASLt 1.2x to 6.9x on the same
+    projections (us at 384 rows: 4096 x 8192 95.8 -> 29.9, 2304 x 8192 73.7
+    -> 16.8, 1024 x 8192 58.1 -> 11.0, 8192 x 4096 64.4 -> 20.4, 8192 x 2048
+    12.5 -> 10.1; 4608 x 8192 at 512 rows 65.1 -> 55.6).
     """
     if not _DECODE_TILES_MIN_M <= m <= _DECODE_TILES_MAX_M:
         return None

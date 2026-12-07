@@ -83,6 +83,9 @@ def _operands(m: int, n: int, k: int, seed: int):
         (200, 8192, 2048),
         (320, 8192, 4096),
         (129, 256, 4096),
+        # Mixed rounds: 32 requests' verify rows plus prompt rows.
+        (384, 4096, 8192),
+        (512, 4608, 8192),
     ],
 )
 def test_decode_projection_runs_wmma_gemm_and_matches_reference(m, n, k) -> None:
@@ -107,6 +110,7 @@ def test_decode_projection_runs_wmma_gemm_and_matches_reference(m, n, k) -> None
         # batches; K off the 128-value tiles.
         (104, 50512, 8192),
         (64, 16384, 8192),
+        (513, 4608, 8192),
         (1024, 4608, 8192),
         (8, 4608, 8000),
     ],
@@ -146,13 +150,15 @@ def test_alpha_and_strided_weights_are_not_selected() -> None:
     ("m", "n", "k"),
     [
         # Split 128 x 64 tiles (65 to 128 rows), 64-row tiles widening to 128
-        # columns and 128 rows (129 to 320), ragged last row tiles.
+        # columns and 128 rows (129 to 512), ragged last row tiles.
         (65, 1024, 8192),
         (127, 4608, 8192),
         (129, 2304, 8192),
         (200, 4608, 8192),
         (320, 8192, 2048),
         (250, 256, 4096),
+        (353, 2304, 8192),
+        (512, 8192, 4096),
     ],
 )
 def test_decode_tiles_match_reference(m, n, k, out_dtype) -> None:
@@ -185,10 +191,12 @@ def test_decode_tiles_cover_the_batch_with_64_row_tiles() -> None:
     # Overfilling 64 x 64 tiles widen to 128 columns, then 128 rows.
     assert tiles(256, 4608, 8192) == (64, 128, 1)
     assert tiles(320, 8192, 4096) == (128, 128, 1)
+    assert tiles(384, 4096, 8192) == (64, 128, 1)
+    assert tiles(512, 8192, 4096) == (128, 128, 1)
     # Wider outputs keep split 128 x 64 tiles up to 128 rows, from K 4096.
     assert tiles(104, 12288, 8192) == (128, 64, 1)
     assert _mm_a16w16_decode_tiles(104, 12288, 2048) is None
     assert _mm_a16w16_decode_tiles(160, 16384, 8192) is None
-    # Outside 65 to 320 rows.
+    # Outside 65 to 512 rows.
     assert _mm_a16w16_decode_tiles(64, 1024, 8192) is None
-    assert _mm_a16w16_decode_tiles(321, 1024, 8192) is None
+    assert _mm_a16w16_decode_tiles(513, 1024, 8192) is None

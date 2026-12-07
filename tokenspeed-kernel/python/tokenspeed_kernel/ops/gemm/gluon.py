@@ -2043,10 +2043,10 @@ if platform.is_cdna5:
     # Rows and columns where the dense WMMA GEMM beat hipBLASLt (torch.mm) in
     # HIP-graph replays on MI455X over cold weight copies, Muse Spark TP4/TP8
     # projections (256 to 8192 outputs, K 1024 to 8192): 1.1x to 7.7x through
-    # 320 rows. LM-head shards (16384 and more outputs) tied or lost past 8
-    # rows, and past 320 rows the two trade places.
+    # 512 rows, which covers mixed rounds of 32 requests' verify rows plus a
+    # prompt. LM-head shards (16384 and more outputs) tied or lost past 8 rows.
     _MM_A16W16_GFX1250_MAX_N = 8192
-    _MM_A16W16_GFX1250_MAX_M = 320
+    _MM_A16W16_GFX1250_MAX_M = 512
 
     def _supports_mm_a16w16_gfx1250(m: int, n: int, k: int) -> bool:
         if k % 128 or n % 16:
