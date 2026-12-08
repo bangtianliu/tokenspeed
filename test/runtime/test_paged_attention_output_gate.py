@@ -21,7 +21,8 @@
 """PagedAttention.attend's rmsnorm_output_gate: the decode of a backend that
 gates its own output receives the gate; every other forward returns the
 separate weightless_rmsnorm_gated_sigmoid of the attention output, without
-pinning the gate in a breakable capture."""
+pinning the gate in a breakable capture, and gating only the real rows of a
+padded replay."""
 
 import os
 import sys
@@ -34,6 +35,7 @@ from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     active_forward,
+    current_valid_rows,
     weak_ref_tensor,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -185,3 +187,61 @@ def test_captured_extend_gates_without_pinning_the_gate():
             inputs[:rows].normal_(generator=generator)
             capture.replay()
             torch.testing.assert_close(outputs[:rows], reference(inputs[:rows]))
+
+
+class _VarlenBackend:
+    """An extend backend with a varlen kernel's row contract: under a padded
+    replay it returns only the real rows (its query rows, times two)."""
+
+    def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx):
+        rows = current_valid_rows()
+        rows = q.shape[0] if rows is None else rows
+        return q[:rows].reshape(rows, -1) * 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_padded_replay_gates_the_real_rows_of_the_attention_output():
+    """The gate crosses the break with the bucket's rows inside the dataclass,
+    which the break does not narrow, while the varlen output has the real
+    rows only."""
+    bucket, live, eps = 16, 5, 1e-6
+    width = HEADS * HEAD_DIM
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    w_qg = torch.randn(width, 2 * width, device="cuda", generator=generator).bfloat16()
+    inputs = torch.zeros(bucket, width, device="cuda", dtype=torch.bfloat16)
+    layer = PagedAttention(HEADS, HEAD_DIM, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        attn_backend=_VarlenBackend(),
+        token_to_kv_pool=None,
+        bs=1,
+    )
+
+    def forward():
+        q, gate = (inputs @ w_qg).split(width, dim=-1)
+        return layer.attend(
+            q.contiguous().view(bucket, HEADS, HEAD_DIM),
+            None,
+            None,
+            ctx,
+            rmsnorm_output_gate=RMSNormOutputGate(gate.contiguous(), eps),
+        )
+
+    with active_forward(ctx):
+        forward()
+        torch.cuda.synchronize()
+        capture = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+        with capture:
+            output = forward()
+        inputs[:live].normal_(generator=generator)
+        capture.replay(valid_rows=live)
+    torch.cuda.synchronize()
+    # The bucket's own projection, so the GEMM rounds the real rows alike.
+    q, gate = (inputs @ w_qg)[:live].split(width, dim=-1)
+    expected = weightless_rmsnorm_gated_sigmoid(
+        (q * 2).contiguous(), gate.contiguous(), HEADS, HEAD_DIM, eps, False
+    )
+    assert torch.equal(output[:live], expected)
+    assert torch.count_nonzero(output[live:]) == 0
