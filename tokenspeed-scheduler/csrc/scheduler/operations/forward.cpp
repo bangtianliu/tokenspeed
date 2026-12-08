@@ -313,8 +313,8 @@ std::optional<CopyInPoint> Scheduler::promptEndCopyInPoint(const Request& reques
 RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgress& cache_progress,
                                        std::int32_t num_computed_tokens, std::int32_t prefix_granularity,
                                        bool stream_completed_to_host, PublicationPoint point,
-                                       bool allow_state_checkpoint, bool preserve_source_blocks,
-                                       bool publish_to_cache) {
+                                       bool allow_state_checkpoint, bool preserve_source_blocks, bool publish_to_cache,
+                                       std::int32_t endpoint_lookback_tokens) {
     if (!publish_to_cache) {
         // Without prefix caching no forward writes an in-forward checkpoint
         // (inForwardStateCheckpoint), so nothing is waiting to be published.
@@ -373,6 +373,9 @@ RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgres
             .state_checkpoint_pages = state_checkpoint_pages,
             .state_checkpoint_blocks = cache_progress.published_state_checkpoint_blocks,
             .checkpoint_lifecycle = cache_progress.published_checkpoint_lifecycle,
+            .sliding_lookback_tokens = point != PublicationPoint::kChunk && num_computed_tokens == request.PrefillSize()
+                                           ? endpoint_lookback_tokens
+                                           : 0,
             .boundary_kind =
                 point == PublicationPoint::kChunk ? CacheBoundaryKind::kChunk : CacheBoundaryKind::kEndpoint,
             .stream_completed_to_host = stream_completed_to_host,
@@ -702,7 +705,8 @@ std::optional<Scheduler::InPlacePrefillAdmission> Scheduler::tryAdmitPrefillWith
     const RequestProgress progress = AdvanceRequestProgress(
         request, cache_progress, request.NumComputedTokens(), coordinator_.PrefixGranularity(),
         config_.StreamsDeviceCacheToHost(), PublicationPoint::kChunk, /*allow_state_checkpoint=*/false,
-        /*preserve_source_blocks=*/config_.role == Role::kP, /*publish_to_cache=*/config_.PublishesCompletedPages());
+        /*preserve_source_blocks=*/config_.role == Role::kP, /*publish_to_cache=*/config_.PublishesCompletedPages(),
+        /*endpoint_lookback_tokens=*/0);
     std::vector<BlockTable>& tables = request.BlockTablesRef();
     std::vector<GroupDemand> demands =
         MakeGroupDemands(tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{prefill_tokens}},
@@ -744,7 +748,8 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
     const RequestProgress progress = AdvanceRequestProgress(
         request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
         config_.StreamsDeviceCacheToHost(), PublicationPoint::kChunk, /*allow_state_checkpoint=*/false,
-        /*preserve_source_blocks=*/config_.role == Role::kP, /*publish_to_cache=*/config_.PublishesCompletedPages());
+        /*preserve_source_blocks=*/config_.role == Role::kP, /*publish_to_cache=*/config_.PublishesCompletedPages(),
+        /*endpoint_lookback_tokens=*/0);
     std::vector<GroupDemand> demands = MakeGroupDemands(resources.block_tables, config_.cache_groups,
                                                         GroupDemand{.extent = DenseGrowth{reserve_tokens}},
                                                         StateStep{.kind = StateStep::Kind::kRelease});
@@ -1105,7 +1110,8 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
                                    ends_at_junction || ends_at_state_checkpoint ? PublicationPoint::kStateCheckpoint
                                                                                 : PublicationPoint::kChunk,
                                    /*allow_state_checkpoint=*/true, /*preserve_source_blocks=*/config_.role == Role::kP,
-                                   /*publish_to_cache=*/config_.PublishesCompletedPages());
+                                   /*publish_to_cache=*/config_.PublishesCompletedPages(),
+                                   /*endpoint_lookback_tokens=*/0);
         // The covered-page watermark advances only with a committed streaming
         // admission, so it is read from this attempt's progress and written
         // back beside the commit.
@@ -1295,7 +1301,8 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
                                    prompt_end ? PublicationPoint::kOwnerContinues : PublicationPoint::kChunk,
                                    /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 || prompt_end,
                                    /*preserve_source_blocks=*/config_.role == Role::kP,
-                                   /*publish_to_cache=*/config_.PublishesCompletedPages());
+                                   /*publish_to_cache=*/config_.PublishesCompletedPages(),
+                                   /*endpoint_lookback_tokens=*/config_.sliding_endpoint_lookback_tokens);
         // The covered-page watermark advances only with a committed streaming
         // admission, so it is read from this attempt's progress and written
         // back beside the commit.
@@ -1548,7 +1555,8 @@ void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& 
                                /*stream_completed_to_host=*/false, PublicationPoint::kFinal,
                                /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 ||
                                    (config_.role != Role::kD && num_computed_tokens <= victim.PrefillSize()),
-                               /*preserve_source_blocks=*/false, /*publish_to_cache=*/true);
+                               /*preserve_source_blocks=*/false, /*publish_to_cache=*/true,
+                               /*endpoint_lookback_tokens=*/0);
     if (progress.completed_pages) {
         // A publication is a KV-event mutation: its pages from
         // CacheCoordinator::FirstPublishedPage (the newly hashed decode pages
@@ -1653,7 +1661,8 @@ std::optional<ImageShortfall> Scheduler::imageShortfall(const Request& request) 
                                /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 ||
                                    (config_.role != Role::kD && num_computed_tokens <= request.PrefillSize()),
                                /*preserve_source_blocks=*/false,
-                               /*publish_to_cache=*/true);  // as publishCompletedPrefix does
+                               /*publish_to_cache=*/true,  // as publishCompletedPrefix does
+                               /*endpoint_lookback_tokens=*/0);
     return tier_transfers_
         .SplitRetractionImage(
             request.BlockTablesRef(), num_computed_tokens,

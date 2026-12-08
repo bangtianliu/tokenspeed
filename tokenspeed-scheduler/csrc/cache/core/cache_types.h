@@ -291,6 +291,11 @@ struct CheckpointPublication {
     std::int32_t state_checkpoint_pages{0};
     std::span<CacheBlockRef> state_checkpoint_blocks{};
     std::shared_ptr<CheckpointLifecycle> checkpoint_lifecycle;
+    // A prompt end's sliding-window lookback in tokens
+    // (SchedulerConfig::sliding_endpoint_lookback_tokens): each sliding group
+    // also publishes the windows behind the page boundaries down to this many
+    // tokens below the newest one. 0 everywhere else.
+    std::int32_t sliding_lookback_tokens{0};
     // Which kind of boundary the publication ends on (eviction provenance).
     CacheBoundaryKind boundary_kind{CacheBoundaryKind::kChunk};
     // Prefill streams newly published history and state to Host. Decode

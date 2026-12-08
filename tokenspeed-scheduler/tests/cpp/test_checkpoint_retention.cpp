@@ -586,7 +586,7 @@ TEST(CheckpointRetention, ResumeGapCountsNewRequestsSinceTheCheckpointsLastUse) 
 }
 
 TEST(CheckpointRetention, DefaultIsSixteenBatchesOfNewRequests) {
-    SchedulerConfig config;
+    SchedulerConfig config{};
     config.max_batch_size = 8;
     config.max_resident_requests = config.max_batch_size;
     EXPECT_EQ(config.CheckpointRetentionRequests(), 128);

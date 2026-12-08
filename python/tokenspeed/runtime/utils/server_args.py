@@ -725,6 +725,11 @@ class ServerArgs:
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
     kvstore_evict_tail_checkpoints_first: bool = False
+    # Tokens below the newest page boundary whose sliding-window blocks a
+    # prompt end also publishes (--sliding-endpoint-lookback-tokens). Required
+    # for a model with a non-replayable sliding-window cache group under prefix
+    # caching (scheduler_config_from_args); None elsewhere means 0.
+    sliding_endpoint_lookback_tokens: int | None = None
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
     kvstore_storage_backend_extra_config: str | None = None
@@ -1133,6 +1138,11 @@ class ServerArgs:
     def validate_prefix_cache_eviction(self) -> None:
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
+        if (
+            self.sliding_endpoint_lookback_tokens is not None
+            and self.sliding_endpoint_lookback_tokens < 0
+        ):
+            raise ValueError("--sliding-endpoint-lookback-tokens must be >= 0.")
         if self.kvstore_evict_tail_checkpoints_first and (
             self.kvstore_write_policy != "write_back"
             or self.prefix_cache_evict_policy != "lru"
@@ -4698,6 +4708,18 @@ class ServerArgs:
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
             "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--sliding-endpoint-lookback-tokens",
+            type=int,
+            default=ServerArgs.sliding_endpoint_lookback_tokens,
+            help="At a prompt end, every sliding-window cache group also publishes the "
+            "windows behind the page boundaries up to this many tokens below the newest "
+            "one, so a next turn that diverges up to that far before the prompt end "
+            "resumes at the page boundary below its divergence. 0 publishes only the "
+            "windows behind the newest page boundary and the prompt end. A multiple of "
+            "the cache page; required for a model with a non-replayable sliding-window "
+            "cache group under prefix caching.",
         )
         parser.add_argument(
             "--kvstore-evict-tail-checkpoints-first",

@@ -126,6 +126,7 @@ def make_config(
     *,
     prefix_cache_evict_policy: str,
     evict_host_tail_checkpoints_first: bool,
+    sliding_endpoint_lookback_tokens: int,
     prefix_cache_gds_prefill_cost: Sequence[float] | None,
     prefix_cache_gds_disk_block_costs: Sequence[float],
     max_resident_requests: int,
@@ -266,6 +267,13 @@ def make_config(
             conversation published two turns back, unless another request
             shares it. Requires ``state_checkpoint_in_forward`` outside the
             decode role.
+        sliding_endpoint_lookback_tokens:
+            ``--sliding-endpoint-lookback-tokens``: at a prompt end, every
+            sliding-window group also publishes the windows behind the page
+            boundaries up to this many tokens below the newest one, so a next
+            turn that diverges up to that far before the prompt end resumes
+            at the page boundary below its divergence. 0 publishes only the
+            windows behind the newest page boundary and the prompt end.
         drop_short_prompt_end_checkpoints:
             On a prefill server with ``--enable-state-checkpoint-in-forward``:
             when a prompt is too short for the in-forward checkpoint and
@@ -372,6 +380,7 @@ def make_config(
         cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
     if evict_host_tail_checkpoints_first:
         cfg.evict_host_tail_checkpoints_first = True
+    cfg.sliding_endpoint_lookback_tokens = sliding_endpoint_lookback_tokens
     if prefix_cache_gds_prefill_cost is not None:
         cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost
     if prefix_cache_gds_disk_block_costs:

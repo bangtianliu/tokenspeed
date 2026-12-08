@@ -343,6 +343,7 @@ def test_make_config_requires_and_maps_the_host_write_policy():
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
         evict_host_tail_checkpoints_first=False,
+        sliding_endpoint_lookback_tokens=0,
         num_device_pages=32,
         max_scheduled_tokens=64,
         max_batch_size=8,
@@ -804,6 +805,77 @@ def test_superseded_checkpoint_demotion_comes_with_in_forward_checkpoints(
     assert cfg.demote_superseded_state_checkpoints is enabled
 
 
+@pytest.mark.parametrize(
+    "flags, lookback", [([], 0), (["--sliding-endpoint-lookback-tokens", "64"], 64)]
+)
+def test_the_sliding_endpoint_lookback_reaches_the_scheduler(flags, lookback):
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.sliding_endpoint_lookback_tokens == lookback
+
+
+def _sliding_specs(*, replayable: bool):
+    specs = _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    specs.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="swa",
+            block_granularity=16,
+            total_pages=64,
+            attn_kind=ts.AttnKind.SlidingWindow,
+            sliding_window_tokens=32,
+            replayable=replayable,
+        )
+    ]
+    return specs
+
+
+def test_a_sliding_window_model_must_state_the_endpoint_lookback():
+    # Its sliding groups publish windows, and the lookback decides which turns
+    # resume from the cache: no implicit value.
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8"])
+    with pytest.raises(ValueError, match="--sliding-endpoint-lookback-tokens"):
+        _config(args, _sliding_specs(replayable=False))
+    stated = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--sliding-endpoint-lookback-tokens",
+            "64",
+        ]
+    )
+    cfg = _config(stated, _sliding_specs(replayable=False))
+    assert cfg.sliding_endpoint_lookback_tokens == 64
+
+
+@pytest.mark.parametrize(
+    "flags, replayable",
+    [([], True), (["--disable-prefix-caching", "--disable-kvstore"], False)],
+    ids=["replayable", "no-prefix-cache"],
+)
+def test_a_sliding_group_that_publishes_no_window_needs_no_lookback(flags, replayable):
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    cfg = _config(args, _sliding_specs(replayable=replayable))
+    assert cfg.sliding_endpoint_lookback_tokens == 0
+
+
+def test_a_negative_sliding_endpoint_lookback_is_refused():
+    with pytest.raises(ValueError, match="sliding-endpoint-lookback-tokens"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--max-num-seqs",
+                "8",
+                "--sliding-endpoint-lookback-tokens",
+                "-1",
+            ]
+        )
+
+
 def test_a_decode_server_demotes_no_checkpoint():
     # A decode server computes no prompt and writes no in-forward checkpoint,
     # so a PD launcher may pass the flag to both roles.
@@ -1116,6 +1188,8 @@ def test_write_back_beside_a_sliding_window_group_starts():
                 "prefill",
                 "--kvstore-write-policy",
                 policy,
+                "--sliding-endpoint-lookback-tokens",
+                "0",
             ]
         )
         return _config(args, specs)
@@ -1334,6 +1408,7 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
         evict_host_tail_checkpoints_first=False,
+        sliding_endpoint_lookback_tokens=0,
         num_device_pages=32,
         max_scheduled_tokens=64,
         max_batch_size=8,

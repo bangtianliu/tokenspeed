@@ -298,10 +298,14 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     if (completed.state_checkpoint_pages > 0) {
         boundaries.push_back(completed.state_checkpoint_pages * prefix_granularity_);
     }
-    if (completed.first_new_prefix_page < hashed_prefix_pages) {
-        const std::int32_t boundary_tokens = hashed_prefix_pages * prefix_granularity_;
-        if (boundaries.empty() || boundaries.back() != boundary_tokens) {
-            boundaries.push_back(boundary_tokens);
+    // A prompt end's lookback publishes the windows behind every page boundary
+    // in [S - lookback, S], S the newest one, even when S itself was published
+    // earlier: one run of blocks from the window behind S - lookback up to S.
+    const std::int32_t newest_boundary = hashed_prefix_pages * prefix_granularity_;
+    const bool looks_back = completed.sliding_lookback_tokens > 0 && newest_boundary > 0;
+    if (completed.first_new_prefix_page < hashed_prefix_pages || looks_back) {
+        if (boundaries.empty() || boundaries.back() != newest_boundary) {
+            boundaries.push_back(newest_boundary);
         }
     }
     if (tail_blocks > 0) {
@@ -309,7 +313,15 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     }
     const std::int32_t state_checkpoint_tokens = completed.state_checkpoint_pages * prefix_granularity_;
     for (const std::int32_t boundary_tokens : boundaries) {
-        const BlockRange window = SlidingWindowBlocks(static_cast<std::int32_t>(group_index), boundary_tokens);
+        BlockRange window = SlidingWindowBlocks(static_cast<std::int32_t>(group_index), boundary_tokens);
+        if (looks_back && boundary_tokens == newest_boundary) {
+            const std::int32_t lowest_boundary = std::max(0, newest_boundary - completed.sliding_lookback_tokens);
+            window.first =
+                lowest_boundary == 0
+                    ? 0
+                    : std::min(window.first,
+                               SlidingWindowBlocks(static_cast<std::int32_t>(group_index), lowest_boundary).first);
+        }
         const BlockRange sink_blocks = SinkBlocksBelow(static_cast<std::int32_t>(group_index), window);
         if (window.first >= window.past_end && sink_blocks.first >= sink_blocks.past_end) {
             continue;

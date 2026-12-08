@@ -1246,17 +1246,17 @@ TEST_F(CheckpointDemotionSuite, TheFlagRequiresInForwardCheckpointsAndActsOnlyWi
 
 // The next turn after a one-chunk turn on the fused role, with a full group
 // and a sliding window of two pages (8 tokens) and no State group, as in a
-// model whose target layers are full or sliding attention. A turn publishes
-// the sliding window only behind its newest page boundary and its prompt end,
-// so a next turn that keeps the whole prompt (D == P) resumes at P, and one
-// that diverges three pages before P resumes where an older window was
-// published: nothing, after a single turn. Each case also runs from the Host
-// alone (write-through, Device cache cleared before the next turn).
+// model whose target layers are full or sliding attention. A prompt end
+// publishes the window behind its newest page boundary S and behind the prompt
+// end, and with a lookback of k tokens (sliding_endpoint_lookback_tokens) the
+// windows behind every page boundary down to S - k. Each case also runs from
+// the Host alone (write-through, Device cache cleared before the next turn).
 class NextTurnAfterOneChunkSuite : public CheckpointDemotionSuite {
 protected:
     SchedulerConfig MakeConfig() override {
         SchedulerConfig cfg = CheckpointDemotionSuite::MakeConfig();
-        cfg.max_scheduled_tokens = 64;  // every prompt below is one chunk
+        cfg.max_scheduled_tokens = chunk_tokens_;
+        cfg.sliding_endpoint_lookback_tokens = lookback_;
         return cfg;
     }
 
@@ -1269,10 +1269,12 @@ protected:
         CheckpointDemotionSuite::SetUp();
     }
 
-    // Runs turn 1 of `prompt_tokens`, then probes a next turn keeping its
-    // first `kept` tokens plus six new ones; from the Host alone when
-    // `from_host`. Returns where the next turn resumes.
-    std::int32_t NextTurnResume(std::int32_t prompt_tokens, std::int32_t kept, bool from_host) {
+    // Runs turn 1 of `prompt_tokens` with a lookback of `lookback` tokens,
+    // then probes a next turn keeping its first `kept` tokens plus six new
+    // ones; from the Host alone when `from_host`. Returns where the next turn
+    // resumes.
+    std::int32_t NextTurnResume(std::int32_t lookback, std::int32_t prompt_tokens, std::int32_t kept, bool from_host) {
+        lookback_ = lookback;
         Rebuild(/*demote=*/false, /*device_pages=*/257, /*host_pages=*/from_host ? 257 : 0);
         const std::vector<std::int32_t> prompt = MakeTokens(prompt_tokens);
         EXPECT_EQ(Turn("t1", prompt), 0);
@@ -1281,50 +1283,165 @@ protected:
         }
         return ProbeResume("t2", Extend(First(prompt, kept), 7000, 6));
     }
+
+    static std::int32_t PageBelow(std::int32_t tokens) { return tokens - tokens % kP; }
+
+    // A fused turn that decodes `decodes` tokens past its first one before it
+    // finishes; returns the prompt and its outputs.
+    std::vector<std::int32_t> TurnWithDecodes(const std::string& id, std::vector<std::int32_t> tokens,
+                                              std::int32_t decodes) {
+        EXPECT_EQ(Prefill(id, tokens), 0);
+        tokens.push_back(900);
+        for (std::int32_t step = 0; step < decodes; ++step) {
+            AckWriteBacks(PlanOnce());
+            SendForwardDone(id, {901 + step});
+            tokens.push_back(901 + step);
+        }
+        SendFinish(id);
+        AckWriteBacks(PlanOnce());
+        AckWriteBacks(PlanOnce());
+        return tokens;
+    }
+
+    std::int32_t lookback_{0};
+    std::int32_t chunk_tokens_{256};  // every prompt below is one chunk
 };
 
+TEST_F(NextTurnAfterOneChunkSuite, AStatedLookbackIsANonNegativeMultipleOfThePage) {
+    lookback_ = -kP;
+    EXPECT_THROW(Rebuild(/*demote=*/false, /*device_pages=*/257, /*host_pages=*/0), std::invalid_argument);
+    lookback_ = kP + 1;
+    EXPECT_THROW(Rebuild(/*demote=*/false, /*device_pages=*/257, /*host_pages=*/0), std::invalid_argument);
+    lookback_ = 2 * kP;
+    EXPECT_NO_THROW(Rebuild(/*demote=*/false, /*device_pages=*/257, /*host_pages=*/0));
+}
+
+// Only the prompt end looks back: a chunk end below it publishes the window
+// behind its own newest boundary alone.
+TEST_F(NextTurnAfterOneChunkSuite, AChunkEndDoesNotLookBack) {
+    chunk_tokens_ = 24;  // a 42-token prompt ends its first chunk at 24
+    for (const std::int32_t lookback : {0, kP}) {
+        for (const bool from_host : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "k=" << lookback << " from_host=" << from_host);
+            EXPECT_EQ(NextTurnResume(lookback, /*prompt_tokens=*/42, /*kept=*/23, from_host), 0)
+                << "the window behind 20 lies below the chunk end at 24";
+            EXPECT_EQ(NextTurnResume(lookback, /*prompt_tokens=*/42, /*kept=*/25, from_host), 24);
+        }
+    }
+}
+
+// Only the prompt end looks back. Past it, each decode that completes a page
+// publishes the window behind that boundary, so a next turn diverging inside
+// the decoded tokens resumes at its page boundary under any lookback.
+TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingInsideTheDecodedTokensResumesAtItsPageBoundary) {
+    for (const std::int32_t lookback : {0, kP}) {
+        for (const std::int32_t prompt_tokens : {40, 42}) {
+            for (const bool from_host : {false, true}) {
+                for (const std::int32_t kept : {45, 51, 57, 60}) {
+                    SCOPED_TRACE(testing::Message() << "k=" << lookback << " P=" << prompt_tokens
+                                                    << " from_host=" << from_host << " D=" << kept);
+                    lookback_ = lookback;
+                    Rebuild(/*demote=*/false, /*device_pages=*/257, /*host_pages=*/from_host ? 257 : 0);
+                    const std::vector<std::int32_t> turn =
+                        TurnWithDecodes("t1", MakeTokens(prompt_tokens), /*decodes=*/61 - prompt_tokens);
+                    if (from_host) {
+                        ASSERT_TRUE(scheduler_->ClearL1Cache());
+                    }
+                    EXPECT_EQ(ProbeResume("t2", Extend(First(turn, kept), 7000, 6)), PageBelow(kept));
+                }
+            }
+        }
+    }
+}
+
 TEST_F(NextTurnAfterOneChunkSuite, ATurnKeepingTheWholePromptResumesAtItsEnd) {
-    for (const bool from_host : {false, true}) {
-        for (const std::int32_t prompt_tokens : {40, 42}) {
-            SCOPED_TRACE(testing::Message() << "from_host=" << from_host << " P=" << prompt_tokens);
-            EXPECT_EQ(NextTurnResume(prompt_tokens, /*kept=*/prompt_tokens, from_host), prompt_tokens);
+    for (const std::int32_t lookback : {0, kP, 3 * kP}) {
+        for (const bool from_host : {false, true}) {
+            for (const std::int32_t prompt_tokens : {40, 42}) {
+                SCOPED_TRACE(testing::Message()
+                             << "k=" << lookback << " from_host=" << from_host << " P=" << prompt_tokens);
+                EXPECT_EQ(NextTurnResume(lookback, prompt_tokens, /*kept=*/prompt_tokens, from_host), prompt_tokens);
+            }
         }
     }
 }
 
-// The turn-boundary back-off: the window behind floor(D) slid out of turn 1's
-// table unpublished, so the match falls back to the previous published window.
-// A fix that keeps the sliding pages of [P - window - k, P] for a re-render of
-// up to k tokens resumes these at floor(D) = P - 12 (aligned) / 28 (unaligned).
-TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingThreePagesBeforeTheEndFallsBackToAnOlderWindow) {
-    for (const bool from_host : {false, true}) {
-        for (const std::int32_t prompt_tokens : {40, 42}) {
-            SCOPED_TRACE(testing::Message() << "from_host=" << from_host << " P=" << prompt_tokens);
-            EXPECT_EQ(NextTurnResume(prompt_tokens, /*kept=*/prompt_tokens - 3 * kP, from_host), 0);
-        }
-    }
-}
-
-// A divergence D inside the page before S = floor(P / 4) * 4 (the re-render
-// of a partial last block): no window was published behind floor(D), so the
-// match falls back to the previous published window, here nothing. Publishing
-// the window behind S - 4 at a prompt end resumes these at floor(D) = 36.
-TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingInThePageBeforeTheNewestBoundaryFallsBack) {
-    for (const bool from_host : {false, true}) {
-        for (const auto& [prompt_tokens, kept] :
-             {std::pair{42, 37}, std::pair{42, 39}, std::pair{40, 37}, std::pair{40, 39}}) {
-            SCOPED_TRACE(testing::Message() << "from_host=" << from_host << " P=" << prompt_tokens << " D=" << kept);
-            EXPECT_EQ(NextTurnResume(prompt_tokens, kept, from_host), 0);
-        }
-    }
-}
-
-// Between S and an unaligned P the match resumes at S, whose window is
-// published.
+// Between S and an unaligned prompt end the match resumes at S, whose window
+// is published whatever the lookback.
 TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingInsideTheTailResumesAtTheNewestBoundary) {
-    for (const bool from_host : {false, true}) {
-        SCOPED_TRACE(testing::Message() << "from_host=" << from_host);
-        EXPECT_EQ(NextTurnResume(/*prompt_tokens=*/42, /*kept=*/41, from_host), 40);
+    for (const std::int32_t lookback : {0, kP}) {
+        for (const bool from_host : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "k=" << lookback << " from_host=" << from_host);
+            EXPECT_EQ(NextTurnResume(lookback, /*prompt_tokens=*/42, /*kept=*/41, from_host), 40);
+        }
+    }
+}
+
+// A divergence D in the page before S (S = 40 for both prompt ends): without a
+// lookback no window was published behind floor(D) = 36, so the match falls
+// back to the previous published window, here nothing; a lookback of one page
+// publishes it.
+TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingInThePageBeforeTheNewestBoundaryNeedsALookbackOfOnePage) {
+    for (const std::int32_t lookback : {0, kP, 3 * kP}) {
+        for (const bool from_host : {false, true}) {
+            for (const auto& [prompt_tokens, kept] :
+                 {std::pair{42, 37}, std::pair{42, 39}, std::pair{40, 37}, std::pair{40, 39}}) {
+                SCOPED_TRACE(testing::Message() << "k=" << lookback << " from_host=" << from_host
+                                                << " P=" << prompt_tokens << " D=" << kept);
+                EXPECT_EQ(NextTurnResume(lookback, prompt_tokens, kept, from_host), lookback == 0 ? 0 : 36);
+            }
+        }
+    }
+}
+
+// D three pages before the prompt end: S - D is 12 (P = 40) or 10 (P = 42),
+// beyond a lookback of one page and within one of three, which reaches the
+// page below D through windows behind several boundaries.
+TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingThreePagesBeforeTheEndResumesWithinTheLookback) {
+    for (const std::int32_t lookback : {0, kP, 3 * kP}) {
+        for (const bool from_host : {false, true}) {
+            for (const std::int32_t prompt_tokens : {40, 42}) {
+                SCOPED_TRACE(testing::Message()
+                             << "k=" << lookback << " from_host=" << from_host << " P=" << prompt_tokens);
+                const std::int32_t kept = prompt_tokens - 3 * kP;
+                EXPECT_EQ(NextTurnResume(lookback, prompt_tokens, kept, from_host),
+                          lookback == 3 * kP ? PageBelow(kept) : 0);
+            }
+        }
+    }
+}
+
+// A conversation whose every turn re-renders its previous prompt's last 5
+// tokens and adds 20, more than the window: a turn's prompt end leaves the
+// blocks below S - window unpublished, so without a lookback each turn falls
+// back to the run below the previous turn's resume point (its own span grows
+// turn by turn); a lookback of two pages resumes every turn at the page below
+// its divergence.
+TEST_F(NextTurnAfterOneChunkSuite, AConversationEditingEachPromptEndResumesBelowEachDivergence) {
+    constexpr std::int32_t kReRendered = 5;
+    constexpr std::int32_t kNew = 20;
+    for (const std::int32_t lookback : {0, 2 * kP}) {
+        for (const bool from_host : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "k=" << lookback << " from_host=" << from_host);
+            lookback_ = lookback;
+            Rebuild(/*demote=*/false, /*device_pages=*/257, /*host_pages=*/from_host ? 257 : 0);
+            std::vector<std::int32_t> prompt = MakeTokens(22);
+            ASSERT_EQ(Turn("c0", prompt), 0);
+            for (std::int32_t turn = 1; turn < 8; ++turn) {
+                const auto kept = static_cast<std::int32_t>(prompt.size()) - kReRendered;
+                prompt = Extend(First(prompt, kept), 10000 * turn, kNew);
+                if (from_host) {
+                    ASSERT_TRUE(scheduler_->ClearL1Cache());
+                }
+                const std::int32_t resumed = Turn("c" + std::to_string(turn), prompt);
+                SCOPED_TRACE(testing::Message() << "turn " << turn << " D=" << kept);
+                if (lookback > 0) {
+                    EXPECT_EQ(resumed, PageBelow(kept));
+                } else {
+                    EXPECT_EQ(resumed, 0) << "the only published windows lie above D or at nothing";
+                }
+            }
+        }
     }
 }
 
