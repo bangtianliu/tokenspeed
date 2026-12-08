@@ -66,11 +66,15 @@ enum class PublicationPoint {
 // reached, independently of the live-state policy. The returned spans view
 // cache_progress, which must outlive their use. Without publish_to_cache
 // (SchedulerConfig::PublishesCompletedPages: nothing would reuse the pages) it
-// hashes nothing and states only the computed tokens.
+// hashes nothing and states only the computed tokens. With
+// looks_back_at_prompt_end, a publication at the prompt end also publishes
+// the sliding window one cache page below its newest page boundary
+// (CheckpointPublication::publishes_window_one_page_back); no other does.
 RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgress& cache_progress,
                                        std::int32_t num_computed_tokens, std::int32_t prefix_granularity,
                                        bool stream_completed_to_host, PublicationPoint point,
-                                       bool allow_state_checkpoint, bool preserve_source_blocks, bool publish_to_cache);
+                                       bool allow_state_checkpoint, bool preserve_source_blocks, bool publish_to_cache,
+                                       bool looks_back_at_prompt_end);
 
 // Computes the updated shared_l2_covered_prefix_pages watermark for a streaming
 // admission before that admission registers completed.prefix_hashes into the

@@ -291,6 +291,9 @@ struct CheckpointPublication {
     std::int32_t state_checkpoint_pages{0};
     std::span<CacheBlockRef> state_checkpoint_blocks{};
     std::shared_ptr<CheckpointLifecycle> checkpoint_lifecycle;
+    // Set at a prompt end: each sliding group also publishes the window
+    // behind the page boundary one cache page below the newest one.
+    bool publishes_window_one_page_back{false};
     // Which kind of boundary the publication ends on (eviction provenance).
     CacheBoundaryKind boundary_kind{CacheBoundaryKind::kChunk};
     // Prefill streams newly published history and state to Host. Decode

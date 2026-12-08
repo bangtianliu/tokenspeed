@@ -7431,7 +7431,9 @@ protected:
         SchedulerConfig cfg{};
         cfg.prefix_granularity = 2;
         cfg.device_allocator.total_pages = 64;
-        cfg.host_allocator.total_pages = 7;  // 6 usable + the null placeholder (page 0, device convention)
+        // 7 usable pages hold one prompt's 4 Full + 3 SWA keys; the 3rd SWA page is
+        // the prompt end's window one page back.
+        cfg.host_allocator.total_pages = 8;  // 7 usable + the null placeholder (page 0, device convention)
         cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
         cfg.max_scheduled_tokens = 64;
         cfg.max_batch_size = 8;
@@ -7451,7 +7453,8 @@ protected:
     }
 
     // Prefill -> finalize; the finalize round registers the prompt's page
-    // hashes and streams every completed Full+SWA page.
+    // hashes and streams every completed Full page and the SWA pages of the
+    // windows behind the newest page boundary and one page back.
     ExecutionPlan RunToFinalize(const RequestSpec& spec) {
         Submit(spec);
         PlanOnce();  // prefill
@@ -7480,23 +7483,24 @@ TEST_F(StreamingSinkSuite, RegisteredPagesEmitWriteBackAndIndexOnDone) {
 
     ExecutionPlan finalize = RunToFinalize(MakeRequestSpec("r1", /*num_pages=*/4));
     auto stream_wb = FindWriteBack(finalize);
-    ASSERT_TRUE(stream_wb.has_value()) << "finalize must stream the 4 Full + 2 SWA completed pages";
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
+    ASSERT_TRUE(stream_wb.has_value()) << "finalize must stream the 4 Full + 3 SWA completed pages";
     ASSERT_EQ(stream_wb->op_ids.size(), 1u);
-    EXPECT_EQ(stream_wb->src_pages.at(0).size(), 6u);
-    EXPECT_EQ(stream_wb->dst_pages.at(0).size(), 6u);
+    EXPECT_EQ(stream_wb->src_pages.at(0).size(), 7u);
+    EXPECT_EQ(stream_wb->dst_pages.at(0).size(), 7u);
     EXPECT_EQ(stream_wb->source_pinned, std::vector<bool>{true}) << "an ordinary publication pins its sources";
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "nothing indexed until WriteBackDone";
     EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 0);
 
     ExecutionPlan finish = FinishAndReap("r1");
     EXPECT_FALSE(FindWriteBack(finish).has_value()) << "already-streamed prefill pages must not rewrite at finish";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 6)
-        << "the six sources stay pinned until the ACK: the finished request's other pages return, these do not";
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 7)
+        << "the seven sources stay pinned until the ACK: the finished request's other pages return, these do not";
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0);
 
     SendWriteBackDone(stream_wb->op_ids.at(0));
     PlanOnce();
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "the ACK returns the pinned sources";
 }
 
@@ -7509,7 +7513,7 @@ TEST_F(StreamingSinkSuite, DuplicateRegistrationsAreDroppedAtDrain) {
     EXPECT_FALSE(FindWriteBack(FinishAndReap("r1")).has_value());
     SendWriteBackDone(stream_wb1->op_ids.at(0));
     PlanOnce();
-    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     ASSERT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
 
     // Identical tokens, recomputed in full: capped at 0 tokens, r2's probe
@@ -7520,16 +7524,17 @@ TEST_F(StreamingSinkSuite, DuplicateRegistrationsAreDroppedAtDrain) {
     EXPECT_FALSE(FindWriteBack(finalize2).has_value()) << "already-indexed keys must not re-emit a write-back";
     // r1's finish found the Host pool fully in flight, so its tail never
     // reached Host; r2's identical tail is the first store of that key and
-    // replaces two committed, unpinned entries in the 6-page pool.
+    // (The pool's 7th page holds the prompt end's window one page back.)
+    // replaces two committed, unpinned entries in the 7-page pool.
     ExecutionPlan finish2 = FinishAndReap("r2");
     auto finish_wb2 = FindWriteBack(finish2);
     ASSERT_TRUE(finish_wb2.has_value());
     EXPECT_EQ(finish_wb2->src_pages.at(0).size(), 2u) << "the tail with token 9001, in both groups";
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 2)
         << "duplicate candidates are unpinned at drain; only the tail's sources are pinned";
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 5);
     SendWriteBackDone(finish_wb2->op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
 }
 
@@ -7540,8 +7545,9 @@ TEST_F(StreamingSinkSuite, HostPoolExhaustionSkipsSilently) {
     auto stream_wb1 = FindWriteBack(finalize1);
     ASSERT_TRUE(stream_wb1.has_value());
     EXPECT_FALSE(FindWriteBack(FinishAndReap("r1")).has_value());
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 6) << "r1's six sources stay pinned in flight";
-    ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 0) << "r1 holds all 6 host pages in flight";
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
+    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 7) << "r1's seven sources stay pinned in flight";
+    ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 0) << "r1 holds all 7 host pages in flight";
 
     ExecutionPlan finalize2 = RunToFinalize(MakeRequestSpec("r2", /*num_pages=*/4, /*start=*/501));
     EXPECT_FALSE(FindWriteBack(finalize2).has_value())
@@ -7549,11 +7555,11 @@ TEST_F(StreamingSinkSuite, HostPoolExhaustionSkipsSilently) {
     ExecutionPlan finish2 = FinishAndReap("r2");
     EXPECT_FALSE(FindWriteBack(finish2).has_value())
         << "finish-created candidates must also skip a fully-consumed host pool";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 6)
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 7)
         << "dropped candidates pin nothing; only r1's in-flight sources are held";
 
     SendWriteBackDone(stream_wb1->op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "everything balances after r1's commit";
 }
 
@@ -7563,24 +7569,26 @@ TEST_F(StreamingSinkSuite, CommittedColdEntriesAreReplacedWhenHostPoolIsFull) {
     ASSERT_TRUE(stream_wb1.has_value());
     EXPECT_FALSE(FindWriteBack(FinishAndReap("r1")).has_value());
     SendWriteBackDone(stream_wb1->op_ids.at(0));
-    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 0);
 
     ExecutionPlan finalize2 = RunToFinalize(MakeRequestSpec("r2", /*num_pages=*/4, /*start=*/501));
     auto stream_wb2 = FindWriteBack(finalize2);
     ASSERT_TRUE(stream_wb2.has_value()) << "committed, unpinned Host entries are replaceable";
-    EXPECT_EQ(stream_wb2->src_pages.at(0).size(), 6u);
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
+    EXPECT_EQ(stream_wb2->src_pages.at(0).size(), 7u);
     EXPECT_FALSE(FindWriteBack(FinishAndReap("r2")).has_value());
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "old keys are removed before replacement D2H";
     SendWriteBackDone(stream_wb2->op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
 }
 
 TEST_F(StreamingSinkSuite, SameRoundDuplicateKeysDedupeAtDrain) {
-    // Host pool with headroom (12 usable) so duplicates are dropped by the drain's batch
+    // Each prompt's 7th key is its prompt end's window one page back.
+    // Host pool with headroom (14 usable) so duplicates are dropped by the drain's batch
     // dedupe, NOT by pool exhaustion: two IDENTICAL prompts registering in one round drain
-    // 12 candidates into 6 pairs.
-    config_.host_allocator.total_pages = 13;
+    // 14 candidates into 7 pairs.
+    config_.host_allocator.total_pages = 15;
     config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
@@ -7594,8 +7602,8 @@ TEST_F(StreamingSinkSuite, SameRoundDuplicateKeysDedupeAtDrain) {
     auto stream_wb = FindWriteBack(finalize);
     ASSERT_TRUE(stream_wb.has_value());
     ASSERT_EQ(stream_wb->op_ids.size(), 1u);
-    EXPECT_EQ(stream_wb->src_pages.at(0).size(), 6u) << "each Full+SWA key must be emitted at most once";
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 6) << "duplicates must not consume extra host pages";
+    EXPECT_EQ(stream_wb->src_pages.at(0).size(), 7u) << "each Full+SWA key must be emitted at most once";
+    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 7) << "duplicates must not consume extra host pages";
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0);
 
     // Both prompts end with the same generated tokens, so their tails share
@@ -7608,18 +7616,18 @@ TEST_F(StreamingSinkSuite, SameRoundDuplicateKeysDedupeAtDrain) {
     EXPECT_EQ(tail_wb->src_pages.at(0).size(), 2u);
     SendForwardDone("r2", {9002});
     EXPECT_FALSE(FindWriteBack(PlanOnce()).has_value()) << "same-round duplicates must be dropped";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 8)
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 9)
         << "one pinned source per emitted key; the dropped duplicates pin nothing";
 
     SendWriteBackDone(stream_wb->op_ids.at(0));
     SendWriteBackDone(tail_wb->op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 8);
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 4) << "the eight cached host pages remain occupied";
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
+    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 5) << "the nine cached host pages remain occupied";
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "the ACKs return the pinned sources";
 }
 
 TEST_F(StreamingSinkSuite, MidDrainPoolFillEmitsPartialOp) {
-    // 4 usable host pages against 6 candidates: the drain emits the 4 that fit and drops the
+    // 4 usable host pages against 7 candidates: the drain emits the 4 that fit and drops the
     // rest -- a partial op IS the contract when the pool fills mid-batch.
     config_.host_allocator.total_pages = 5;
     config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
@@ -7648,13 +7656,14 @@ TEST_F(StreamingSinkSuite, DuplicateWriteBackDoneIsIgnored) {
     const std::int32_t free_after_reap = scheduler_->AvailableLcmBlocks();
 
     SendWriteBackDone(stream_wb->op_ids.at(0));
-    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     const std::int32_t free_after_ack = scheduler_->AvailableLcmBlocks();
-    EXPECT_EQ(free_after_ack, free_after_reap + 6) << "the ack publishes host entries and returns the six pins";
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
+    EXPECT_EQ(free_after_ack, free_after_reap + 7) << "the ack publishes host entries and returns the seven pins";
 
     // A replayed ack must be a no-op (the ledger already retired the op).
     SendWriteBackDone(stream_wb->op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_after_ack);
 }
 
@@ -7709,8 +7718,9 @@ protected:
         return write_backs;
     }
 
-    // r1 (tokens 1..8, two generated) indexes 8 host entries (4 Full + 2 SWA
-    // at finalize, the one-token tail in both groups at finish); two churn
+    // r1 (tokens 1..8, two generated) indexes 9 host entries (4 Full + 3 SWA
+    // at finalize: the window behind 8 and the one a page back; the one-token
+    // tail in both groups at finish); two churn
     // requests then flood the free list so r1's pages survive ONLY on the
     // host tier (one churn evicts six of r1's eight; the second, finding the
     // pool full, evicts the oldest entries first: r1's last two).
@@ -7720,9 +7730,9 @@ protected:
         for (const auto& wb : wb1) {
             SendWriteBackDone(wb.op_ids.at(0));
         }
-        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 8);
+        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
         // Host cache entries retain their host blocks until host eviction.
-        ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 40);
+        ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 39);
 
         for (const auto& [id, start] : {std::pair{"churn", 501}, std::pair{"churn2", 801}}) {
             auto wb3 = RunSinkLifecycle(MakeRequestSpec(id, /*num_pages=*/5, start));
@@ -7731,7 +7741,8 @@ protected:
                 SendWriteBackDone(wb.op_ids.at(0));
             }
         }
-        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 26) << "per churn 5 Full + 2 SWA + its tail in both groups";
+        // Each churn's 3rd SWA page is its prompt end's window one page back.
+        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 29) << "per churn 5 Full + 3 SWA + its tail in both groups";
         ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 16) << "every seeding request fully retired";
     }
 };
@@ -7853,12 +7864,14 @@ TEST_F(HostHitSuite, AbandonedAdmissionUnpins) {
     Submit(MakeRequestSpec("filler", /*num_pages=*/5, /*start=*/701));
     PlanOnce();
     SendForwardDone("filler", {9001});
-    ExecutionPlan filler_finalize = PlanOnce();  // finalization slides three expired SWA pages: free = 7
+    // Finalization slides three expired SWA pages, but the one a page behind
+    // the newest boundary stays pinned by its write-back: free = 6.
+    ExecutionPlan filler_finalize = PlanOnce();
     auto filler_wb = FindWriteBack(filler_finalize);
     ASSERT_TRUE(filler_wb.has_value());
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 7);
+    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 6);
 
-    // r2's host match takes 6 pins, but the gate needs 4 + 6 ext > 7 free: the
+    // r2's host match takes 6 pins, but the gate needs 4 + 6 ext > 6 free: the
     // abandoning return must give the pins back.
     Submit(MakeRequestSpec("r2", /*num_pages=*/5));
     ExecutionPlan blocked = PlanOnce();

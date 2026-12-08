@@ -177,7 +177,8 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
         finishCheckpointIsDead(request, progress) ? PublicationPoint::kChunk : PublicationPoint::kFinal,
         /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 ||
             (config_.role != Role::kD && num_computed_tokens <= request.PrefillSize()),
-        /*preserve_source_blocks=*/false, /*publish_to_cache=*/config_.PublishesCompletedPages());
+        /*preserve_source_blocks=*/false, /*publish_to_cache=*/config_.PublishesCompletedPages(),
+        /*looks_back_at_prompt_end=*/true);
     if (completed.completed_pages) {
         registerKvEventPublication(request, progress.prefix_hashes, *completed.completed_pages);
         coordinator_.CacheCompletedBlocks(request.BlockTablesRef(), completed, progress.access_epoch);

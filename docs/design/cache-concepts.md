@@ -187,7 +187,9 @@ Two quantities anchor the vocabulary:
   wherever it stopped writing — its prompt end, a junction cut, its finish or
   retraction (`hash@T`, the same chained hash over the page's first `T mod P`
   tokens). Two requests share cache below the longest published boundary that
-  is a prefix of both.
+  is a prefix of both. A sliding-window group serves a boundary only when the
+  window behind it was published too; at a prompt end, the window one page
+  back is published too (`scheduler.md`).
 * **`block_granularity`** — the number of tokens covered by one block-table
   slot (one `CacheBlock`) of a history group. This is the unit in which
   kind-agnostic code (admission, capacity planning, PD slot selection)

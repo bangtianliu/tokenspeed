@@ -369,16 +369,16 @@ TEST_F(GptOssShapeSuite, APromptOneTokenShorterThanAFinishedOneResumesAtItsLastP
     PlanOnce();
 
     // X[:-37]: 239 tokens, probed up to 238. The full group holds pages 0..2,
-    // but the sliding group publishes only the lookback behind its newest
-    // boundary (256) and its tails; the blocks behind 192 slid out of X's
-    // table unpublished, so no boundary below 256 is resumable.
+    // and X's prompt end published the sliding window one page behind its
+    // newest boundary (256), so the hit is the page boundary 192 (0 without that
+    // prompt-end lookback window).
     std::vector<std::int32_t> cut(prompt.begin(), prompt.end() - 37);
     Submit(RequestSpec{.request_id = "z", .tokens = cut, .max_new_tokens = 4});
     const ExecutionPlan cut_plan = PlanOnce();
     const ForwardBatch* cut_batch = FindForwardBatch(cut_plan);
     ASSERT_NE(cut_batch, nullptr);
     ASSERT_EQ(cut_batch->request_ids, std::vector<std::string>{"z"});
-    EXPECT_EQ(cut_batch->extend_prefix_lens, std::vector<std::int32_t>{0});
+    EXPECT_EQ(cut_batch->extend_prefix_lens, std::vector<std::int32_t>{192});
 }
 
 class GptOssShapeWithWholePagesSuite : public GptOssShapeSuite {
