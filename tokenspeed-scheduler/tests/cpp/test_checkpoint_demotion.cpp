@@ -1244,5 +1244,66 @@ TEST_F(CheckpointDemotionSuite, TheFlagRequiresInForwardCheckpointsAndActsOnlyWi
     EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), 0u);
 }
 
+// The next turn after a one-chunk turn on the fused role, with a full group
+// and a sliding window of two pages (8 tokens) and no State group, as in a
+// model whose target layers are full or sliding attention. A turn publishes
+// the sliding window only behind its newest page boundary and its prompt end,
+// so a next turn that keeps the whole prompt (D == P) resumes at P, and one
+// that diverges three pages before P resumes where an older window was
+// published: nothing, after a single turn. Each case also runs from the Host
+// alone (write-through, Device cache cleared before the next turn).
+class NextTurnAfterOneChunkSuite : public CheckpointDemotionSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = CheckpointDemotionSuite::MakeConfig();
+        cfg.max_scheduled_tokens = 64;  // every prompt below is one chunk
+        return cfg;
+    }
+
+    void SetUp() override {
+        role_ = Role::kFused;
+        demote_ = false;
+        in_forward_ = false;
+        group_ids_ = {"full"};
+        window_tokens_ = 2 * kP;
+        CheckpointDemotionSuite::SetUp();
+    }
+
+    // Runs turn 1 of `prompt_tokens`, then probes a next turn keeping its
+    // first `kept` tokens plus six new ones; from the Host alone when
+    // `from_host`. Returns where the next turn resumes.
+    std::int32_t NextTurnResume(std::int32_t prompt_tokens, std::int32_t kept, bool from_host) {
+        Rebuild(/*demote=*/false, /*device_pages=*/257, /*host_pages=*/from_host ? 257 : 0);
+        const std::vector<std::int32_t> prompt = MakeTokens(prompt_tokens);
+        EXPECT_EQ(Turn("t1", prompt), 0);
+        if (from_host) {
+            EXPECT_TRUE(scheduler_->ClearL1Cache());
+        }
+        return ProbeResume("t2", Extend(First(prompt, kept), 7000, 6));
+    }
+};
+
+TEST_F(NextTurnAfterOneChunkSuite, ATurnKeepingTheWholePromptResumesAtItsEnd) {
+    for (const bool from_host : {false, true}) {
+        for (const std::int32_t prompt_tokens : {40, 42}) {
+            SCOPED_TRACE(testing::Message() << "from_host=" << from_host << " P=" << prompt_tokens);
+            EXPECT_EQ(NextTurnResume(prompt_tokens, /*kept=*/prompt_tokens, from_host), prompt_tokens);
+        }
+    }
+}
+
+// The turn-boundary back-off: the window behind floor(D) slid out of turn 1's
+// table unpublished, so the match falls back to the previous published window.
+// A fix that keeps the sliding pages of [P - window - k, P] for a re-render of
+// up to k tokens resumes these at floor(D) = P - 12 (aligned) / 28 (unaligned).
+TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingThreePagesBeforeTheEndFallsBackToAnOlderWindow) {
+    for (const bool from_host : {false, true}) {
+        for (const std::int32_t prompt_tokens : {40, 42}) {
+            SCOPED_TRACE(testing::Message() << "from_host=" << from_host << " P=" << prompt_tokens);
+            EXPECT_EQ(NextTurnResume(prompt_tokens, /*kept=*/prompt_tokens - 3 * kP, from_host), 0);
+        }
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
