@@ -301,6 +301,7 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     // A prompt end's lookback publishes the windows behind every page boundary
     // in [S - lookback, S], S the newest one, even when S itself was published
     // earlier: one run of blocks from the window behind S - lookback up to S.
+    // Re-publishing S's own window then only refreshes those blocks' access.
     const std::int32_t newest_boundary = hashed_prefix_pages * prefix_granularity_;
     const bool looks_back = completed.sliding_lookback_tokens > 0 && newest_boundary > 0;
     if (completed.first_new_prefix_page < hashed_prefix_pages || looks_back) {

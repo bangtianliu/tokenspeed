@@ -170,7 +170,8 @@ void SchedulerConfig::Validate() const {
     if (sliding_endpoint_lookback_tokens < 0 ||
         (prefix_granularity > 0 && sliding_endpoint_lookback_tokens % prefix_granularity != 0)) {
         throw std::invalid_argument(
-            "Scheduler: sliding_endpoint_lookback_tokens must be a non-negative multiple of prefix_granularity");
+            "Scheduler: sliding_endpoint_lookback_tokens (--sliding-endpoint-lookback-tokens) must be a "
+            "non-negative multiple of prefix_granularity (the cache page)");
     }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(

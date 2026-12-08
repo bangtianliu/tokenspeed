@@ -1394,6 +1394,22 @@ TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingInThePageBeforeTheNewestBoundar
     }
 }
 
+// The P role publishes its prompt end at the hand-off's finish rather than at
+// a first decode; the lookback applies there alike.
+TEST_F(NextTurnAfterOneChunkSuite, APrefillRoleFinishLooksBackLikeAFusedPromptEnd) {
+    role_ = Role::kP;
+    for (const std::int32_t lookback : {0, kP}) {
+        for (const bool from_host : {false, true}) {
+            for (const auto& [prompt_tokens, kept] : {std::pair{42, 37}, std::pair{40, 39}, std::pair{42, 41}}) {
+                SCOPED_TRACE(testing::Message() << "k=" << lookback << " from_host=" << from_host
+                                                << " P=" << prompt_tokens << " D=" << kept);
+                const std::int32_t expected = kept >= 40 ? 40 : (lookback == 0 ? 0 : 36);
+                EXPECT_EQ(NextTurnResume(lookback, prompt_tokens, kept, from_host), expected);
+            }
+        }
+    }
+}
+
 // D three pages before the prompt end: S - D is 12 (P = 40) or 10 (P = 42),
 // beyond a lookback of one page and within one of three, which reaches the
 // page below D through windows behind several boundaries.

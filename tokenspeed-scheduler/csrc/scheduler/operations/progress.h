@@ -66,9 +66,9 @@ enum class PublicationPoint {
 // reached, independently of the live-state policy. The returned spans view
 // cache_progress, which must outlive their use. Without publish_to_cache
 // (SchedulerConfig::PublishesCompletedPages: nothing would reuse the pages) it
-// hashes nothing and states only the computed tokens. A non-chunk point at
-// the prompt end carries endpoint_lookback_tokens as its sliding-window
-// lookback (CheckpointPublication::sliding_lookback_tokens); other points carry 0.
+// hashes nothing and states only the computed tokens. A publication at the
+// prompt end carries endpoint_lookback_tokens as its sliding-window lookback
+// (CheckpointPublication::sliding_lookback_tokens); any other carries 0.
 RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgress& cache_progress,
                                        std::int32_t num_computed_tokens, std::int32_t prefix_granularity,
                                        bool stream_completed_to_host, PublicationPoint point,
