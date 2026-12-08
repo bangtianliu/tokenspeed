@@ -298,12 +298,12 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     if (completed.state_checkpoint_pages > 0) {
         boundaries.push_back(completed.state_checkpoint_pages * prefix_granularity_);
     }
-    // A prompt end's lookback publishes the windows behind every page boundary
-    // in [S - lookback, S], S the newest one, even when S itself was published
-    // earlier: one run of blocks from the window behind S - lookback up to S.
-    // Re-publishing S's own window then only refreshes those blocks' access.
+    // A prompt end also publishes the window behind S - page, S the newest
+    // boundary, even when S itself was published earlier: one run of blocks
+    // from the window behind S - page up to S. Re-publishing S's own window
+    // then only refreshes those blocks' access.
     const std::int32_t newest_boundary = hashed_prefix_pages * prefix_granularity_;
-    const bool looks_back = completed.sliding_lookback_tokens > 0 && newest_boundary > 0;
+    const bool looks_back = completed.publishes_window_one_page_back && newest_boundary > 0;
     if (completed.first_new_prefix_page < hashed_prefix_pages || looks_back) {
         if (boundaries.empty() || boundaries.back() != newest_boundary) {
             boundaries.push_back(newest_boundary);
@@ -316,12 +316,11 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     for (const std::int32_t boundary_tokens : boundaries) {
         BlockRange window = SlidingWindowBlocks(static_cast<std::int32_t>(group_index), boundary_tokens);
         if (looks_back && boundary_tokens == newest_boundary) {
-            const std::int32_t lowest_boundary = std::max(0, newest_boundary - completed.sliding_lookback_tokens);
-            window.first =
-                lowest_boundary == 0
-                    ? 0
-                    : std::min(window.first,
-                               SlidingWindowBlocks(static_cast<std::int32_t>(group_index), lowest_boundary).first);
+            const std::int32_t page_back = newest_boundary - prefix_granularity_;
+            window.first = page_back == 0
+                               ? 0
+                               : std::min(window.first,
+                                          SlidingWindowBlocks(static_cast<std::int32_t>(group_index), page_back).first);
         }
         const BlockRange sink_blocks = SinkBlocksBelow(static_cast<std::int32_t>(group_index), window);
         if (window.first >= window.past_end && sink_blocks.first >= sink_blocks.past_end) {

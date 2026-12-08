@@ -7431,6 +7431,8 @@ protected:
         SchedulerConfig cfg{};
         cfg.prefix_granularity = 2;
         cfg.device_allocator.total_pages = 64;
+        // 7 usable pages hold one prompt's 4 Full + 3 SWA keys; the 3rd SWA page is
+        // the prompt end's window one page back.
         cfg.host_allocator.total_pages = 8;  // 7 usable + the null placeholder (page 0, device convention)
         cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
         cfg.max_scheduled_tokens = 64;
@@ -7481,6 +7483,7 @@ TEST_F(StreamingSinkSuite, RegisteredPagesEmitWriteBackAndIndexOnDone) {
 
     ExecutionPlan finalize = RunToFinalize(MakeRequestSpec("r1", /*num_pages=*/4));
     auto stream_wb = FindWriteBack(finalize);
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
     ASSERT_TRUE(stream_wb.has_value()) << "finalize must stream the 4 Full + 3 SWA completed pages";
     ASSERT_EQ(stream_wb->op_ids.size(), 1u);
     EXPECT_EQ(stream_wb->src_pages.at(0).size(), 7u);
@@ -7521,6 +7524,7 @@ TEST_F(StreamingSinkSuite, DuplicateRegistrationsAreDroppedAtDrain) {
     EXPECT_FALSE(FindWriteBack(finalize2).has_value()) << "already-indexed keys must not re-emit a write-back";
     // r1's finish found the Host pool fully in flight, so its tail never
     // reached Host; r2's identical tail is the first store of that key and
+    // (The pool's 7th page holds the prompt end's window one page back.)
     // replaces two committed, unpinned entries in the 7-page pool.
     ExecutionPlan finish2 = FinishAndReap("r2");
     auto finish_wb2 = FindWriteBack(finish2);
@@ -7541,6 +7545,7 @@ TEST_F(StreamingSinkSuite, HostPoolExhaustionSkipsSilently) {
     auto stream_wb1 = FindWriteBack(finalize1);
     ASSERT_TRUE(stream_wb1.has_value());
     EXPECT_FALSE(FindWriteBack(FinishAndReap("r1")).has_value());
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
     ASSERT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 7) << "r1's seven sources stay pinned in flight";
     ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 0) << "r1 holds all 7 host pages in flight";
 
@@ -7570,6 +7575,7 @@ TEST_F(StreamingSinkSuite, CommittedColdEntriesAreReplacedWhenHostPoolIsFull) {
     ExecutionPlan finalize2 = RunToFinalize(MakeRequestSpec("r2", /*num_pages=*/4, /*start=*/501));
     auto stream_wb2 = FindWriteBack(finalize2);
     ASSERT_TRUE(stream_wb2.has_value()) << "committed, unpinned Host entries are replaceable";
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
     EXPECT_EQ(stream_wb2->src_pages.at(0).size(), 7u);
     EXPECT_FALSE(FindWriteBack(FinishAndReap("r2")).has_value());
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "old keys are removed before replacement D2H";
@@ -7578,6 +7584,7 @@ TEST_F(StreamingSinkSuite, CommittedColdEntriesAreReplacedWhenHostPoolIsFull) {
 }
 
 TEST_F(StreamingSinkSuite, SameRoundDuplicateKeysDedupeAtDrain) {
+    // Each prompt's 7th key is its prompt end's window one page back.
     // Host pool with headroom (14 usable) so duplicates are dropped by the drain's batch
     // dedupe, NOT by pool exhaustion: two IDENTICAL prompts registering in one round drain
     // 14 candidates into 7 pairs.
@@ -7651,6 +7658,7 @@ TEST_F(StreamingSinkSuite, DuplicateWriteBackDoneIsIgnored) {
     SendWriteBackDone(stream_wb->op_ids.at(0));
     ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 7);
     const std::int32_t free_after_ack = scheduler_->AvailableLcmBlocks();
+    // The 7th key / 3rd SWA page is the prompt end's window one page back.
     EXPECT_EQ(free_after_ack, free_after_reap + 7) << "the ack publishes host entries and returns the seven pins";
 
     // A replayed ack must be a no-op (the ledger already retired the op).
@@ -7733,6 +7741,7 @@ protected:
                 SendWriteBackDone(wb.op_ids.at(0));
             }
         }
+        // Each churn's 3rd SWA page is its prompt end's window one page back.
         ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 29) << "per churn 5 Full + 3 SWA + its tail in both groups";
         ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 16) << "every seeding request fully retired";
     }

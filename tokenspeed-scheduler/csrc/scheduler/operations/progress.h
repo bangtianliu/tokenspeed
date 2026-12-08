@@ -68,8 +68,8 @@ enum class PublicationPoint {
 // (SchedulerConfig::PublishesCompletedPages: nothing would reuse the pages) it
 // hashes nothing and states only the computed tokens. With
 // looks_back_at_prompt_end, a publication at the prompt end also publishes
-// the sliding windows one cache page below its newest page boundary
-// (CheckpointPublication::sliding_lookback_tokens); any other looks back 0.
+// the sliding window one cache page below its newest page boundary
+// (CheckpointPublication::publishes_window_one_page_back); no other does.
 RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgress& cache_progress,
                                        std::int32_t num_computed_tokens, std::int32_t prefix_granularity,
                                        bool stream_completed_to_host, PublicationPoint point,

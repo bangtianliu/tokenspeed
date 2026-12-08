@@ -375,8 +375,7 @@ RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgres
             .checkpoint_lifecycle = cache_progress.published_checkpoint_lifecycle,
             // Chunk-end callers pass false; a prompt end's finish may publish
             // as kChunk (finishCheckpointIsDead) and still looks back.
-            .sliding_lookback_tokens =
-                looks_back_at_prompt_end && num_computed_tokens == request.PrefillSize() ? prefix_granularity : 0,
+            .publishes_window_one_page_back = looks_back_at_prompt_end && num_computed_tokens == request.PrefillSize(),
             .boundary_kind =
                 point == PublicationPoint::kChunk ? CacheBoundaryKind::kChunk : CacheBoundaryKind::kEndpoint,
             .stream_completed_to_host = stream_completed_to_host,

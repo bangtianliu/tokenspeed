@@ -370,7 +370,8 @@ TEST_F(GptOssShapeSuite, APromptOneTokenShorterThanAFinishedOneResumesAtItsLastP
 
     // X[:-37]: 239 tokens, probed up to 238. The full group holds pages 0..2,
     // and X's prompt end published the sliding window one page behind its
-    // newest boundary (256), so the hit is the page boundary 192.
+    // newest boundary (256), so the hit is the page boundary 192 (0 without that
+    // prompt-end lookback window).
     std::vector<std::int32_t> cut(prompt.begin(), prompt.end() - 37);
     Submit(RequestSpec{.request_id = "z", .tokens = cut, .max_new_tokens = 4});
     const ExecutionPlan cut_plan = PlanOnce();

@@ -317,7 +317,7 @@ public:
     // What publishing `completed` covers in one group -- every newly hashed
     // page plus the tail's blocks of a prefix-closed group, the blocks holding
     // the window behind the newest boundary of a sliding group (at a prompt
-    // end, the windows behind every page boundary its lookback reaches), slot 1 of a
+    // end, also the window one page below it), slot 1 of a
     // State group at a non-chunk point, nothing for a replayable one.
     std::vector<PublishedRange> CompletedBlockRanges(std::size_t group_index, const CompletedPages& completed) const;
     // Asserts a request's progress is one the store can publish.
