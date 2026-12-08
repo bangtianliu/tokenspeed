@@ -1305,5 +1305,28 @@ TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingThreePagesBeforeTheEndFallsBack
     }
 }
 
+// A divergence D inside the page before S = floor(P / 4) * 4 (the re-render
+// of a partial last block): no window was published behind floor(D), so the
+// match falls back to the previous published window, here nothing. Publishing
+// the window behind S - 4 at a prompt end resumes these at floor(D) = 36.
+TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingInThePageBeforeTheNewestBoundaryFallsBack) {
+    for (const bool from_host : {false, true}) {
+        for (const auto& [prompt_tokens, kept] :
+             {std::pair{42, 37}, std::pair{42, 39}, std::pair{40, 37}, std::pair{40, 39}}) {
+            SCOPED_TRACE(testing::Message() << "from_host=" << from_host << " P=" << prompt_tokens << " D=" << kept);
+            EXPECT_EQ(NextTurnResume(prompt_tokens, kept, from_host), 0);
+        }
+    }
+}
+
+// Between S and an unaligned P the match resumes at S, whose window is
+// published.
+TEST_F(NextTurnAfterOneChunkSuite, ATurnDivergingInsideTheTailResumesAtTheNewestBoundary) {
+    for (const bool from_host : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "from_host=" << from_host);
+        EXPECT_EQ(NextTurnResume(/*prompt_tokens=*/42, /*kept=*/41, from_host), 40);
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
