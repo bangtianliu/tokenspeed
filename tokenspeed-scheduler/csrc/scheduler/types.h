@@ -262,17 +262,6 @@ struct SchedulerConfig {
     // Requires state_checkpoint_in_forward, except on the D role, where it has
     // no effect; so does a model without State groups.
     bool demote_superseded_state_checkpoints{false};
-    // At a prompt end, each sliding-window group also publishes the blocks
-    // behind every page boundary down to this many tokens before the newest
-    // one (the blocks [S - k - window, S) for S the newest page boundary and k
-    // this value), so a next turn diverging up to k tokens before the prompt
-    // end resumes at the page boundary below its divergence instead of falling
-    // back to the previous turn's resume point (docs/design/scheduler.md
-    // §1). Blocks the request already reclaimed are skipped. 0 publishes
-    // only the windows behind the newest page boundary and the tail.
-    // No default: every construction site states it (value-initialization,
-    // `SchedulerConfig cfg{}`, states 0).
-    std::int32_t sliding_endpoint_lookback_tokens;
     // Under cache pressure, a State checkpoint more than
     // checkpoint_retention_leaf_distance from the newest checkpoint on its
     // branch ranks as if last used this many new requests ago, or at its own

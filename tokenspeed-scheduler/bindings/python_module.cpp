@@ -315,7 +315,6 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("drop_short_prompt_end_checkpoints", &tokenspeed::SchedulerConfig::drop_short_prompt_end_checkpoints)
         .def_rw("demote_superseded_state_checkpoints",
                 &tokenspeed::SchedulerConfig::demote_superseded_state_checkpoints)
-        .def_rw("sliding_endpoint_lookback_tokens", &tokenspeed::SchedulerConfig::sliding_endpoint_lookback_tokens)
         .def_rw("evict_host_tail_checkpoints_first", &tokenspeed::SchedulerConfig::evict_host_tail_checkpoints_first)
         .def_rw("prefix_cache_evict_policy", &tokenspeed::SchedulerConfig::prefix_cache_evict_policy)
         .def_rw("prefix_cache_gds_prefill_cost", &tokenspeed::SchedulerConfig::prefix_cache_gds_prefill_cost)

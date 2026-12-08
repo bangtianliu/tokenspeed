@@ -318,20 +318,16 @@ partial block and needs no copy-in (`cache-concepts.md`, copy-in). Every other c
 its completed full pages.
 
 A prompt end publishes each sliding group's window behind its newest page
-boundary `S` and behind the prompt end; the blocks below `S - window` that a
-one-chunk prompt computed slide out of the table unpublished. A next turn
-diverging before `S` (a client that edits the end of the history) then finds
-no window at the page below its divergence and resumes where an older window
-was published: the previous turn's resume point or a chunk end.
-`SchedulerConfig::sliding_endpoint_lookback_tokens` (k) makes the prompt end
-also publish the blocks `[S - k - window, S)`, the windows behind every page
-boundary down to `S - k`, so such a turn resumes at the page below its
-divergence when it lies within k of `S`. The cost is k / page extra blocks per
-sliding group per turn; 0 keeps the narrower publication. Only the prompt end
-looks back: a chunk end below it is a resume point already, and past it each
-decode that completes a page publishes the window behind that boundary. The
-server flag `--sliding-endpoint-lookback-tokens` has no default for a model
-whose sliding groups publish windows: k sets which turns resume from cache.
+boundary `S`, the window one page back (behind `S - page`), and the window
+behind the prompt end; the blocks below `S - page - window` that a one-chunk
+prompt computed slide out of the table unpublished. A next turn diverging in
+the page before `S` (a client that edits the end of the history) resumes at
+the page below its divergence; one diverging further back finds no window
+there and resumes where an older window was published: the previous turn's
+resume point or a chunk end. The cost is one more page of blocks per sliding
+group per turn. Only the prompt end looks back: a chunk end below it is a
+resume point already, and past it each decode that completes a page publishes
+the window behind that boundary.
 
 The trade-off: a junction publishes one checkpoint, and reaching past a
 missing window moves it from the producer's chunk end below the coverage

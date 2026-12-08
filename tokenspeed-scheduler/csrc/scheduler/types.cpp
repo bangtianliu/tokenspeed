@@ -167,12 +167,6 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: non-default --short-prefill-aging requires short-prefill-first scheduling");
     }
-    if (sliding_endpoint_lookback_tokens < 0 ||
-        (prefix_granularity > 0 && sliding_endpoint_lookback_tokens % prefix_granularity != 0)) {
-        throw std::invalid_argument(
-            "Scheduler: sliding_endpoint_lookback_tokens (--sliding-endpoint-lookback-tokens) must be a "
-            "non-negative multiple of prefix_granularity (the cache page)");
-    }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(
             "Scheduler: prefill_chunk_yield_tokens (--prefill-chunk-yield-tokens) must be >= 0");

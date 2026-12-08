@@ -188,8 +188,8 @@ Two quantities anchor the vocabulary:
   retraction (`hash@T`, the same chained hash over the page's first `T mod P`
   tokens). Two requests share cache below the longest published boundary that
   is a prefix of both. A sliding-window group serves a boundary only when the
-  window behind it was published too; which windows a prompt end publishes is
-  set by `sliding_endpoint_lookback_tokens` (`scheduler.md`).
+  window behind it was published too; at a prompt end, the window one page
+  back is published too (`scheduler.md`).
 * **`block_granularity`** — the number of tokens covered by one block-table
   slot (one `CacheBlock`) of a history group. This is the unit in which
   kind-agnostic code (admission, capacity planning, PD slot selection)

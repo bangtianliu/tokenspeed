@@ -26,7 +26,6 @@ from collections.abc import Callable
 
 import torch
 from tokenspeed_engine.scheduler import (
-    AttnKind,
     DiskConfig,
     PeerConfig,
     SchedulerConfig,
@@ -321,29 +320,6 @@ def request_length_limits(
     return max_model_len, max_req_input_len
 
 
-def _sliding_endpoint_lookback_tokens(server_args, cache_groups) -> int:
-    """The prompt-end sliding-window lookback the scheduler runs with.
-
-    It changes which turns resume from the cache, so a model whose sliding
-    groups publish (non-replayable, prefix caching on) must state it; any other
-    model publishes no sliding window and takes 0.
-    """
-    lookback = server_args.sliding_endpoint_lookback_tokens
-    publishes_windows = server_args.enable_prefix_caching and any(
-        group.attn_kind == AttnKind.SlidingWindow and not group.replayable
-        for group in cache_groups
-    )
-    if lookback is None:
-        if publishes_windows:
-            raise ValueError(
-                "--sliding-endpoint-lookback-tokens is required for a model with a "
-                "sliding-window cache group under prefix caching (0 keeps the "
-                "prompt end's window publication as is)."
-            )
-        return 0
-    return lookback
-
-
 def scheduler_config_from_args(
     server_args,
     specs,
@@ -441,9 +417,6 @@ def scheduler_config_from_args(
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
         prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
         evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
-        sliding_endpoint_lookback_tokens=_sliding_endpoint_lookback_tokens(
-            server_args, specs.cache_groups
-        ),
         prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
         prefix_cache_gds_disk_block_costs=(
             [
