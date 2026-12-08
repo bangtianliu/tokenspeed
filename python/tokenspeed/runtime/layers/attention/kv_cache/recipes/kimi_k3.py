@@ -79,6 +79,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     scatter_stored_dtype_name,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    DRAFT_SLIDING_ATTENTION,
     FULL_ATTENTION,
     LINEAR_ATTENTION,
     CacheGroupDeclaration,
@@ -86,7 +87,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 
 _SLIDING_ATTENTION = "sliding_attention"
-DRAFT_SLIDING_ATTENTION = "draft_sliding_attention"
 _DRAFT_PAGE_STRIDE_ALIGNMENT_BYTES = 16
 
 _KIMI_K3_LAYERS = 93
@@ -194,33 +194,6 @@ class KimiK3Recipe(CacheRecipe):
     @override
     def num_target_layers(self) -> int:
         return len(self.target_group_ids)
-
-    @cached_property
-    def draft_window_tokens(self) -> int | None:
-        """The window a block draft whose every layer slides retains, or None
-        when the draft joins the full-attention group.
-
-        Such a draft owns a sliding-window group: its layers read nothing
-        older than the window, so the group keeps that window rather than the
-        whole history. KVP leaves it unsharded: PD cannot transfer a GQA
-        draft's K/V head rows out of a page-sharded group, and MLA DCP decode
-        reads no sliding window, so an MLA draft whose layers all slide is
-        configured without KVP (``MLAConfig.generate``), as every GQA draft is.
-        """
-        config = self.draft_attn_config
-        softmax = config.component(SoftmaxAttnConfig) if self.num_draft_layers else None
-        if (
-            not isinstance(softmax, (MHAConfig, MLAConfig))
-            or isinstance(softmax, DSAConfig)
-            or not config.draft_block_decode
-        ):
-            return None
-        hf_config = getattr(self.draft_model_config, "hf_config", None)
-        if hf_config is None:
-            return None
-        from tokenspeed.runtime.models.dflash import get_dflash_window_tokens
-
-        return get_dflash_window_tokens(hf_config, self.num_draft_layers)
 
     @cached_property
     def group_ids(self) -> tuple[str, ...]:

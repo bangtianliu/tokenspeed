@@ -199,6 +199,11 @@ def _ceil_div(dividend: int, divisor: int) -> int:
 # Qwen3.5 checkpoints spell full attention "attention").
 FULL_ATTENTION = "full_attention"
 LINEAR_ATTENTION = "linear_attention"
+# The group id of a block draft whose every layer slides
+# (``CacheRecipe.draft_window_tokens``). Its layers keep the label
+# "sliding_attention"; the distinct id keeps them out of a target sliding
+# group with another window.
+DRAFT_SLIDING_ATTENTION = "draft_sliding_attention"
 
 # layer_type label -> cache-group kind. GPT-OSS uses the first two, Qwen3.5
 # GDN layers use "linear_attention"; unknown labels raise.
