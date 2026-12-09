@@ -36,7 +36,7 @@ its own activation row, and the K order is fixed by ``TILES`` and ``BK``.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 
 # Every weight byte of a GEMV is read once a step (a launch serves at most 16
@@ -217,20 +217,21 @@ def store_pair_rows(x_smem, mb, region: gl.constexpr, k0):
     """Poll the launch's BF16 rows, values ``k0 ..`` (``k0`` even), from
     mailbox ``region``, which holds each row as BF16 pairs (element 0 in a
     payload's low half), into ``x_smem`` from :func:`row_buffer`; zeros
-    past the launch's rows. One poll covers several K tiles of all 16 rows
-    (at most 16 pairs a thread), so a wide K takes few round trips. The
-    caller meets at a barrier before :func:`gemv`."""
+    past the launch's rows. A poll covers several K tiles of the launch's
+    rows, rounded up to a power of two (at most 32 pairs a thread), so a
+    wide K takes few round trips; the WMMA padding rows past them join as
+    zeros in registers. The caller meets at a barrier before :func:`gemv`."""
     TILES: gl.constexpr = _tiles(x_smem)
     BK: gl.constexpr = x_smem.shape[1]
     R: gl.constexpr = schedule.rows(mb.plan)
-    GROUP: gl.constexpr = _poll_group(TILES, BK, gl.num_warps())
-    layout: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 4], [1, 2, 16], [1, gl.num_warps(), 1], [2, 1, 0]
-    )
+    RP: gl.constexpr = _polled_rows(R)
+    GROUP: gl.constexpr = _poll_group(TILES, RP, BK, gl.num_warps())
+    layout: gl.constexpr = _pair_rows_layout(GROUP, gl.num_warps())
     t = gl.arange(0, GROUP, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
-    r = gl.arange(0, ROWS, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
+    r = gl.arange(0, RP, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
     p = gl.arange(0, BK // 2, gl.SliceLayout(0, gl.SliceLayout(1, layout)))
-    # Rows past the launch's poll the last row's pairs and keep zeros.
+    # Rows past the launch's (up to RP) poll the last row's pairs and keep
+    # zeros.
     row = mb.row_offset(gl.minimum(r, R - 1))[None, :, None]
     live = (r < R)[None, :, None]
     for g in gl.static_range(TILES // GROUP):
@@ -238,15 +239,43 @@ def store_pair_rows(x_smem, mb, region: gl.constexpr, k0):
         got = gl.where(live, mb.poll(region, row + pair), 0)
         lo = (got << 16).to(gl.float32, bitcast=True).to(gl.bfloat16)
         hi = (got & -65536).to(gl.float32, bitcast=True).to(gl.bfloat16)
-        values = gl.reshape(gl.join(lo, hi), [GROUP * ROWS, BK])
+        values = gl.reshape(gl.join(lo, hi), [GROUP, RP, BK])
+        # Double the rows with zeros below until a tile holds 16.
+        for _ in gl.static_range(_log2(ROWS // RP)):
+            values = gl.permute(gl.join(values, gl.zeros_like(values)), [0, 3, 1, 2])
+            values = gl.reshape(values, [GROUP, 2 * values.shape[2], BK])
+        values = gl.reshape(values, [GROUP * ROWS, BK])
         x_smem.slice(g * GROUP * ROWS, GROUP * ROWS, 0).store(values)
 
 
 @gluon.constexpr_function
-def _poll_group(tiles, bk, num_warps):
-    """K tiles a poll of :func:`store_pair_rows` covers: 16 pairs a thread
-    at most, and a divisor of ``tiles``."""
-    group = max(1, min(tiles, 32 * 32 * num_warps // (ROWS.value * bk // 2)))
+def _log2(n):
+    return n.bit_length() - 1
+
+
+@gluon.constexpr_function
+def _polled_rows(rows):
+    """Rows :func:`store_pair_rows` polls: the launch's, rounded up to a
+    power of two (at most the 16 WMMA rows)."""
+    return min(ROWS.value, triton.next_power_of_2(rows))
+
+
+@gluon.constexpr_function
+def _poll_group(tiles, rows, bk, num_warps):
+    """K tiles a poll of :func:`store_pair_rows` covers: 32 pairs a thread
+    at most over ``rows`` rows, and a divisor of ``tiles``."""
+    group = max(1, min(tiles, 32 * 32 * num_warps // (rows * bk // 2)))
     while tiles % group:
         group -= 1
     return group
+
+
+@gluon.constexpr_function
+def _pair_rows_layout(group, num_warps):
+    """``[tile, row, pair]`` layout of a :func:`store_pair_rows` poll: 4
+    pairs a thread, 16 threads along the pairs, the waves over the tiles
+    first, so few polled rows are not replicated across waves."""
+    tile_waves = min(num_warps, group)
+    return gl.BlockedLayout(
+        [1, 1, 4], [1, 2, 16], [tile_waves, num_warps // tile_waves, 1], [2, 1, 0]
+    )
