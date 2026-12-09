@@ -41,6 +41,11 @@ and ``BK``.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+
+# Weights stream through once a step, so their TDM loads are streaming
+# (".cs"): they would only evict the activations and mailboxes the stages
+# reuse. Layer bench, TP4, 8 rows: 121.2 -> 113.5 us (sliding layer).
+WEIGHT_CACHE: gl.constexpr = gl.constexpr(".cs")
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import get_wmma_layout
 
 cdna5 = gl.amd.cdna5
@@ -166,11 +171,14 @@ def _later(t, ahead, steps):
 def issue_step(w_desc, s_desc, w_ring, s_ring, n0, k, buf):
     """Issue the step at weight rows ``n0``, K offset ``k`` (values) into
     ring buffer ``buf``: two TDM loads."""
-    cdna5.tdm.async_load(w_desc, [n0, k // 2], w_ring.index(buf))
+    cdna5.tdm.async_load(
+        w_desc, [n0, k // 2], w_ring.index(buf), cache_modifier=WEIGHT_CACHE
+    )
     cdna5.tdm.async_load(
         s_desc,
         [n0 // PRESHUFFLE, k // SCALE_BLOCK * PRESHUFFLE],
         s_ring.index(buf),
+        cache_modifier=WEIGHT_CACHE,
     )
 
 

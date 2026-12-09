@@ -37,6 +37,11 @@ its own activation row, and the K order is fixed by ``TILES`` and ``BK``.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+
+# Weights stream through once a step, so their TDM loads are streaming
+# (".cs"): they would only evict the activations and mailboxes the stages
+# reuse. Layer bench, TP4, 8 rows: 121.2 -> 113.5 us (sliding layer).
+WEIGHT_CACHE: gl.constexpr = gl.constexpr(".cs")
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 
 cdna5 = gl.amd.cdna5
@@ -112,7 +117,9 @@ def prefetch(desc, ring, n0, k0, TILES: gl.constexpr):
     arguments; nothing waits here."""
     BK: gl.constexpr = desc.block_shape[1]
     for t in gl.static_range(_in_flight(ring.shape[0], TILES)):
-        cdna5.tdm.async_load(desc, [n0, k0 + t * BK], ring.index(t))
+        cdna5.tdm.async_load(
+            desc, [n0, k0 + t * BK], ring.index(t), cache_modifier=WEIGHT_CACHE
+        )
 
 
 @gluon.jit
@@ -162,7 +169,10 @@ def gemv(x_smem, desc, ring, n0, k0):
         if t + AHEAD < TILES:
             # This buffer held tile t - 1, which the WMMAs already consumed.
             cdna5.tdm.async_load(
-                desc, [n0, k0 + (t + AHEAD) * BK], ring.index((t + AHEAD) % BUFFERS)
+                desc,
+                [n0, k0 + (t + AHEAD) * BK],
+                ring.index((t + AHEAD) % BUFFERS),
+                cache_modifier=WEIGHT_CACHE,
             )
             # Tile t is the oldest of the AHEAD + 1 loads in flight.
             cdna5.tdm.async_wait(AHEAD)

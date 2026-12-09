@@ -52,6 +52,11 @@ A stage calls `prefetch` before it polls its inputs, so the first
 `BUFFERS - 1` tiles stream during the wait. It then stores its rows to LDS,
 meets at a barrier, and runs `gemv`.
 
+Both GEMVs load weights as streaming (`.cs`): each weight byte is read once
+a step, and caching it only evicts the activations and mailbox words the
+stages reuse. The TP4 Muse Spark layer at 8 rows went from 121.2 to 113.5 us
+(sliding) and from 120.6 to 112.2 us (full); at 16 rows by 12-15%.
+
 Measured on one MI455X with cold weights at 8 rows (>1 GiB of rotating
 copies). One task per CU reads at 8.0-8.6 TB/s and 512 tasks at up to
 10 TB/s, on a par with `gemm/fp16/mm.py`. Rings deeper than 4-6 tiles did not
