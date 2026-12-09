@@ -48,7 +48,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
     norm_scales,
     sums_index,
@@ -208,7 +208,7 @@ def _router_rows(
     flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     b_smem = gl.allocate_shared_memory(gl.float32, [RP * OWNED], flat)
     b_smem.store(gl.reshape(gl.join(lo, hi), [RP * OWNED]))
-    gl.barrier()
+    gemv.lds_barrier()
     lg = gl.zeros([ROUTER_ROWS, RP], gl.float32, wl)
     for r in gl.static_range(RP):
         v = b_smem.slice(r * OWNED, OWNED).load(gl.SliceLayout(0, wl)) * bg

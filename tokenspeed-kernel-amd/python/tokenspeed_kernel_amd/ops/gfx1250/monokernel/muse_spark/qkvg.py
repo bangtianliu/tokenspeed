@@ -86,7 +86,7 @@ def _block_task(mb, task, w, a, a_stride, FIRST: gl.constexpr, STAGE: gl.constex
     gemv.prefetch(desc, ring, n0, k0, TILES)
     xs = gemv.row_buffer(BK, TILES)
     gemv.store_rows(xs, a, R, a_stride, k0)
-    gl.barrier()
+    gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
     out = gemv.gemv(xs, desc, ring, n0, k0)
     return out, blk, quarter

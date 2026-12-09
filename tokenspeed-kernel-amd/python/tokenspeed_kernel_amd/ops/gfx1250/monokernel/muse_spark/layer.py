@@ -100,7 +100,10 @@ BASES = {
 # its input (the o_proj sums) is ready ~10 us earlier. The router takes the
 # o_proj CTAs instead (o_proj ends before its sums arrive), the tail the
 # upper half.
-VERIFY_BASES = {**BASES, "tail": 128, "router": 0}
+# The slot table and xq run on CTAs that are free when their inputs land:
+# slt on a tail-only CTA (under BASES it queued behind a pred task, ~12 us
+# after topk), xq on the pool CTAs, which finish before pred's rows arrive.
+VERIFY_BASES = {**BASES, "tail": 128, "router": 0, "slt": 136, "xq": 144}
 
 
 def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:

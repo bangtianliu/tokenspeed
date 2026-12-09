@@ -237,7 +237,7 @@ def unpool_stage(mb, task, w, STAGE: gl.constexpr):
         "cmb", k0 // 2 + (lanes % 2) * (COMB_COLS // 2) + COMB_COLS // 2 - 1
     )
     gemv.store_pair_rows(xs, mb, "cmb", k0)
-    gl.barrier()
+    gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
     acc = gemv.gemv(xs, desc, ring, n0, k0)
     mb.stamp(STAGE, trace.COMPUTED)

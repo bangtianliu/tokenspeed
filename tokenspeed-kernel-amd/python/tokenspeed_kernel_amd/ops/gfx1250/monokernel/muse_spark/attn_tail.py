@@ -112,7 +112,7 @@ def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
     gemv.prefetch(desc, ring, n0, 0, Q // BK)
     xs = gemv.row_buffer(BK, Q // BK)
     gemv.store_pair_rows(xs, mb, "z", 0)
-    gl.barrier()
+    gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
     out = gemv.gemv(xs, desc, ring, n0, 0)  # FP32 [16, 128]
     mb.stamp(STAGE, trace.COMPUTED)

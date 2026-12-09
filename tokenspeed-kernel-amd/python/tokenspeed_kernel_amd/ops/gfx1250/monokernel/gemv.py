@@ -111,6 +111,22 @@ def _in_flight(buffers, tiles):
 
 
 @gluon.jit
+def lds_barrier():
+    """Meet the CTA at a barrier that orders LDS only: this wave's LDS
+    accesses complete first (``s_wait_dscnt``). ``gl.barrier`` also waits
+    for the wave's global stores (``s_wait_storecnt``), which after a
+    stage's peer puts is an xGMI round trip; a barrier that guards LDS
+    buffer reuse or LDS rows does not need them."""
+    gl.inline_asm(
+        "s_wait_dscnt 0x0\ns_barrier_signal -1\ns_barrier_wait -1\ns_mov_b32 $0, 0",
+        "=s",
+        [],
+        gl.int32,
+        is_pure=False,
+    )
+
+
+@gluon.jit
 def prefetch(desc, ring, n0, k0, TILES: gl.constexpr):
     """Issue the first weight tiles of the task at rows ``n0``, K offset
     ``k0`` (``TILES`` tiles). Call it once, before :func:`gemv` of the same

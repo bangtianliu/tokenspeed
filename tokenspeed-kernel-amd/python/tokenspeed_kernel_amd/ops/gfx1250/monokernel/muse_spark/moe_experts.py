@@ -73,7 +73,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.quantize import (
     mxfp4_codes_gfx1250,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, mxgemv, trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, mailbox, mxgemv, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     INTER,
     POOLED,
@@ -652,7 +652,7 @@ def ex2_stage(
         t = g % STEPS
         if t == 0:
             # Every wave is done with the previous slot's A buffers.
-            gl.barrier()
+            gemv.lds_barrier()
             _gather_h1(mb, picks_smem, g // STEPS, x_smem, xs_smem)
             if g == 0:
                 mb.stamp(STAGE, trace.READY)

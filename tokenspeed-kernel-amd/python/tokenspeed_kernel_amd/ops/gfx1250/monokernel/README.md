@@ -41,6 +41,13 @@ Kernels import them from `ops/gfx950/monokernel`.
     `depctr_vm_vsrc(0)`.
 
   Without these waits the stuck-poll record stores went to a stale address.
+- **Barriers.** `gl.barrier()` also waits for the wave's global stores
+  (`s_wait_storecnt`). After a stage's peer puts that is an xGMI round trip,
+  so a barrier that only guards LDS (a ring buffer's reuse, rows stored to
+  LDS) uses `gemv.lds_barrier`, which waits for LDS accesses only. A barrier
+  that orders global loads after another wave's poll keeps `gl.barrier()`.
+  In the experts' slot loops this took the TP4 layer at 8 rows (all 256
+  experts routable, cold weights) from 128.3 to 117.0 us.
 
 ## GEMV
 
