@@ -41,12 +41,8 @@ and ``BK``.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
-
-# Weights stream through once a step, so their TDM loads are streaming
-# (".cs"): they would only evict the activations and mailboxes the stages
-# reuse. Layer bench, TP4, 8 rows: 121.2 -> 113.5 us (sliding layer).
-WEIGHT_CACHE: gl.constexpr = gl.constexpr(".cs")
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import get_wmma_layout
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.gemv import WEIGHT_CACHE
 
 cdna5 = gl.amd.cdna5
 ROWS = gl.constexpr(16)  # WMMA rows: a task's activation rows, zero padded

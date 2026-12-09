@@ -55,7 +55,11 @@ meets at a barrier, and runs `gemv`.
 Both GEMVs load weights as streaming (`.cs`): each weight byte is read once
 a step, and caching it only evicts the activations and mailbox words the
 stages reuse. The TP4 Muse Spark layer at 8 rows went from 121.2 to 113.5 us
-(sliding) and from 120.6 to 112.2 us (full); at 16 rows by 12-15%.
+(sliding) and from 120.6 to 112.2 us (full); at 16 rows by 12-15%. With eight
+rotating weight and KV copies (cold in cache) the 8-row layer takes 114.1 us
+(sliding) and 114.8 us (full). Served on four MI455X, single-request GSM8K
+decode with `--decode-monokernel` rose from 477.7-481.6 to 535.8-535.9
+tok/s per request.
 
 Measured on one MI455X with cold weights at 8 rows (>1 GiB of rotating
 copies). One task per CU reads at 8.0-8.6 TB/s and 512 tasks at up to

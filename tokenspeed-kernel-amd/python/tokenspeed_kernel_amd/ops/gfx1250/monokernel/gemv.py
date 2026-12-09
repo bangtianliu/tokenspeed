@@ -37,12 +37,12 @@ its own activation row, and the K order is fixed by ``TILES`` and ``BK``.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
-
-# Weights stream through once a step, so their TDM loads are streaming
-# (".cs"): they would only evict the activations and mailboxes the stages
-# reuse. Layer bench, TP4, 8 rows: 121.2 -> 113.5 us (sliding layer).
-WEIGHT_CACHE: gl.constexpr = gl.constexpr(".cs")
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
+
+# Every weight byte of a GEMV is read once a step (a launch serves at most 16
+# rows, one task's WMMA rows), so weight tiles load as streaming (".cs") and
+# do not evict the activations and mailbox words the stages reuse.
+WEIGHT_CACHE: gl.constexpr = gl.constexpr(".cs")
 
 cdna5 = gl.amd.cdna5
 ROWS = gl.constexpr(16)  # WMMA rows: a task's activation rows, zero padded
