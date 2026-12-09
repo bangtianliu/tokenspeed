@@ -35,7 +35,7 @@ from utils import is_cdna5
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
 
-from monokernel_testing import fill, payloads, words  # noqa: E402
+from monokernel_testing import fill, payloads  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -91,7 +91,6 @@ def _plan(rows: int) -> Plan:
         external=("z",),
         world=WORLD,
         peers=attn_tail.PEERS,
-        flags=attn_tail.FLAGS,
     )
 
 
@@ -242,17 +241,10 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 err = (hp.view(torch.float32).cpu().double() - want_hp[row, own]).abs()
                 assert torch.all(err <= 2**-16 * hp_size[row, own]), float(err.max())
                 # Every rank holds the whole BF16 MoE input, rank-major, as
-                # words, and every tail task's flag.
-                payloads(
-                    scratch,
-                    plan,
-                    "xflag",
-                    WORLD * attn_tail.TAIL_TASKS,
-                    tag,
-                    row=row,
-                    copy=step & 1,
+                # tagged pairs.
+                xin = payloads(
+                    scratch, plan, "xin", HIDDEN // 2, tag, row=row, copy=step & 1
                 )
-                xin = words(scratch, plan, "xin", HIDDEN // 2, row=row, copy=step & 1)
                 # u rounds once to BF16 from h''s FP32 error: one step.
                 err = (xin.view(torch.bfloat16).cpu().double() - want_u[row]).abs()
                 bound = 2**-7 * want_u[row].abs() + 2**-16 * u_size[row]

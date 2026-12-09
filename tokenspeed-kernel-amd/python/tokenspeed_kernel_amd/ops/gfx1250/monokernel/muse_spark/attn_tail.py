@@ -39,8 +39,9 @@ output projection (a reduce-scatter).
     residual gate ``h' = beta b inv + alpha h`` (in ``hp``), and the pre-FFN
     norm ``u = h' rsqrt(mean(h'^2) + 1e-5) bf16(w + 1)``, whose sum of
     squares expands in the four sums (:func:`norm_scales`). ``u`` goes as
-    BF16 words into every rank's ``xin`` (the whole MoE input), then one
-    flag per task in ``xflag``.
+    tagged BF16 pairs into every rank's ``xin`` (the whole MoE input). A
+    tagged put lands in one xGMI trip; words and a flag took two (the
+    words' acknowledgement, then the flag).
 """
 
 from __future__ import annotations
@@ -67,9 +68,7 @@ TAIL_COLS = gl.constexpr(128)
 TAIL_TASKS = gl.constexpr(OWNED // TAIL_COLS)  # 16 a row
 SUMS = gl.constexpr(4)  # partial sums a tail task puts (see tail_stages)
 
-PEERS = ("red", "ss1", "xin", "xflag")
-# The peer regions that hold flags (Plan.flags).
-FLAGS = ("xflag",)
+PEERS = ("red", "ss1", "xin")
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -78,10 +77,8 @@ def regions() -> tuple[tuple[str, int], ...]:
         ("red", world * owned // 2),  # BF16 pairs [source rank][owned column]
         ("ss1", world * tasks * int(SUMS)),  # FP32 partial sums [rank][task][sum]
         ("hp", owned),  # FP32 owned slice of the residual after attention (h')
-        # Words of BF16 pairs of the whole MoE input, rank-major (2 words a
-        # pair of the region), and a flag per tail task: [rank][task].
-        ("xin", world * owned // 4),
-        ("xflag", world * tasks),
+        # BF16 pairs of the whole MoE input, rank-major.
+        ("xin", world * owned // 2),
     )
 
 
@@ -92,7 +89,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     return (
         Stage("oproj", int(OPROJ_TASKS), oproj, reads=("z",), writes=("red",)),
         Stage("tail1", tasks, tail, reads=("red",), writes=("ss1",)),
-        Stage("tail2", tasks, tail, reads=("ss1",), writes=("hp", "xin", "xflag")),
+        Stage("tail2", tasks, tail, reads=("ss1",), writes=("hp", "xin")),
     )
 
 
@@ -253,6 +250,5 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
         u_hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
     )
     for p in gl.static_range(WORLD):
-        mb.store_words_peer("xin", p, RANK * (OWNED // 2) + c // 2, word)
-    mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)
+        mb.put_peer("xin", p, RANK * (OWNED // 2) + c // 2, word)
     mb.stamp("tail2", trace.END)

@@ -27,9 +27,8 @@ stream 2 MiB each on 8 CTAs. K splits instead, and one hop on this GPU
 combines the parts:
 
 * pool, 64 tasks: one 128-row block and one K eighth (1024 values, 256
-  KiB) times the MoE input rows of that K range. A task polls only the
-  attention tail's flags of its K range (8 tail tasks a row), loads their
-  words past the caches, and puts FP32 partial sums into this rank's
+  KiB) times the MoE input rows of that K range. A task polls those rows'
+  tagged pairs in ``xin`` and puts FP32 partial sums into this rank's
   ``pp``.
 * pred, 8 tasks a row: one block of a row. It sums the eighths in order,
   rounds to BF16 like the regular path, and puts the 128 values into every
@@ -42,15 +41,10 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, mailbox, trace
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
-    TAIL_COLS,
-    TAIL_TASKS,
-)
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     GEMV_ROWS,
     HIDDEN,
-    OWNED,
     POOLED,
     WORLD,
 )
@@ -80,7 +74,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
             "pool",
             int(BLOCKS * KSPLIT),
             pool,
-            reads=("xin", "xflag"),
+            reads=("xin",),
             writes=("pp",),
         ),
         Stage("pred", int(BLOCKS) * rows, pred, reads=("pp",), writes=("cg",)),
@@ -104,18 +98,10 @@ def pool_stage(mb, task, w, STAGE: gl.constexpr):
     desc = gemv.weight_descriptor(w, POOL_ROWS, HIDDEN, HIDDEN, GEMV_ROWS, BK)
     ring = gemv.weight_ring(desc, BUFFERS)
     gemv.prefetch(desc, ring, n0, k0, KCHUNK // BK)
-    # The tail tasks that publish this K range: rank k0 // 2048's tasks
-    # (k0 % 2048) / 128 .. + 7, in every row.
-    F: gl.constexpr = KCHUNK // TAIL_COLS
-    lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
-    first = (k0 // OWNED) * TAIL_TASKS + (k0 % OWNED) // TAIL_COLS
-    flag = mb.row_offset(gl.minimum(lanes // F, R - 1)) + first + lanes % F
-    mb.poll_flags("xflag", flag)
-    gl.barrier()
-    mb.stamp(STAGE, trace.READY)
     xs = gemv.row_buffer(BK, KCHUNK // BK)
-    gemv.store_word_rows(xs, mb, "xin", k0)
-    gl.barrier()
+    gemv.store_pair_rows(xs, mb, "xin", k0)
+    gemv.lds_barrier()
+    mb.stamp(STAGE, trace.READY)
     out = gemv.gemv(xs, desc, ring, n0, k0)  # FP32 [16, 128]
     mb.stamp(STAGE, trace.COMPUTED)
     nw: gl.constexpr = gl.num_warps()

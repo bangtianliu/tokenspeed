@@ -150,7 +150,6 @@ def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:
         + moe_pool.PEERS
         + moe_experts.PEERS
         + moe_tail.PEERS,
-        flags=attn_tail.FLAGS,
     )
 
 

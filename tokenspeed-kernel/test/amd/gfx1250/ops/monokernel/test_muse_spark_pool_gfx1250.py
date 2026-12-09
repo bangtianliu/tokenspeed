@@ -35,7 +35,7 @@ from utils import is_cdna5
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
 
-from monokernel_testing import fill, fill_words, payloads  # noqa: E402
+from monokernel_testing import fill, payloads  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -49,14 +49,12 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
-    attn_tail,
     dims,
     moe_pool,
 )
 
 WORLD, HIDDEN, POOLED = 4, 8192, 4096
 ROWS = POOLED // WORLD  # pooled columns a rank computes
-FLAGS = WORLD * int(attn_tail.TAIL_TASKS)  # the attention tail's flags a row
 
 
 @gluon.jit
@@ -72,8 +70,8 @@ def pool_kernel(scratch, step, bases, w, PLAN: gl.constexpr, RANK: gl.constexpr)
 
 
 def _worker(me: int, port: int, rows: int) -> None:
-    """Two pool launches against the reference. The input rows (``xin``,
-    ``xflag``) are external: the host writes all of them."""
+    """Two pool launches against the reference. The input rows (``xin``)
+    are external: the host writes all of them."""
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -90,13 +88,12 @@ def _worker(me: int, port: int, rows: int) -> None:
             grid=256,
             # pred sits on CTAs past pool's, so it polls while pool streams.
             stages=moe_pool.stages({"pool": 0, "pred": 64}, rows),
-            regions=(("xin", HIDDEN // 4), ("xflag", FLAGS)) + moe_pool.regions(),
+            regions=(("xin", HIDDEN // 2),) + moe_pool.regions(),
             rows=rows,
             chain=rows,
-            external=("xin", "xflag"),
+            external=("xin",),
             world=WORLD,
-            peers=("xin", "xflag") + moe_pool.PEERS,
-            flags=attn_tail.FLAGS,
+            peers=("xin",) + moe_pool.PEERS,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         rank = me
@@ -108,21 +105,13 @@ def _worker(me: int, port: int, rows: int) -> None:
                 torch.bfloat16
             )
             tag = launch_tag(step, 0)
-            # The attention tail's words, then its flags.
+            # The attention tail's tagged BF16 pairs.
             for row in range(rows):
-                fill_words(
+                fill(
                     scratch,
                     plan,
                     "xin",
                     x[row].view(torch.int32).to(device),
-                    copy=step & 1,
-                    row=row,
-                )
-                fill(
-                    scratch,
-                    plan,
-                    "xflag",
-                    torch.ones(FLAGS, dtype=torch.int32, device=device),
                     tag,
                     copy=step & 1,
                     row=row,
