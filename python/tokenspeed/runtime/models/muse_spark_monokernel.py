@@ -56,7 +56,8 @@ whole BF16 attention input of the next layer (normed by that layer's input
 norm). The regular layers hand over the whole residual row. So the first
 launch of a run of fused layers reads its slice of that row, and the last
 one gathers the slices back into a whole row for the regular layer after
-it. The regular boundary's third value, the next
+it. A kernel with the ``whole_residual`` feature (gfx1250's) keeps whole
+rows on every rank instead, and hands them over like a regular layer. The regular boundary's third value, the next
 attention input's per-row FP8 copy, is always None at a launch's rows: the
 dense FP8 projections (``--dense-fp8-small-m``) start past ``MAX_ROWS``
 (startup refuses a window that does not), and a launch refuses an FP8 copy
@@ -389,6 +390,25 @@ def projection_hand_off(
     )
 
 
+def launch_residual(
+    hidden_rows: torch.Tensor,
+    rank: int,
+    owned: int,
+    carried: torch.Tensor | None,
+    whole_residual: bool,
+) -> torch.Tensor:
+    """The FP32 residual a launch reads. A kernel with the ``whole_residual``
+    feature reads the whole rows (``hidden_rows``: the regular layer's, or
+    the previous launch's, which it returned). Otherwise the owned columns
+    that the previous launch left in the state (``carried``), or, after a
+    regular layer, this rank's slice of the whole rows."""
+    if whole_residual:
+        return hidden_rows
+    if carried is not None:
+        return carried
+    return hidden_rows[:, rank * owned : (rank + 1) * owned].contiguous()
+
+
 def hands_whole_rows(
     index: int, served, tapped: frozenset[int], store_taps: bool
 ) -> bool:
@@ -649,9 +669,10 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
     the embedding and to the LM head, and their experts are BF16. A launch
     takes and returns the regular layer's boundary, the whole FP32 residual
     rows and the next layer's BF16 attention input, except between two
-    launches: there the residual stays as each rank's owned columns in the
-    state (:attr:`MuseSparkMonokernelState.owned`), and the residual rows
-    the layer returns are its input, unchanged.
+    launches of a kernel without the ``whole_residual`` feature: there the
+    residual stays as each rank's owned columns in the state
+    (:attr:`MuseSparkMonokernelState.owned`), and the residual rows the
+    layer returns are its input, unchanged.
     """
 
     def __init__(self, *args, **kwargs) -> None:
@@ -703,10 +724,10 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         rank = fused.weights.rank
         owned = state.owned_columns
         requests = rows // chain
-        if state.owned is None:
-            h = hidden_states[:rows, rank * owned : (rank + 1) * owned].contiguous()
-        else:
-            h = state.owned
+        whole_residual = "whole_residual" in fused.features
+        h = launch_residual(
+            hidden_states[:rows], rank, owned, state.owned, whole_residual
+        )
         attn = self.self_attn
         group_id = attn.attn.group_id
         view = ctx.attn_backend.group_view(group_id, ctx.bs)
@@ -725,7 +746,9 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             if attn.rotary_emb is not None
             else attn.nope_cos_sin_cache
         )
-        whole_rows = hands_whole_rows(index, served, state.tapped, state.store_taps)
+        whole_rows = whole_residual or hands_whole_rows(
+            index, served, state.tapped, state.store_taps
+        )
         h_out = h.new_empty(rows, HIDDEN if whole_rows else owned)
         a_out = attention_input.new_empty(rows, HIDDEN)
         operands = dict(

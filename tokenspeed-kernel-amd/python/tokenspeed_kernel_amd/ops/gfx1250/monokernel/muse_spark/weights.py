@@ -69,9 +69,10 @@ class LayerWeights:
     full: bool  # a full-attention (NoPE) layer
     qkvg: torch.Tensor  # BF16 [QKVG, HIDDEN]
     o: torch.Tensor  # BF16 [HIDDEN, Q]
-    alpha1: torch.Tensor  # FP32 [OWNED]
-    beta1: torch.Tensor  # FP32 [OWNED]
-    pre_gain: torch.Tensor  # FP32 [OWNED], pre-FFN norm
+    # The attention tail reduces all columns on every rank: all of these.
+    alpha1: torch.Tensor  # FP32 [HIDDEN]
+    beta1: torch.Tensor  # FP32 [HIDDEN]
+    pre_gain: torch.Tensor  # FP32 [HIDDEN], pre-FFN norm
     router: torch.Tensor  # FP32 [EXPERTS, OWNED]
     router_bias: torch.Tensor  # FP32 [EXPERTS]
     pool: torch.Tensor  # BF16 [POOL_OWNED, HIDDEN]
@@ -81,9 +82,7 @@ class LayerWeights:
     w2: torch.Tensor
     w2s: torch.Tensor
     pre_exp_gain: torch.Tensor  # FP32 [POOLED]
-    pen_gain: (
-        torch.Tensor
-    )  # FP32 [4096], post-expert norm (every rank combines all columns)
+    pen_gain: torch.Tensor  # FP32 [POOLED], post-expert norm: comb reads it all
     post: torch.Tensor  # BF16 [OWNED, POOLED]
     post_gain: torch.Tensor  # FP32 [HIDDEN], post-FFN norm: out reads it all
     alpha2: torch.Tensor  # FP32 [OWNED]
@@ -262,9 +261,9 @@ def pack_layer(
         full=full,
         qkvg=qkvg,
         o=o,
-        alpha1=alpha1[own],
-        beta1=beta1[own],
-        pre_gain=pre_gain[own].contiguous(),
+        alpha1=alpha1.contiguous(),
+        beta1=beta1.contiguous(),
+        pre_gain=pre_gain.contiguous(),
         router=router[own].t().contiguous(),
         router_bias=router_bias.contiguous(),
         pool=pool[pool_own],

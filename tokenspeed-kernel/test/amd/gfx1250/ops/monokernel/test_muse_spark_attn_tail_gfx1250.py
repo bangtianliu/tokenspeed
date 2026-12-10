@@ -127,9 +127,9 @@ def _reference_b(launch: int, rows: int, present):
 
 def _rank_order_sum(red: torch.Tensor) -> torch.Tensor:
     """FP32 of the BF16-rounded sum, in rank order, of the 4 ranks' BF16
-    partials of the owned columns (``red``'s int32 pairs, source-rank major)."""
-    parts = red.view(torch.bfloat16).float().view(WORLD, OWNED)
-    total = torch.zeros(OWNED)
+    partials of all columns (``red``'s int32 pairs, source-rank major)."""
+    parts = red.view(torch.bfloat16).float().view(WORLD, HIDDEN)
+    total = torch.zeros(HIDDEN)
     for p in range(WORLD):
         total = total + parts[p]
     return total.to(torch.bfloat16).float()
@@ -190,10 +190,10 @@ def _worker(me: int, port: int, rows: int, ksplit: int, present) -> None:
                 torch.full((1,), step, dtype=torch.int32, device=device),
                 bases,
                 w.to(device),
-                h[:, own].contiguous().to(device),
-                alpha[own].to(device),
-                beta[own].to(device),
-                pre_gain[own].to(device),
+                h.contiguous().to(device),
+                alpha.to(device),
+                beta.to(device),
+                pre_gain.to(device),
                 plan.key,
                 rank,
                 num_warps=dims.NUM_WARPS,
@@ -201,9 +201,9 @@ def _worker(me: int, port: int, rows: int, ksplit: int, present) -> None:
             )
             torch.cuda.synchronize()
             tag = launch_tag(step, 0)
-            # b, the reduced, BF16-rounded o_proj columns: the 8 ranks'
-            # BF16 partials this rank received, summed in rank order as tail1
-            # (and the router) sum them. A rank's BF16 partial can be one step
+            # b, the reduced, BF16-rounded o_proj columns, all of them on
+            # every rank: the 4 ranks' BF16 partials this rank received,
+            # summed in rank order as tail1 (and the router) sum them. A rank's BF16 partial can be one step
             # (2^-7 of its size) off the reference's, as its FP32 sums run in
             # another order; the sum's own rounding adds one more step.
             b = torch.stack(
@@ -213,7 +213,7 @@ def _worker(me: int, port: int, rows: int, ksplit: int, present) -> None:
                             scratch,
                             plan,
                             "red",
-                            WORLD * OWNED // 2,
+                            WORLD * HIDDEN // 2,
                             tag,
                             row=row,
                             copy=step & 1,
@@ -223,28 +223,20 @@ def _worker(me: int, port: int, rows: int, ksplit: int, present) -> None:
                 ]
             )
             want_b, spread = _reference_b(k, rows, model)
-            err = (b - want_b[:, own]).abs()
-            bound = 2**-7 * (spread[:, own] + want_b[:, own].abs())
+            err = (b - want_b).abs()
+            bound = 2**-7 * (spread + want_b.abs())
             assert torch.all(err <= bound), float((err / bound).max())
             # h' and u follow from the kernel's b: the residual gate can
             # cancel, and would amplify b's rounding steps. h' is FP32: a few
             # FP32 roundings and the norm's reordered sum, well within 2^-16
             # of its terms' size.
-            parts = [torch.empty_like(b) for _ in range(dist.get_world_size())]
-            dist.all_gather(parts, b)
-            whole_b = torch.zeros(rows, HIDDEN)  # the absent ranks' b is zero
-            for r, part in zip(ALL, parts):
-                whole_b[:, r * OWNED : (r + 1) * OWNED] = part
-            want_hp, want_u, hp_size, u_size = _reference_tail(k, whole_b, model)
+            want_hp, want_u, hp_size, u_size = _reference_tail(k, b, model)
             for row in range(rows):
                 hp = payloads(scratch, plan, "hp", OWNED, tag, row=row)
                 err = (hp.view(torch.float32).cpu().double() - want_hp[row, own]).abs()
                 assert torch.all(err <= 2**-16 * hp_size[row, own]), float(err.max())
-                # Every rank holds the whole BF16 MoE input, rank-major, as
-                # tagged pairs.
-                xin = payloads(
-                    scratch, plan, "xin", HIDDEN // 2, tag, row=row, copy=step & 1
-                )
+                # Every rank holds the whole BF16 MoE input, as tagged pairs.
+                xin = payloads(scratch, plan, "xin", HIDDEN // 2, tag, row=row)
                 # u rounds once to BF16 from h''s FP32 error: one step.
                 err = (xin.view(torch.bfloat16).cpu().double() - want_u[row]).abs()
                 bound = 2**-7 * want_u[row].abs() + 2**-16 * u_size[row]
@@ -256,9 +248,7 @@ def _worker(me: int, port: int, rows: int, ksplit: int, present) -> None:
 
 @pytest.mark.parametrize("ksplit", [1, 2, 4])
 @pytest.mark.parametrize("rows", [1, 3, 8, 16])
-def test_attention_tail_reduces_scatters_and_normalizes_across_ranks(
-    rows: int, ksplit: int
-):
+def test_attention_tail_reduces_and_normalizes_on_every_rank(rows: int, ksplit: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with socket.socket() as sock:

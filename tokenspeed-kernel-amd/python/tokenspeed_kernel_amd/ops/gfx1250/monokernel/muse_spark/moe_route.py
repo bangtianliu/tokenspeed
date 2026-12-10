@@ -51,10 +51,12 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
     norm_scales,
+    row_tail_tasks,
     sums_index,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     EXPERTS,
+    HIDDEN,
     OWNED,
     WORLD,
 )
@@ -94,13 +96,15 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
 
 
 @gluon.jit
-def _owned_b(mb, row, src, j):
+def _owned_b(mb, row, src, j, RANK: gl.constexpr):
     """``b`` of the rank's owned columns ``2 j`` and ``2 j + 1`` (FP32 of the
     BF16 rounding) of rows ``row``: the 4 ranks' o_proj partials in ``red``
     (``src`` along the axis before ``j``) summed in rank order, as
     ``attn_tail.tail_stages`` sums them. Returns ``(lo, hi)`` without the
     ``src`` axis."""
-    (got,) = mb.poll_many(("red",), (mb.row_offset(row) + src * (OWNED // 2) + j,))
+    (got,) = mb.poll_many(
+        ("red",), (mb.row_offset(row) + src * (HIDDEN // 2) + RANK * (OWNED // 2) + j,)
+    )
     lo_all = (got << 16).to(gl.float32, bitcast=True)
     hi_all = (got & -65536).to(gl.float32, bitcast=True)
     AX: gl.constexpr = len(got.shape) - 2
@@ -123,11 +127,17 @@ def router_stage(
 
     Args:
         w: This rank's router columns, FP32 ``[256, 2048]``.
-        pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
-        h, alpha, beta: The owned FP32 residual ``[rows, 2048]`` and
-            residual-gate coefficients (as tail_stages takes them).
+        pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, all 8192 columns.
+        h, alpha, beta: The FP32 residual rows ``[rows, 8192]`` and
+            residual-gate coefficients (as tail_stages takes them); the
+            router reads the rank's owned columns.
     """
     mb.stamp(STAGE, trace.START)
+    # The owned columns: the router weight holds those.
+    pre_gain = pre_gain + RANK * OWNED
+    h = h + RANK * OWNED
+    alpha = alpha + RANK * OWNED
+    beta = beta + RANK * OWNED
     if schedule.rows(mb.plan) == 1:
         _router_row(mb, task, w, pre_gain, h, alpha, beta, RANK, STAGE)
     else:
@@ -155,7 +165,7 @@ def _router_row(
     # b of each column in the columns' own layout: every column polls its
     # pair of red and takes its half.
     src = gl.arange(0, WORLD, gl.SliceLayout(1, wl))[:, None]
-    lo, hi = _owned_b(mb, 0, src, k[None, :] // 2)
+    lo, hi = _owned_b(mb, 0, src, k[None, :] // 2, RANK)
     mb.stamp(STAGE, trace.READY)
     v = gl.where(k % 2 == 0, lo, hi) * bg
     word = gl.sum(weights * v[None, :], axis=1).to(gl.int32, bitcast=True)
@@ -188,7 +198,7 @@ def _router_rows(
     put = (first + col < R) & (e[:, None] >= 0)
     lg2 = gl.zeros([ROUTER_ROWS, RP], gl.float32, wl)
     for r in gl.static_range(RP):
-        ahg = ag * gl.load(h + gl.minimum(first + r, R - 1) * OWNED + k)
+        ahg = ag * gl.load(h + gl.minimum(first + r, R - 1) * HIDDEN + k)
         lg2 = gl.where(col == r, gl.sum(weights * ahg[None, :], axis=1)[:, None], lg2)
     # The puts go out from a compact layout (a value a lane).
     cl: gl.constexpr = gl.BlockedLayout([1, 1], [16, 2], [nw, 1], [1, 0])
@@ -203,7 +213,7 @@ def _router_rows(
     bj = gl.arange(0, OWNED // 2, gl.SliceLayout(0, gl.SliceLayout(1, bl)))[
         None, None, :
     ]
-    lo, hi = _owned_b(mb, gl.minimum(first + br, R - 1), bs, bj)
+    lo, hi = _owned_b(mb, gl.minimum(first + br, R - 1), bs, bj, RANK)
     mb.stamp(STAGE, trace.READY)
     flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     b_smem = gl.allocate_shared_memory(gl.float32, [RP * OWNED], flat)
@@ -285,7 +295,7 @@ def topk_stage(mb, task, bias, STAGE: gl.constexpr):
     h_parts = ()
     for p in gl.static_range(WORLD):
         h_parts += (gl.sum(gl.where(src[:, None] == p, parts2, 0.0), axis=0),)
-    got, ss = mb.poll_many(("lg", "ss1"), (at, sums_index(nw)))
+    got, ss = mb.poll_many(("lg", "ss1"), (at, sums_index(row_tail_tasks(mb.plan), nw)))
     mb.stamp(STAGE, trace.READY)
     inv, s = norm_scales(ss)
     parts = got.to(gl.float32, bitcast=True)

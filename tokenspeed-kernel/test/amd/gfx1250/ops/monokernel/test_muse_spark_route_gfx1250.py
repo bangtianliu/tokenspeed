@@ -49,21 +49,23 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
+    attn_tail,
     dims,
     moe_route,
 )
 
-WORLD, HIDDEN, OWNED, EXPERTS, TOP_K, TAIL_TASKS = 4, 8192, 2048, 256, 8, 16
+WORLD, HIDDEN, OWNED, EXPERTS, TOP_K = 4, 8192, 2048, 256, 8
 SUMS = 4
 ALL = tuple(range(WORLD))
 
 
-def _tail_sums(b, h, alpha, beta) -> torch.Tensor:
+def _tail_sums(b, h, alpha, beta, tasks: int) -> torch.Tensor:
     """The attention tail's four partial sums (``b^2``, ``(beta b)^2``,
-    ``(alpha h)(beta b)``, ``(alpha h)^2``), FP32 ``[rank * task, sum]``."""
+    ``(alpha h)(beta b)``, ``(alpha h)^2``) of a row's ``tasks`` column
+    blocks, FP32 ``[task, sum]``."""
     bb, ah = beta.double() * b.double(), alpha.double() * h.double()
     parts = torch.stack([b.double().pow(2), bb * bb, ah * bb, ah * ah], dim=1)
-    return parts.view(WORLD * TAIL_TASKS, -1, SUMS).sum(dim=1).float().contiguous()
+    return parts.view(tasks, -1, SUMS).sum(dim=1).float().contiguous()
 
 
 @gluon.jit
@@ -131,7 +133,10 @@ def _worker(me: int, port: int, rows: int, present) -> None:
         plan = Plan(
             grid=256,
             stages=moe_route.stages({"router": 0, "topk": 128}, rows),
-            regions=(("red", WORLD * OWNED // 2), ("ss1", WORLD * TAIL_TASKS * SUMS))
+            regions=(
+                ("red", WORLD * HIDDEN // 2),
+                ("ss1", attn_tail.tail_tasks(rows) * SUMS),
+            )
             + moe_route.regions(),
             rows=rows,
             chain=rows,
@@ -148,13 +153,14 @@ def _worker(me: int, port: int, rows: int, present) -> None:
             (b, h, alpha, beta), hp, pre_gain, w, bias = _inputs(seed, rows, model)
             tag = launch_tag(step, 0)
             for row in range(rows):
-                # The ranks' o_proj partials that sum to b: rank 1's holds
-                # b - bf16 of half of it, rank 0's that half, the rest zero
-                # (the router sums them in rank order and rounds to BF16).
-                half = (b[row, own] / 2).to(torch.bfloat16)
-                rest = (b[row, own] - half.float()).to(torch.bfloat16)
-                assert torch.equal((half.float() + rest.float()), b[row, own])
-                parts = torch.zeros(WORLD, OWNED, dtype=torch.bfloat16)
+                # The ranks' o_proj partials that sum to b (every rank gets
+                # all columns; the router reads its owned ones): rank 1's
+                # holds b - bf16 of half of it, rank 0's that half, the rest
+                # zero (the router sums them in rank order and rounds to BF16).
+                half = (b[row] / 2).to(torch.bfloat16)
+                rest = (b[row] - half.float()).to(torch.bfloat16)
+                assert torch.equal((half.float() + rest.float()), b[row])
+                parts = torch.zeros(WORLD, HIDDEN, dtype=torch.bfloat16)
                 parts[0], parts[1] = half, rest
                 fill(
                     scratch,
@@ -164,8 +170,10 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                     tag,
                     row=row,
                 )
-                # The attention tail's partial sums: [rank][task][sum].
-                sums = _tail_sums(b[row], h[row], alpha, beta)
+                # The attention tail's partial sums: [task][sum].
+                sums = _tail_sums(
+                    b[row], h[row], alpha, beta, attn_tail.tail_tasks(rows)
+                )
                 fill(
                     scratch,
                     plan,
@@ -179,10 +187,10 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 torch.full((1,), step, dtype=torch.int32, device=device),
                 bases,
                 w[:, own].contiguous().to(device),
-                pre_gain[own].to(device),
-                h[:, own].contiguous().to(device),
-                alpha[own].to(device),
-                beta[own].to(device),
+                pre_gain.to(device),
+                h.contiguous().to(device),
+                alpha.to(device),
+                beta.to(device),
                 bias.to(device),
                 plan.key,
                 rank,

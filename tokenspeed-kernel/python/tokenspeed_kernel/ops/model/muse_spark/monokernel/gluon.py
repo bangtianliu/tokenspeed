@@ -516,7 +516,7 @@ if _muse_spark_launch_gfx1250 is not None:
         signatures=format_signatures("h", "dense", {torch.bfloat16}),
         priority=Priority.SPECIALIZED,
         traits=_MUSE_GFX1250_TRAITS,
-        features={"whole_rows", "projection_hand_off"},
+        features={"whole_rows", "whole_residual", "projection_hand_off"},
     )
     def gluon_muse_spark_layer_gfx1250(
         *,

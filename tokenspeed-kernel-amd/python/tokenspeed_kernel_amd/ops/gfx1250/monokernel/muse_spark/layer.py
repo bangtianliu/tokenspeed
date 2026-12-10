@@ -187,7 +187,6 @@ def _unr_out(
     h_next,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
-    WHOLE_ROWS: gl.constexpr,
 ):
     """The CTA's unr and out tasks."""
     task, active = schedule.stage_task(PLAN, "unr")
@@ -195,9 +194,7 @@ def _unr_out(
         moe_tail.unr_stage(mb, task, post_gain, alpha2, beta2, RANK, "unr")
     task, active = schedule.stage_task(PLAN, "out")
     if active:
-        moe_tail.out_stage(
-            mb, task, post_gain, beta2, in_gain, a_out, h_next, RANK, WHOLE_ROWS, "out"
-        )
+        moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, "out")
 
 
 # The layer index changes every launch, and the page-table row stride with
@@ -220,7 +217,6 @@ def gluon_muse_spark_layer_gfx1250(
     SPLITS: gl.constexpr,
     WIN: gl.constexpr,
     ROPE: gl.constexpr,
-    WHOLE_ROWS: gl.constexpr,
     stuck_rec=None,
     trace_buf=None,
 ):
@@ -228,16 +224,16 @@ def gluon_muse_spark_layer_gfx1250(
 
     ``attn_ops``: (QKVG weight BF16 ``[4608, 8192]``, attention input ``a``
     BF16 ``[rows, 8192]``, ``seq_len``, KV write slot, page table, K cache,
-    V cache, cos / sin, o_proj weight, residual slice ``h`` FP32 ``[rows,
-    2048]``, attention gate ``alpha`` (owned), ``beta``, pre-FFN gain).
+    V cache, cos / sin, o_proj weight, residual rows ``h`` FP32 ``[rows,
+    8192]``, attention gate ``alpha``, ``beta`` and pre-FFN gain, all 8192
+    columns).
     ``table_stride``: the page-table row stride.
     ``moe_ops``: (router weight, router bias, pooler rows, pre-expert gain,
     post-expert gain, post-expert projection rows, post-FFN gain, FFN gate
     ``alpha`` (owned), ``beta`` (all 8192 columns), next input gain (all
-    8192 columns), residual output, next attention input BF16 ``[rows,
-    8192]``). ``WHOLE_ROWS``: the residual output holds whole FP32 rows
-    ``[rows, 8192]`` (after the last monokernel layer, or before a layer a
-    draft taps), else the owned columns ``[rows, 2048]``.
+    8192 columns), residual output rows FP32 ``[rows, 8192]``, next
+    attention input BF16 ``[rows, 8192]``). Every rank holds whole residual
+    rows (:mod:`.attn_tail` reduces all columns on every rank).
     ``stuck_rec``: None, or a host-visible ``int64 [STUCK_ROWS,
     mailbox.STUCK_WORDS]`` stuck-poll record buffer (``stuck.stuck_buffer``):
     a poll that gives up records what it waited for there before the trap.
@@ -399,7 +395,6 @@ def gluon_muse_spark_layer_gfx1250(
                 h_next,
                 PLAN,
                 RANK,
-                WHOLE_ROWS,
             )
             qkvg.qnext_finish(mb, q_task, desc, ring, proj_out, "qnext")
         else:
@@ -413,10 +408,7 @@ def gluon_muse_spark_layer_gfx1250(
                 h_next,
                 PLAN,
                 RANK,
-                WHOLE_ROWS,
             )
     else:
-        _unr_out(
-            mb, post_gain, alpha2, beta2, in_gain, a_out, h_next, PLAN, RANK, WHOLE_ROWS
-        )
+        _unr_out(mb, post_gain, alpha2, beta2, in_gain, a_out, h_next, PLAN, RANK)
     trace.flush(table, trace_buf)

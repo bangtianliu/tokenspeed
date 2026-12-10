@@ -63,7 +63,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # 
     PROJ_WORDS,
 )
 
-WORLD, HIDDEN, OWNED, PAGE = 4, 8192, 2048, 64
+WORLD, HIDDEN, PAGE = 4, 8192, 64
 # The regular gfx1250 MXFP4 MoE whose prepared experts the kernel reads.
 EXPERTS_KERNEL = "gluon_mxfp4_gfx1250_precomputed_moe_apply"
 
@@ -131,7 +131,9 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         prepared = prepare_muse_spark_layer(
             tensors=_regular_tensors(me, full, sh, dev), max_rows=8
         )
-        assert prepared.features == frozenset({"whole_rows", "projection_hand_off"})
+        assert prepared.features == frozenset(
+            {"whole_rows", "whole_residual", "projection_hand_off"}
+        )
         assert prepared.proj_words == PROJ_WORDS
         scratch = ctx.zeros((prepared.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
@@ -151,7 +153,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
             seq_len = seq_len[:1].expand(requests, -1)
             slots = slots[:chain].repeat(requests)
         operands = dict(
-            h=sh["h"][:, me * OWNED : (me + 1) * OWNED].contiguous().to(dev),
+            h=sh["h"].contiguous().to(dev),
             a=sh["a_in"].to(dev),
             seq_len=seq_len.reshape(-1).contiguous(),
             slot=slots.to(torch.int32).to(dev),
@@ -168,7 +170,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         )
 
         def boundary_launch(layer_index: int, whole_rows: bool):
-            h_out = torch.empty(rows, HIDDEN if whole_rows else OWNED, device=dev)
+            h_out = torch.empty(rows, HIDDEN, device=dev)
             a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
             # Compile on every rank before any rank launches.
             for compile_only in (True, False):
@@ -200,7 +202,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         # The direct launch, as test_muse_spark_layer_gfx1250 makes it, from
         # the same packed operands.
         weights = prepared.weights
-        h_direct = torch.empty(rows, OWNED, device=dev)
+        h_direct = torch.empty(rows, HIDDEN, device=dev)
         a_direct = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
         attn_ops, table_stride, moe_ops, expert_ops = weights.kernel_args(
             **operands, h_out=h_direct, a_out=a_direct
@@ -212,21 +214,22 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
             scratch, step, 1, group.bases, attn_ops, table_stride, moe_ops,
             expert_ops, None, None, None, plan.key, me,
             attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
-            0 if full else layer.WINDOW, not full, False,
+            0 if full else layer.WINDOW, not full,
             num_warps=dims.NUM_WARPS, **extern_compile_options(),
         )  # fmt: skip
         torch.cuda.synchronize()
         dist.barrier()
 
-        # Consecutive launches alternate the layer's parity, as in serving.
-        h_owned, a_owned = boundary_launch(2, whole_rows=False)
-        assert torch.equal(h_owned, h_direct.cpu())
-        assert torch.equal(a_owned, a_direct.cpu())
-        h_whole, a_whole = boundary_launch(3, whole_rows=True)
-        parts = [torch.empty_like(h_owned) for _ in range(WORLD)]
-        dist.all_gather(parts, h_owned)
-        assert torch.equal(h_whole, torch.cat(parts, dim=1))
-        assert torch.equal(a_whole, a_owned)
+        # The launch keeps whole residual rows on every rank (its
+        # whole_residual feature): it has no owned-columns form.
+        with pytest.raises(ValueError, match="whole residual rows"):
+            boundary_launch(2, whole_rows=False)
+        h_whole, a_whole = boundary_launch(2, whole_rows=True)
+        assert torch.equal(h_whole, h_direct.cpu())
+        assert torch.equal(a_whole, a_direct.cpu())
+        parts = [torch.empty_like(h_whole) for _ in range(WORLD)]
+        dist.all_gather(parts, h_whole)
+        assert all(torch.equal(parts[0], p) for p in parts)
         assert not record.any()
         dist.barrier()
     finally:
@@ -291,7 +294,7 @@ def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand, refused
             peer_bases=None,
             layer_index=1,
             chain=1,
-            whole_rows=False,
+            whole_rows=True,
             tap_slot=None,
             proj_out=None,
             stuck_rec=None,

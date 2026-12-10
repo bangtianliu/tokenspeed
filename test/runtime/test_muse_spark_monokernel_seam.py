@@ -62,6 +62,7 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     enable_decode_monokernels,
     hands_whole_rows,
     kv_reasons,
+    launch_residual,
     layer_features,
     model_reasons,
     projection_hand_off,
@@ -177,6 +178,18 @@ def test_a_launch_hands_whole_rows_where_the_model_reads_them() -> None:
     # for example because another tapped layer follows layer 0).
     assert hands_whole_rows(5, served, frozenset({1, 6}), False)
     assert not hands_whole_rows(5, served, frozenset({1, 6}), True)
+
+
+def test_a_launch_reads_the_residual_in_its_kernels_form() -> None:
+    """A whole_residual kernel reads whole rows, from a regular layer or a
+    launch alike; another reads its owned columns: the previous launch's,
+    or its slice of a regular layer's whole rows."""
+    rows = torch.arange(3 * 16, dtype=torch.float32).view(3, 16)
+    carried = torch.full((3, 4), -1.0)
+    assert launch_residual(rows, 2, 4, None, True) is rows
+    assert launch_residual(rows, 2, 4, carried, True) is rows
+    assert launch_residual(rows, 2, 4, carried, False) is carried
+    assert torch.equal(launch_residual(rows, 2, 4, None, False), rows[:, 8:12])
 
 
 def test_the_served_drafts_taps_are_stored_by_the_launches() -> None:
@@ -325,7 +338,7 @@ def test_other_moe_splits_keep_the_regular_path(moe_tp, moe_ep) -> None:
 _GFX950_FEATURES = frozenset(
     {"whole_rows", "draft_tap", "projection_hand_off", "warm_next"}
 )
-_GFX1250_FEATURES = frozenset({"whole_rows", "projection_hand_off"})
+_GFX1250_FEATURES = frozenset({"whole_rows", "whole_residual", "projection_hand_off"})
 
 
 def _fused(features: frozenset[str], scratch_pairs: int = 4096):
@@ -356,8 +369,9 @@ def test_the_launches_store_the_taps_only_where_the_kernel_does() -> None:
     fused = {i: _fused(_GFX1250_FEATURES) for i in range(1, 61)}
     assert MuseSparkMonokernelState.store_tap_slots(fused, taps) == {}
     assert layer_features(fused) == _GFX1250_FEATURES
-    # Owned columns between two launches; whole rows before tapped layer 31
-    # and before the regular layer 61.
+    # The owned-columns rule (a whole_residual kernel hands whole rows
+    # everywhere, see launch_residual): owned columns between two launches;
+    # whole rows before tapped layer 31 and before the regular layer 61.
     assert not hands_whole_rows(29, fused, frozenset(taps), store_taps=False)
     assert hands_whole_rows(30, fused, frozenset(taps), store_taps=False)
     assert hands_whole_rows(60, fused, frozenset(taps), store_taps=False)

@@ -194,7 +194,6 @@ def _worker(
     full: bool,
     rows: int,
     length: int,
-    whole: bool,
     hand: bool,
     fp8: bool,
 ) -> None:
@@ -261,7 +260,7 @@ def _worker(
             k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
             positions = torch.arange(length - 1, end)
             slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
-            h_next = torch.empty(rows, HIDDEN if whole else OWNED, device=dev)
+            h_next = torch.empty(rows, HIDDEN, device=dev)
             a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
             attn_ops = (
                 w["w_qkvg"].to(dev),
@@ -273,10 +272,10 @@ def _worker(
                 v_cache,
                 cs.to(dev),
                 w["w_o"].to(dev),
-                sh["h"][:, own].contiguous().to(dev),
-                sh["alpha1"][own].to(dev),
-                sh["beta1"][own].to(dev),
-                sh["pre_gain"][own].to(dev),
+                sh["h"].contiguous().to(dev),
+                sh["alpha1"].to(dev),
+                sh["beta1"].to(dev),
+                sh["pre_gain"].to(dev),
             )
             moe_ops = (
                 sh["router"][:, own].contiguous().to(dev),
@@ -312,7 +311,6 @@ def _worker(
                 attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
                 window,
                 not full,
-                whole,
             )
             options = dict(num_warps=dims.NUM_WARPS, **extern_compile_options())
             # The serving launcher refuses a build that spills or passes VGPRs
@@ -367,17 +365,11 @@ def _worker(
             )
             ids = route[:, :TOP_K].long()
             route_w = route[:, TOP_K:].contiguous().view(torch.float32)
-            if whole:
-                # Whole rows: every rank holds the same rows, equal to the
-                # owned columns the owners store.
-                kernel_h2 = h_next.cpu()
-                rows_of = [torch.empty_like(kernel_h2) for _ in range(WORLD)]
-                dist.all_gather(rows_of, kernel_h2)
-                assert all(torch.equal(rows_of[0], r) for r in rows_of)
-            else:
-                outs = [torch.empty(rows, OWNED) for _ in range(WORLD)]
-                dist.all_gather(outs, h_next.cpu())
-                kernel_h2 = torch.cat(outs, dim=1)
+            # Whole rows: every rank holds the same rows.
+            kernel_h2 = h_next.cpu()
+            rows_of = [torch.empty_like(kernel_h2) for _ in range(WORLD)]
+            dist.all_gather(rows_of, kernel_h2)
+            assert all(torch.equal(rows_of[0], r) for r in rows_of)
 
             # The reference.
             b = torch.zeros(rows, HIDDEN)
@@ -446,21 +438,21 @@ def _worker(
 
 
 @pytest.mark.parametrize(
-    "full, rows, length, whole, hand, fp8",
+    "full, rows, length, hand, fp8",
     [
-        (False, 1, 3000, False, False, False),
-        (True, 1, 3000, False, False, True),
-        (False, 8, 3000, False, False, False),
-        (True, 8, 3000, True, False, False),
-        (False, 8, 3000, False, False, True),
-        (True, 8, 3000, False, False, True),
-        (False, 8, 3000, False, True, True),
-        (True, 8, 3000, True, True, True),
-        (True, 2, 3000, False, True, False),
+        (False, 1, 3000, False, False),
+        (True, 1, 3000, False, True),
+        (False, 8, 3000, False, False),
+        (True, 8, 3000, False, False),
+        (False, 8, 3000, False, True),
+        (True, 8, 3000, False, True),
+        (False, 8, 3000, True, True),
+        (True, 8, 3000, True, True),
+        (True, 2, 3000, True, False),
     ],
 )
 def test_layer_matches_the_reference(
-    full: bool, rows: int, length: int, whole: bool, hand: bool, fp8: bool
+    full: bool, rows: int, length: int, hand: bool, fp8: bool
 ):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
@@ -469,7 +461,7 @@ def test_layer_matches_the_reference(
         port = sock.getsockname()[1]
     mp.spawn(
         _worker,
-        args=(port, full, rows, length, whole, hand, fp8),
+        args=(port, full, rows, length, hand, fp8),
         nprocs=WORLD,
         join=True,
     )

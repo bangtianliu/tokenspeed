@@ -87,9 +87,7 @@ def moe_tail_kernel(
         moe_tail.unr_stage(mb, task, post_gain, alpha, beta, RANK, "unr")
     task, active = schedule.stage_task(PLAN, "out")
     if active:
-        moe_tail.out_stage(
-            mb, task, post_gain, beta, in_gain, a_out, h_next, RANK, False, "out"
-        )
+        moe_tail.out_stage(mb, task, post_gain, beta, in_gain, a_out, h_next, "out")
 
 
 def _inputs(launch: int, rows: int):
@@ -233,7 +231,7 @@ def _worker(me: int, port: int, rows: int) -> None:
                     copy=step & 1,
                     row=row,
                 )
-            h_next = torch.empty(rows, OWNED, device=device)
+            h_next = torch.empty(rows, HIDDEN, device=device)
             a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
             moe_tail_kernel[(plan.grid,)](
                 scratch,
@@ -265,8 +263,9 @@ def _worker(me: int, port: int, rows: int) -> None:
                 h2, dh2, a, da = _downstream(
                     cmb, hp[row], w_post, post, alpha, beta, ing
                 )
-                err = (h_next[row].cpu().double() - h2[own]).abs()
-                assert torch.all(err <= dh2[own]), float((err / dh2[own]).max())
+                # Every rank stores the whole residual row.
+                err = (h_next[row].cpu().double() - h2).abs()
+                assert torch.all(err <= dh2), float((err / dh2).max())
                 err = (a_out[row].cpu().double() - a).abs()
                 assert torch.all(err <= da), float((err / da).max())
             dist.barrier()

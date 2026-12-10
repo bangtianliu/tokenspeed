@@ -41,7 +41,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.weights import (
     HEAD_DIM,
     HIDDEN,
     KV_HEADS,
-    OWNED,
     WORLD,
     LayerWeights,
 )
@@ -163,9 +162,9 @@ def launch_gluon_muse_spark_layer_gfx1250(
         layer_index: Decoder layer index, below 64; consecutive launches
             alternate its parity.
         chain: Tokens a request: 1 for decode, ``k + 1`` for a verify.
-        whole_rows: Store whole residual rows on every rank (for a next
-            layer on the regular path, which reads whole rows), not the
-            owned columns (for a next launch).
+        whole_rows: True: every rank reads and stores whole residual rows
+            (the kernel's ``whole_residual`` feature); it has no
+            owned-columns form.
         warm_next: None, or with ``proj_out`` the next layer's weights.
         proj_in: None (the launch projects its own q | k | v), or int32
             ``[rows+, PROJ_WORDS]``: the projection that the previous
@@ -180,12 +179,10 @@ def launch_gluon_muse_spark_layer_gfx1250(
             (``gfx950.monokernel.stuck.stuck_buffer`` of ``layer.GRID``
             CTAs of ``layer.WAVES`` waves): a poll that gives up writes what
             it waited for there before the launch traps.
-        h: FP32 ``[rows, 2048]``: the rank's owned residual columns.
+        h: FP32 ``[rows, 8192]``: the residual rows.
         a, a_out: BF16 ``[rows, 8192]``: the layer's attention input and
             the next layer's.
-        h_out: FP32: the residual after the layer, whole ``[rows, 8192]``
-            rows with ``whole_rows``, else the owned columns ``[rows,
-            2048]``.
+        h_out: FP32 ``[rows, 8192]``: the residual rows after the layer.
         seq_len: int32 ``[rows]``: each row's length including its token.
         slot: int32 or int64 ``[rows]``: each token's KV cache slot.
         page_table: int32 ``[requests, pages]`` page tables, 64 tokens a page.
@@ -203,9 +200,13 @@ def launch_gluon_muse_spark_layer_gfx1250(
             f"a launch serves 1 to {MAX_ROWS} rows of whole requests, got {rows} "
             f"rows of requests of {chain}"
         )
+    if not whole_rows:
+        raise ValueError(
+            "whole_rows: the gfx1250 launch reads and stores whole residual rows"
+        )
     f32, bf16 = (torch.float32,), (torch.bfloat16,)
-    _check("h", h, (rows, OWNED), f32)
-    _check("h_out", h_out, (rows, HIDDEN if whole_rows else OWNED), f32)
+    _check("h", h, (rows, HIDDEN), f32)
+    _check("h_out", h_out, (rows, HIDDEN), f32)
     _check("a", a, (rows, HIDDEN), bf16)
     _check("a_out", a_out, (rows, HIDDEN), bf16)
     _check("seq_len", seq_len, (rows,), (torch.int32,))
@@ -302,7 +303,6 @@ def launch_gluon_muse_spark_layer_gfx1250(
         0 if weights.full else layer.WINDOW,
         # The sliding layers rotate q and k; the full-attention ones are NoPE.
         not weights.full,
-        whole_rows,
         stuck_rec,
     )
     if compile_only:

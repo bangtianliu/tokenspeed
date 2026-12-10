@@ -74,9 +74,10 @@ class FusedDecodeLayer:
             launch reads last, for the launch before it to warm, or None.
         features: The decode kernel's registered features: which optional
             operands of its ``*_decode`` op it takes. A layer launch's:
-            ``whole_rows`` (store whole residual rows), ``draft_tap``
-            (``tap``), ``projection_hand_off`` (``proj_in`` / ``proj_out``)
-            and ``warm_next``.
+            ``whole_rows`` (store whole residual rows), ``whole_residual``
+            (``h`` and ``h_out`` are always whole rows, so ``whole_rows``
+            is always set), ``draft_tap`` (``tap``), ``projection_hand_off``
+            (``proj_in`` / ``proj_out``) and ``warm_next``.
         proj_words: int32 words of a token row of the ``proj_in`` /
             ``proj_out`` buffers the decode kernel takes (its own layout of
             the projection), 0 for a kernel without the hand-off.
@@ -197,7 +198,8 @@ def muse_spark_layer_decode(
     Args:
         layer: From :func:`prepare_muse_spark_layer`.
         h: FP32 ``[rows, 1024]``: the rank's owned residual columns
-            (``1024 rank ..``) before the layer.
+            (``1024 rank ..``) before the layer; whole ``[rows, 8192]`` rows
+            for a kernel with the ``whole_residual`` feature.
         h_out: FP32: the residual after the layer, whole ``[rows, 8192]``
             rows on every rank with ``whole_rows``, else the owned columns
             ``[rows, 1024]``.

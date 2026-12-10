@@ -93,7 +93,7 @@ def _worker(me: int, port: int, rows: int) -> None:
             chain=rows,
             external=("xin",),
             world=WORLD,
-            peers=("xin",) + moe_pool.PEERS,
+            peers=moe_pool.PEERS,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         rank = me
@@ -105,7 +105,7 @@ def _worker(me: int, port: int, rows: int) -> None:
                 torch.bfloat16
             )
             tag = launch_tag(step, 0)
-            # The attention tail's tagged BF16 pairs.
+            # The attention tail's tagged BF16 pairs (on the rank).
             for row in range(rows):
                 fill(
                     scratch,
@@ -113,7 +113,6 @@ def _worker(me: int, port: int, rows: int) -> None:
                     "xin",
                     x[row].view(torch.int32).to(device),
                     tag,
-                    copy=step & 1,
                     row=row,
                 )
             pool_kernel[(plan.grid,)](

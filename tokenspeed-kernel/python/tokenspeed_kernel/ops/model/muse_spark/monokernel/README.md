@@ -28,7 +28,11 @@ them.
 A packed layer's `features` are its decode kernel's registered features,
 the optional operands it takes: `whole_rows`, `draft_tap` (`tap`),
 `projection_hand_off` (`proj_in` / `proj_out`) and `warm_next`. gfx950's
-takes all four, gfx1250's `whole_rows` only. A kernel refuses an operand it
+takes all four, gfx1250's `whole_rows` and `projection_hand_off`.
+`whole_residual` marks a kernel whose residual between launches is whole
+rows on every rank (gfx1250's: each rank reduces all columns of the
+output projection and of the experts, so its norms need no fabric
+exchange): the runtime then hands it whole rows and sets `whole_rows`. A kernel refuses an operand it
 does not take rather than drop it, so the runtime passes only those.
 
 | Op | Packs or runs |

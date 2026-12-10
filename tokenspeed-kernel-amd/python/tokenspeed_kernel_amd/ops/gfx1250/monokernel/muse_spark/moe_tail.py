@@ -344,17 +344,13 @@ def out_stage(
     in_gain,
     a_out,
     h_next,
-    RANK: gl.constexpr,
-    WHOLE_ROWS: gl.constexpr,
     STAGE: gl.constexpr,
 ):
     """Out task ``task``: next attention input values ``512 (task % 16) ..``
     of row ``task // 16`` to ``a_out`` (BF16 ``[rows, 8192]``), from every
-    rank's ``ffn``. The residual ``h''`` goes to ``h_next``: with
-    ``WHOLE_ROWS`` every task stores its columns, FP32 ``[rows, 8192]`` (each
-    rank then holds whole rows, for a next layer on the regular path or a
-    draft tap), else the tasks of the rank's owned columns store those, FP32
-    ``[rows, 2048]``.
+    rank's ``ffn``. The residual ``h''`` of the same columns goes to
+    ``h_next`` (FP32 ``[rows, 8192]``): every rank holds whole rows, which
+    the next launch's attention tail reads.
 
     Args:
         post_gain: FP32 ``bf16(w + 1)`` of the post-FFN norm, all 8192
@@ -380,7 +376,7 @@ def out_stage(
     # One round trip: the sums and the task's columns.
     sums, pw, ah_lo, ah_hi = mb.poll_many(
         ("ffn", "ffn", "ffn", "ffn"),
-        (SUMS_AT + sums_index(nw), i, AH_AT + c, AH_AT + c + 1),
+        (SUMS_AT + sums_index(WORLD * BLOCKS, nw), i, AH_AT + c, AH_AT + c + 1),
     )
     mb.stamp(STAGE, trace.READY)
     inv, inv2 = norm_scales(sums)
@@ -397,15 +393,8 @@ def out_stage(
         # The launch's own qnext reads the rows here, not from a_out: a CTA
         # never reads another CTA's plain store of the same launch.
         mb.put("anx", i, word)
-    if WHOLE_ROWS:
-        # The same arithmetic on every rank as on the owner of the columns:
-        # the whole rows match a gather of every rank's owned columns.
-        at = h_next + row * HIDDEN + c
-        gl.store(at, h_lo)
-        gl.store(at + 1, h_hi)
-    if not WHOLE_ROWS and task // (OUT_TASKS // WORLD) == RANK:
-        # The owned columns of the residual output.
-        at = h_next + row * OWNED + c - RANK * OWNED
-        gl.store(at, h_lo)
-        gl.store(at + 1, h_hi)
+    # The same arithmetic on every rank: the ranks' rows agree.
+    at = h_next + row * HIDDEN + c
+    gl.store(at, h_lo)
+    gl.store(at + 1, h_hi)
     mb.stamp(STAGE, trace.END)

@@ -20,9 +20,11 @@
 """Output projection and attention tail of one Muse Spark TP4 rank.
 
 The gfx950 module (``ops/gfx950/monokernel/muse_spark/attn_tail.py``) at
-TP4: rank ``r`` owns hidden columns ``2048 r .. 2048 r + 2047``, keeps only
-that slice of the FP32 residual, and reduces only those columns of the
-output projection (a reduce-scatter).
+TP4. Every rank keeps whole FP32 residual rows and reduces all 8192
+columns of the output projection itself (an all-reduce by replication), so
+the post-attention norms and the MoE input need no exchange between ranks.
+Rank ``r`` owns hidden columns ``2048 r .. 2048 r + 2047`` of ``h'`` for
+the MoE tail and the router (its slice of their weights).
 
 * oproj, 64 blocks of 128 output columns, each in ``ksplit`` K parts (1,
   2 or 4; the layer picks): the rank's ``o_proj`` partial (BF16 ``[8192,
@@ -32,21 +34,22 @@ output projection (a reduce-scatter).
   ``z`` lands, as its ring holds a quarter); a K quarter of 128 KiB fits
   the ring before ``z`` lands. Parts 1 .. ``ksplit - 1`` put FP32 partial
   sums into this rank's ``op``; part 0 adds them in part order, then puts
-  the block's columns of every row into the owner rank's ``red`` slot of
-  this rank.
-* tail1, tail2, 16 tasks of 128 owned columns per row on the same CTAs:
+  the block's columns of every row into every rank's ``red`` slot of this
+  rank (four times the puts of a reduce-scatter, for two fabric round
+  trips fewer).
+* tail1, tail2, the same tasks (16 a row of 512 columns up to 8 rows, 8 of
+  1024 past them, :func:`tail_tasks`: the router keeps its CTAs):
 
   - tail1 sums the 4 ranks' partials in rank order and rounds to BF16
-    (``b``), and puts four partial sums of its columns into every rank's
+    (``b``), and puts four partial sums of its columns into the rank's
     ``ss1``: of ``b^2``, ``(beta b)^2``, ``(alpha h)(beta b)`` and
     ``(alpha h)^2``.
-  - tail2, after one exchange: ``inv = rsqrt(mean(b^2) + 1e-8)``, the
-    residual gate ``h' = beta b inv + alpha h`` (in ``hp``), and the pre-FFN
-    norm ``u = h' rsqrt(mean(h'^2) + 1e-5) bf16(w + 1)``, whose sum of
-    squares expands in the four sums (:func:`norm_scales`). ``u`` goes as
-    tagged BF16 pairs into every rank's ``xin`` (the whole MoE input). A
-    tagged put lands in one xGMI trip; words and a flag took two (the
-    words' acknowledgement, then the flag).
+  - tail2, once the row's tasks put theirs: ``inv = rsqrt(mean(b^2) +
+    1e-8)``, the residual gate ``h' = beta b inv + alpha h`` (the owned
+    columns in ``hp``), and the pre-FFN norm ``u = h' rsqrt(mean(h'^2) +
+    1e-5) bf16(w + 1)``, whose sum of squares expands in the four sums
+    (:func:`norm_scales`). ``u`` goes as BF16 pairs into the rank's
+    ``xin`` (the whole MoE input).
 """
 
 from __future__ import annotations
@@ -70,23 +73,27 @@ OPROJ_BLOCKS = gl.constexpr(HIDDEN // OPROJ_COLS)  # 64
 MAX_KSPLIT = gl.constexpr(4)
 BK = gl.constexpr(128)
 BUFFERS = gl.constexpr(4)
-TAIL_COLS = gl.constexpr(128)
-TAIL_TASKS = gl.constexpr(OWNED // TAIL_COLS)  # 16 a row
 SUMS = gl.constexpr(4)  # partial sums a tail task puts (see tail_stages)
 
-PEERS = ("red", "ss1", "xin")
+PEERS = ("red",)
+MAX_TAIL_TASKS = gl.constexpr(16)  # a row's tail tasks up to 8 rows
+
+
+def tail_tasks(rows: int) -> int:
+    """A row's tail tasks: 16 up to 8 rows, then 8, so the tail stays on
+    half the grid (the router runs on the other half)."""
+    return int(MAX_TAIL_TASKS) if rows <= 8 else int(MAX_TAIL_TASKS) // 2
 
 
 def regions() -> tuple[tuple[str, int], ...]:
-    world, owned, tasks = int(WORLD), int(OWNED), int(TAIL_TASKS)
+    world, owned = int(WORLD), int(OWNED)
     return (
         # FP32 o_proj partials of K quarters 1 .. 3 [quarter - 1][column]
         ("op", (int(MAX_KSPLIT) - 1) * int(HIDDEN)),
-        ("red", world * owned // 2),  # BF16 pairs [source rank][owned column]
-        ("ss1", world * tasks * int(SUMS)),  # FP32 partial sums [rank][task][sum]
+        ("red", world * int(HIDDEN) // 2),  # BF16 pairs [source rank][column]
+        ("ss1", int(MAX_TAIL_TASKS) * int(SUMS)),  # FP32 partial sums [task][sum]
         ("hp", owned),  # FP32 owned slice of the residual after attention (h')
-        # BF16 pairs of the whole MoE input, rank-major.
-        ("xin", world * owned // 2),
+        ("xin", int(HIDDEN) // 2),  # BF16 pairs of the whole MoE input
     )
 
 
@@ -96,7 +103,7 @@ def stages(bases: dict[str, int], rows: int, ksplit: int) -> tuple[Stage, ...]:
     if ksplit not in (1, 2, 4):
         raise ValueError(f"oproj ksplit: 1, 2 or 4, got {ksplit}")
     oproj, tail = placement(bases, ("oproj", "tail"))
-    tasks = int(TAIL_TASKS) * rows
+    tasks = tail_tasks(rows) * rows
     return (
         # Quarter-0 tasks read the op of the other quarters of the stage.
         Stage(
@@ -160,7 +167,7 @@ def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
 @gluon.jit
 def _put_red(mb, out, blk, RANK: gl.constexpr):
     """Round the rank's o_proj block ``blk`` (FP32 ``[16, 128]``) to BF16
-    and put it into the owner rank's ``red`` slot of this rank."""
+    and put it into every rank's ``red`` slot of this rank."""
     R: gl.constexpr = schedule.rows(mb.plan)
     task = blk
     nw: gl.constexpr = gl.num_warps()
@@ -175,33 +182,42 @@ def _put_red(mb, out, blk, RANK: gl.constexpr):
     wl: gl.constexpr = word.type.layout
     r = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, wl))[:, None]
     p = gl.arange(0, OPROJ_COLS // 2, gl.SliceLayout(0, wl))[None, :]
-    cols_per_rank: gl.constexpr = OWNED // OPROJ_COLS
-    owner = task // cols_per_rank
-    at = RANK * (OWNED // 2) + (task % cols_per_rank) * (OPROJ_COLS // 2) + p
+    at = RANK * (HIDDEN // 2) + task * (OPROJ_COLS // 2) + p
     # One put serves every row; the padding rows past R are masked ((p >= 0)
     # is always true: it broadcasts the row mask to the words' shape).
-    mb.put_peer(
-        "red",
-        owner,
-        mb.row_offset(gl.minimum(r, R - 1)) + at,
-        word,
-        mask=(r < R) & (p >= 0),
-    )
+    for q in gl.static_range(WORLD):
+        mb.put_peer(
+            "red",
+            q,
+            mb.row_offset(gl.minimum(r, R - 1)) + at,
+            word,
+            mask=(r < R) & (p >= 0),
+        )
 
 
 @gluon.constexpr_function
 def sums_layout(num_warps):
-    """Layout of the ``[WORLD * TAIL_TASKS, SUMS]`` partial sums in ``ss1``."""
+    """Layout of ``[parts, SUMS]`` partial sums (``ss1``, ``ffn``)."""
     return gl.BlockedLayout([1, SUMS], [32, 1], [num_warps, 1], [1, 0])
 
 
 @gluon.jit
-def sums_index(num_warps: gl.constexpr):
-    """The ``ss1`` pair index of every partial sum, in :func:`sums_layout`."""
+def sums_index(PARTS: gl.constexpr, num_warps: gl.constexpr):
+    """The pair index of each of ``PARTS`` parts' partial sums, in
+    :func:`sums_layout`."""
     sl: gl.constexpr = sums_layout(num_warps)
-    rt = gl.arange(0, WORLD * TAIL_TASKS, gl.SliceLayout(1, sl))[:, None]
+    rt = gl.arange(0, PARTS, gl.SliceLayout(1, sl))[:, None]
     q = gl.arange(0, SUMS, gl.SliceLayout(0, sl))[None, :]
     return rt * SUMS + q
+
+
+@gluon.constexpr_function
+def row_tail_tasks(plan):
+    """A row's tail tasks at ``plan``'s rows, as :func:`tail_tasks` counts
+    them (a kernel cannot call that host function): the ``ss1`` parts that
+    tail2 and topk sum."""
+    rows = plan.plan.rows
+    return int(MAX_TAIL_TASKS) if rows <= 8 else int(MAX_TAIL_TASKS) // 2
 
 
 @gluon.jit
@@ -222,26 +238,29 @@ def norm_scales(got):
 
 @gluon.jit
 def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
-    """Tail tasks ``task`` of tail1 and tail2: owned columns ``128 (task %
-    16) ..`` (of the rank's 2048) of row ``task // 16``.
+    """Tail tasks ``task`` of tail1 and tail2: block ``task % T`` of the
+    8192 columns of row ``task // T``, for ``T`` tasks a row
+    (:func:`tail_tasks`).
 
     Args:
-        h: The rank's FP32 residual slice ``[rows, 2048]`` (the previous
-            launch's).
-        alpha, beta: FP32 residual-gate coefficients of the owned columns.
-        pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
+        h: The FP32 residual rows ``[rows, 8192]`` (the previous launch's).
+        alpha, beta: FP32 residual-gate coefficients, all 8192 columns.
+        pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, all 8192
+            columns.
     """
     mb.stamp("tail1", trace.START)
-    row, task, _ = schedule.row_task(mb.plan, task, TAIL_TASKS)
+    TT: gl.constexpr = row_tail_tasks(mb.plan)
+    TC: gl.constexpr = HIDDEN // TT
+    row, task, _ = schedule.row_task(mb.plan, task, TT)
     mb = mb.row(row)
-    h = h + row * OWNED
+    h = h + row * HIDDEN
     nw: gl.constexpr = gl.num_warps()
     rl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [1, nw], [1, 0])
     src = gl.arange(0, WORLD, gl.SliceLayout(1, rl))
-    j = gl.arange(0, TAIL_COLS // 2, gl.SliceLayout(0, rl))
+    j = gl.arange(0, TC // 2, gl.SliceLayout(0, rl))
     # The parameters load before the first poll: a load after a poll would
     # start only when the poll returns.
-    c = task * TAIL_COLS + 2 * j
+    c = task * TC + 2 * j
     beta_lo = gl.load(beta + c)
     beta_hi = gl.load(beta + c + 1)
     ah_lo = gl.load(alpha + c) * gl.load(h + c)
@@ -249,14 +268,14 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
     gain_lo = gl.load(pre_gain + c)
     gain_hi = gl.load(pre_gain + c + 1)
     (got,) = mb.poll_many(
-        ("red",), (src[:, None] * (OWNED // 2) + task * (TAIL_COLS // 2) + j[None, :],)
+        ("red",), (src[:, None] * (HIDDEN // 2) + task * (TC // 2) + j[None, :],)
     )
     mb.stamp("tail1", trace.READY)
     lo_all = (got << 16).to(gl.float32, bitcast=True)
     hi_all = (got & -65536).to(gl.float32, bitcast=True)
     # The rank order of the regular path's reduction: 0, then 1, ...
-    lo = gl.zeros([TAIL_COLS // 2], gl.float32, gl.SliceLayout(0, rl))
-    hi = gl.zeros([TAIL_COLS // 2], gl.float32, gl.SliceLayout(0, rl))
+    lo = gl.zeros([TC // 2], gl.float32, gl.SliceLayout(0, rl))
+    hi = gl.zeros([TC // 2], gl.float32, gl.SliceLayout(0, rl))
     for p in gl.static_range(WORLD):
         lo += gl.sum(gl.where(src[:, None] == p, lo_all, 0.0), axis=0)
         hi += gl.sum(gl.where(src[:, None] == p, hi_all, 0.0), axis=0)
@@ -280,24 +299,24 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
         ),
     )
     word = gl.convert_layout(sums, lanes).to(gl.int32, bitcast=True)
-    for p in gl.static_range(WORLD):
-        mb.put_peer("ss1", p, (RANK * TAIL_TASKS + task) * SUMS + q, word)
+    mb.put("ss1", task * SUMS + q, word)
     mb.stamp("tail1", trace.END)
 
     mb.stamp("tail2", trace.START)
-    (got,) = mb.poll_many(("ss1",), (sums_index(nw),))
+    (got,) = mb.poll_many(("ss1",), (sums_index(TT, nw),))
     mb.stamp("tail2", trace.READY)
     inv, inv2 = norm_scales(got)
     hp_lo = gl.fma(beta_lo, lo * inv, ah_lo)
     hp_hi = gl.fma(beta_hi, hi * inv, ah_hi)
-    # The MoE tail reads h' on other CTAs: through the mailbox, not memory.
-    mb.put("hp", c, hp_lo.to(gl.int32, bitcast=True))
-    mb.put("hp", c + 1, hp_hi.to(gl.int32, bitcast=True))
+    if task * TC // OWNED == RANK:
+        # The MoE tail reads the owned h' on other CTAs: through the
+        # mailbox, not memory.
+        mb.put("hp", c - RANK * OWNED, hp_lo.to(gl.int32, bitcast=True))
+        mb.put("hp", c - RANK * OWNED + 1, hp_hi.to(gl.int32, bitcast=True))
     u_lo = hp_lo * inv2 * gain_lo
     u_hi = hp_hi * inv2 * gain_hi
     word = (u_lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
         u_hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
     )
-    for p in gl.static_range(WORLD):
-        mb.put_peer("xin", p, RANK * (OWNED // 2) + c // 2, word)
+    mb.put("xin", c // 2, word)
     mb.stamp("tail2", trace.END)
