@@ -105,15 +105,30 @@ BASES = {
 # after topk), xq on the pool CTAs, which finish before pred's rows arrive.
 VERIFY_BASES = {**BASES, "tail": 128, "router": 0, "slt": 136, "xq": 144}
 
+# A launch that takes its q | k | v projection from the previous launch
+# (proj_in) has no qkvg stage: its attention starts at once on CTAs 0 ..
+# 127, so the gate tasks leave them for CTAs 192 .. 255. A launch that ends
+# with the next layer's projection (qnext, 160 tasks of 256 KiB of weights)
+# places it on CTAs 96 .. 255: their last earlier task is unpool, comb or
+# ex2, and the out tasks after the qnext loads use little LDS.
+HAND_OFF_BASES = {**VERIFY_BASES, "gate": 192, "qnext": 96}
 
-def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:
+
+def layer_plan(
+    *, full: bool, rows: int, chain: int, proj_in: bool, proj_out: bool
+) -> Plan:
     """The plan of a full-attention (``full``) or sliding-window layer for
     ``rows`` token rows: requests of ``chain`` tokens each, 1 for decode,
-    ``k + 1`` for a speculative verify of ``k`` draft tokens."""
+    ``k + 1`` for a speculative verify of ``k`` draft tokens. ``proj_in``:
+    the launch's q | k | v projection comes from the previous launch (no
+    qkvg stage). ``proj_out``: the launch ends with the next layer's
+    projection (qnext). Both past one row only."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
         )
+    if (proj_in or proj_out) and rows == 1:
+        raise ValueError("the projection hand-off serves launches past one row")
     splits = attention.FULL_SPLITS if full else attention.SLIDING_SPLITS
     # Both kinds of layer lay the regions out alike (sized for the full
     # layer's splits): consecutive launches of either kind share a scratch.
@@ -126,17 +141,24 @@ def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:
         + moe_experts.regions()
         + moe_tail.regions()
     )
-    b = BASES if rows == 1 else VERIFY_BASES
+    b = BASES if rows == 1 else HAND_OFF_BASES if proj_in or proj_out else VERIFY_BASES
     stages = (
-        qkvg.stages({k: b[k] for k in ("qkvg", "gate")})
+        qkvg.stages({k: b[k] for k in ("qkvg", "gate")}, not proj_in)
         + attention.stages(
-            {k: b[k] for k in ("head", "attn", "merge")}, splits, rows, chain
+            {k: b[k] for k in ("head", "attn", "merge")},
+            splits,
+            rows,
+            chain,
+            not proj_in,
         )
         + attn_tail.stages({k: b[k] for k in ("oproj", "tail")}, rows)
         + moe_route.stages({k: b[k] for k in ("router", "topk")}, rows)
         + moe_pool.stages({k: b[k] for k in ("pool", "pred")}, rows)
         + moe_experts.stages({k: b[k] for k in ("slt", "xq", "ex1", "ex2")}, rows)
-        + moe_tail.stages({k: b[k] for k in ("comb", "unpool", "unr", "out")}, rows)
+        + moe_tail.stages(
+            {k: b[k] for k in ("comb", "unpool", "unr", "out")}, rows, proj_out
+        )
+        + (qkvg.next_stages({"qnext": b["qnext"]}) if proj_out else ())
     )
     return Plan(
         grid=GRID,
@@ -153,6 +175,30 @@ def layer_plan(*, full: bool, rows: int, chain: int) -> Plan:
     )
 
 
+@gluon.jit
+def _unr_out(
+    mb,
+    post_gain,
+    alpha2,
+    beta2,
+    in_gain,
+    a_out,
+    h_next,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+    WHOLE_ROWS: gl.constexpr,
+):
+    """The CTA's unr and out tasks."""
+    task, active = schedule.stage_task(PLAN, "unr")
+    if active:
+        moe_tail.unr_stage(mb, task, post_gain, alpha2, beta2, RANK, "unr")
+    task, active = schedule.stage_task(PLAN, "out")
+    if active:
+        moe_tail.out_stage(
+            mb, task, post_gain, beta2, in_gain, a_out, h_next, RANK, WHOLE_ROWS, "out"
+        )
+
+
 # The layer index changes every launch, and the page-table row stride with
 # the request lengths: runtime values, so they never compile a new binary.
 @gluon.jit(do_not_specialize=("layer", "table_stride"))
@@ -165,6 +211,9 @@ def gluon_muse_spark_layer_gfx1250(
     table_stride,
     moe_ops,
     expert_ops,
+    proj_in,
+    proj_out,
+    w_next,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     SPLITS: gl.constexpr,
@@ -195,6 +244,10 @@ def gluon_muse_spark_layer_gfx1250(
     that receives each wave's stage timestamps (``trace.py``).
     ``expert_ops``: (w13, w13 scales, w2, w2 scales, then the 8 strides:
     w13's expert and row strides, its scales', then w2's and its scales').
+    ``proj_in``: int32 ``[rows, qkvg.PROJ_WORDS]``, the q | k | v projection
+    that the previous launch's qnext stored, read when ``PLAN`` has no qkvg
+    stage. ``proj_out``, ``w_next``: where the qnext tasks store the next
+    layer's projection, and its fused BF16 weight (with a qnext stage).
     Each stage's own docstring gives its tensors' layouts.
     """
     peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
@@ -246,16 +299,28 @@ def gluon_muse_spark_layer_gfx1250(
         s2_sn,
     ) = expert_ops
 
-    task, active = schedule.stage_task(PLAN, "qkvg")
-    if active:
-        qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
+    PROJ: gl.constexpr = not schedule.has_stage(PLAN, "qkvg")
+    if not PROJ:
+        task, active = schedule.stage_task(PLAN, "qkvg")
+        if active:
+            qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
     task, active = schedule.stage_task(PLAN, "gate")
     if active:
         qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN, "gate")
     task, active = schedule.stage_task(PLAN, "head")
     if active:
         attention.head_stage(
-            mb, task, seq_len, slot, k_cache, v_cache, cos_sin, ROPE, "head"
+            mb,
+            task,
+            seq_len,
+            slot,
+            k_cache,
+            v_cache,
+            cos_sin,
+            proj_in,
+            ROPE,
+            PROJ,
+            "head",
         )
     # Several requests' attention tasks may outnumber the CTAs: rounds.
     G: gl.constexpr = schedule.grid(PLAN)
@@ -270,7 +335,9 @@ def gluon_muse_spark_layer_gfx1250(
             k_cache,
             v_cache,
             cos_sin,
+            proj_in,
             ROPE,
+            PROJ,
             SPLITS,
             WIN,
             "attn",
@@ -325,12 +392,39 @@ def gluon_muse_spark_layer_gfx1250(
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
         moe_tail.unpool_stage(mb, task, w_post, "unpool")
-    task, active = schedule.stage_task(PLAN, "unr")
-    if active:
-        moe_tail.unr_stage(mb, task, post_gain, alpha2, beta2, RANK, "unr")
-    task, active = schedule.stage_task(PLAN, "out")
-    if active:
-        moe_tail.out_stage(
-            mb, task, post_gain, beta2, in_gain, a_out, h_next, RANK, WHOLE_ROWS, "out"
+    if schedule.has_stage(PLAN, "qnext"):
+        q_task, q_active = schedule.stage_task(PLAN, "qnext")
+        if q_active:
+            # The whole weight slice loads while unr and out run.
+            desc, ring = qkvg.qnext_issue(mb, q_task, w_next, "qnext")
+            _unr_out(
+                mb,
+                post_gain,
+                alpha2,
+                beta2,
+                in_gain,
+                a_out,
+                h_next,
+                PLAN,
+                RANK,
+                WHOLE_ROWS,
+            )
+            qkvg.qnext_finish(mb, q_task, desc, ring, proj_out, "qnext")
+        else:
+            _unr_out(
+                mb,
+                post_gain,
+                alpha2,
+                beta2,
+                in_gain,
+                a_out,
+                h_next,
+                PLAN,
+                RANK,
+                WHOLE_ROWS,
+            )
+    else:
+        _unr_out(
+            mb, post_gain, alpha2, beta2, in_gain, a_out, h_next, PLAN, RANK, WHOLE_ROWS
         )
     trace.flush(table, trace_buf)

@@ -39,6 +39,9 @@ try:
         layer as _muse_spark_layer,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
+        qkvg as _muse_spark_qkvg,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
         stuck_report as _muse_spark_stuck_report,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
@@ -107,7 +110,7 @@ if _muse_spark_layer is not None:
     )
     def gluon_muse_spark_layer_prepare_gfx950(
         *, tensors: dict[str, Any], max_rows: int
-    ) -> tuple[Any, int, None]:
+    ) -> tuple[Any, int, None, int]:
         # The routed experts as the regular gluon MXFP4 MoE prepared them: the
         # kernel reads their raw storage in place, so it serves only the MoE
         # kernels whose weight preprocessor is the gfx950 gluon MXFP4 one.
@@ -152,7 +155,7 @@ if _muse_spark_layer is not None:
             ).scratch_pairs
             for rows in range(1, max_rows + 1)
         )
-        return weights, scratch_pairs, None
+        return weights, scratch_pairs, None, int(_muse_spark_qkvg.PROJ_WORDS)
 
     @register_kernel(
         "monokernel",
@@ -286,11 +289,11 @@ if _muse_spark_draft_layer is not None:
     )
     def gluon_muse_spark_draft_layer_prepare_gfx950(
         *, tensors: dict[str, torch.Tensor], rank: int, max_rows: int
-    ) -> tuple[Any, int, None]:
+    ) -> tuple[Any, int, None, int]:
         weights = _muse_spark_draft_layer.pack_draft_layer(tensors, rank)
         # The last layer's plan (with the final norm) is the larger.
         plan = _muse_spark_draft_layer.layer_plan(max_rows, True)
-        return weights, plan.scratch_pairs, None
+        return weights, plan.scratch_pairs, None, 0
 
     @register_kernel(
         "monokernel",
@@ -349,9 +352,14 @@ if _muse_spark_draft_layer is not None:
         max_rows: int,
         scale: float,
         softcap: float,
-    ) -> tuple[Any, int, None]:
+    ) -> tuple[Any, int, None, int]:
         weights = _muse_spark_draft_head.pack_draft_head(tensors, rank, scale, softcap)
-        return weights, _muse_spark_draft_head.head_plan(max_rows).scratch_pairs, None
+        return (
+            weights,
+            _muse_spark_draft_head.head_plan(max_rows).scratch_pairs,
+            None,
+            0,
+        )
 
     @register_kernel(
         "monokernel",
@@ -415,10 +423,10 @@ if _muse_spark_draft_layer is not None:
     )
     def gluon_muse_spark_draft_context_prepare_gfx950(
         *, tensors: dict[str, torch.Tensor], rank: int, max_rows: int
-    ) -> tuple[Any, int, None]:
+    ) -> tuple[Any, int, None, int]:
         weights = _muse_spark_draft_context.pack_draft_context(tensors, rank)
         plan = _muse_spark_draft_context.context_plan(max_rows)
-        return weights, plan.scratch_pairs, None
+        return weights, plan.scratch_pairs, None, 0
 
     @register_kernel(
         "monokernel",
@@ -474,7 +482,7 @@ if _muse_spark_launch_gfx1250 is not None:
     )
     def gluon_muse_spark_layer_prepare_gfx1250(
         *, tensors: dict[str, Any], max_rows: int
-    ) -> tuple[Any, int, None]:
+    ) -> tuple[Any, int, None, int]:
         # The routed experts as the regular gfx1250 gluon MXFP4 MoE prepared
         # them (gate and up rows interleaved, then K-packed and swizzled): the
         # kernel reads them in place, so it serves only the MoE kernels whose
@@ -492,7 +500,12 @@ if _muse_spark_launch_gfx1250 is not None:
         weights = _muse_spark_weights_gfx1250.pack_layer(**tensors)
         # One scratch serves launches of every row count up to max_rows.
         scratch_pairs = _muse_spark_launch_gfx1250.scratch_pairs(weights.full, max_rows)
-        return weights, scratch_pairs, None
+        return (
+            weights,
+            scratch_pairs,
+            None,
+            _muse_spark_launch_gfx1250.PROJ_WORDS,
+        )
 
     @register_kernel(
         "monokernel",
@@ -503,7 +516,7 @@ if _muse_spark_launch_gfx1250 is not None:
         signatures=format_signatures("h", "dense", {torch.bfloat16}),
         priority=Priority.SPECIALIZED,
         traits=_MUSE_GFX1250_TRAITS,
-        features={"whole_rows"},
+        features={"whole_rows", "projection_hand_off"},
     )
     def gluon_muse_spark_layer_gfx1250(
         *,
@@ -523,20 +536,16 @@ if _muse_spark_launch_gfx1250 is not None:
         compile_only: bool,
         **operands: torch.Tensor,
     ) -> None:
-        # The gfx1250 layer has no draft tap, next-layer projection hand-off
-        # or weight warm yet (its features say so): refuse them rather than
-        # drop them.
+        # The gfx1250 layer has no draft tap yet, and takes warm_next only
+        # for proj_out: it warms no weights (its features say so). Refuse
+        # them rather than drop them.
         unsupported = [
             name
-            for name, value in (
-                ("tap", tap),
-                ("tap_slot", tap_slot),
-                ("warm_next", warm_next),
-                ("proj_in", proj_in),
-                ("proj_out", proj_out),
-            )
-            if value is not None and value is not False
+            for name, value in (("tap", tap), ("tap_slot", tap_slot))
+            if value is not None
         ]
+        if warm_next is not None and proj_out is None:
+            unsupported.append("warm_next without proj_out")
         if unsupported:
             raise ValueError(
                 f"the gfx1250 Muse Spark layer does not take {', '.join(unsupported)}"
@@ -549,6 +558,9 @@ if _muse_spark_launch_gfx1250 is not None:
             layer_index=layer_index,
             chain=chain,
             whole_rows=whole_rows,
+            warm_next=warm_next,
+            proj_in=proj_in,
+            proj_out=proj_out,
             stuck_rec=stuck_rec,
             compile_only=compile_only,
             **operands,
@@ -586,13 +598,21 @@ if _muse_spark_launch_gfx1250 is not None:
 
         def describe(self, layers: dict, launches: list) -> list[str]:
             # A record names its layer; it is described under the plan of
-            # each (rows, chain) the launches ran.
+            # each (rows, chain) the launches ran, with the projection
+            # hand-off that the runtime gives a launch between two launching
+            # layers past one row.
             def plans(index: int) -> list:
                 if index not in layers:
                     return []
                 full = layers[index].weights.full
                 return [
-                    _muse_spark_launch_gfx1250.layer_plan(full, rows, chain)
+                    _muse_spark_launch_gfx1250.layer_plan(
+                        full,
+                        rows,
+                        chain,
+                        rows > 1 and index - 1 in layers,
+                        rows > 1 and index + 1 in layers,
+                    )
                     for rows, chain in launches
                 ]
 

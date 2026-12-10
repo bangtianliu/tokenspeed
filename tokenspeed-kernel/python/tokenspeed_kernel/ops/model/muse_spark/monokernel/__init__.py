@@ -45,7 +45,6 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "FusedDecodeLayer",
-    "MUSE_SPARK_PROJ_WORDS",
     "muse_spark_draft_context_decode",
     "muse_spark_draft_head_decode",
     "muse_spark_draft_head_scratch_pairs",
@@ -78,6 +77,9 @@ class FusedDecodeLayer:
             ``whole_rows`` (store whole residual rows), ``draft_tap``
             (``tap``), ``projection_hand_off`` (``proj_in`` / ``proj_out``)
             and ``warm_next``.
+        proj_words: int32 words of a token row of the ``proj_in`` /
+            ``proj_out`` buffers the decode kernel takes (its own layout of
+            the projection), 0 for a kernel without the hand-off.
         max_rows: The most token rows a launch of this layer serves (the
             ``max_rows`` it was prepared for).
     """
@@ -88,6 +90,7 @@ class FusedDecodeLayer:
     late_weights: torch.Tensor | None
     features: frozenset[str]
     max_rows: int
+    proj_words: int
 
 
 def _select(mode: str, max_rows: int, solution: str | None):
@@ -113,7 +116,9 @@ def _prepare(
         if solution is not None:
             raise
         return None
-    weights, scratch_pairs, late_weights = prepare(max_rows=max_rows, **prepare_args)
+    weights, scratch_pairs, late_weights, proj_words = prepare(
+        max_rows=max_rows, **prepare_args
+    )
     return FusedDecodeLayer(
         decode=decode,
         weights=weights,
@@ -121,6 +126,7 @@ def _prepare(
         late_weights=late_weights,
         features=KernelRegistry.get().get_by_name(decode.name).features,
         max_rows=max_rows,
+        proj_words=proj_words,
     )
 
 
@@ -154,12 +160,6 @@ def prepare_muse_spark_layer(
         ValueError: A tensor, or the experts' layout, is not the kernel's.
     """
     return _prepare("muse_spark_layer", max_rows, solution, tensors=tensors)
-
-
-# int32 words of one token row's q | k | v projection that a Muse Spark
-# launch hands to the next (``muse_spark_layer_decode``'s ``proj_in`` /
-# ``proj_out``): FP32 partial sums of two K halves of 1280 rows.
-MUSE_SPARK_PROJ_WORDS = 2560
 
 
 def muse_spark_layer_decode(
@@ -234,11 +234,11 @@ def muse_spark_layer_decode(
             launch reads its QKVG weights into the memory-side cache after
             the experts, so the next launch's projections read the MALL.
         proj_in: None (the launch projects its own q | k | v at its start),
-            or int32 ``[rows+, MUSE_SPARK_PROJ_WORDS]``: the projection that
+            or int32 ``[rows+, layer.proj_words]``: the projection that
             the previous launch stored with ``proj_out``. Its attention then
             starts at once.
         proj_out: None, or (past one row, with ``warm_next``) an int32
-            ``[rows+, MUSE_SPARK_PROJ_WORDS]`` buffer other than ``proj_in``:
+            ``[rows+, layer.proj_words]`` buffer other than ``proj_in``:
             the launch ends with ``warm_next``'s q | k | v projection of the
             rows it outputs, for the next launch's ``proj_in`` (in place of
             warming its weights). The results are the same bits either way.

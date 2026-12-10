@@ -68,7 +68,11 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     QKVG,
     V_ROW,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.qkvg import KSPLIT
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.qkvg import (
+    KSPLIT,
+    NEXT_KSPLIT,
+    PROJ_WORDS,
+)
 
 cdna5 = gl.amd.cdna5
 tdm = cdna5.tdm
@@ -104,18 +108,20 @@ def regions(splits: int) -> tuple[tuple[str, int], ...]:
 
 
 def stages(
-    bases: dict[str, int], splits: int, rows: int, chain: int
+    bases: dict[str, int], splits: int, rows: int, chain: int, own: bool
 ) -> tuple[Stage, ...]:
     """Head, attn and merge of ``rows`` token rows (requests of ``chain``
-    tokens), placed by ``bases``."""
+    tokens), placed by ``bases``. ``own``: the projection comes from the
+    launch's qkvg stage, not from the previous launch (``proj_in``)."""
     head, attn, merge = placement(bases, ("head", "attn", "merge"))
+    proj = ("qkvg",) if own else ()
     return (
-        Stage("head", int(HEAD_TASKS) * rows, head, reads=("qkvg",)),
+        Stage("head", int(HEAD_TASKS) * rows, head, reads=proj),
         Stage(
             "attn",
             rows // chain * int(KV_HEADS) * splits,
             attn,
-            reads=("qkvg",),
+            reads=proj,
             writes=("part", "lse", "pflag"),
         ),
         Stage(
@@ -166,14 +172,14 @@ def _v_smem():
 
 
 @gluon.constexpr_function
-def _pair_layout(rank, nw):
-    """Index layouts of polls of projection pairs: the last axis (quarter
+def _pair_layout(rank, nw, parts):
+    """Index layouts of fetches of projection pairs: the last axis (K part
     ``e // 2``, value ``e % 2`` of the pair) in one thread, a head's 32
-    pairs over a wave's lanes. ``rank`` 2: ``[32 pairs, 8]``; 3: ``[rows, 32
-    pairs, 8]``."""
+    pairs over a wave's lanes. ``rank`` 2: ``[32 pairs, 2 parts]``; 3:
+    ``[rows, 32 pairs, 2 parts]``."""
     if rank == 2:
-        return gl.BlockedLayout([1, 2 * KSPLIT], [32, 1], [nw, 1], [1, 0])
-    return gl.BlockedLayout([1, 1, 2 * KSPLIT], [1, 32, 1], [nw, 1, 1], [2, 1, 0])
+        return gl.BlockedLayout([1, 2 * parts], [32, 1], [nw, 1], [1, 0])
+    return gl.BlockedLayout([1, 1, 2 * parts], [1, 32, 1], [nw, 1, 1], [2, 1, 0])
 
 
 @gluon.jit
@@ -185,9 +191,11 @@ def _pair_index(pair, e, N: gl.constexpr, row0):
 
 @gluon.jit
 def _quarters(x, e, parity: gl.constexpr, AX: gl.constexpr):
-    """The sum of value ``parity``'s four quarters in quarter order."""
+    """The sum of value ``parity``'s K parts (four from the qkvg stage,
+    eight from the previous launch's qnext) in part order."""
+    P: gl.constexpr = x.shape[AX] // 2
     s = gl.sum(gl.where(e == parity, x, 0.0), axis=AX)
-    for q in gl.static_range(1, KSPLIT):
+    for q in gl.static_range(1, P):
         s = s + gl.sum(gl.where(e == 2 * q + parity, x, 0.0), axis=AX)
     return s
 
@@ -218,6 +226,40 @@ def _norm_rope_rows(got, e, gain, rope, tok, pair, ROPE: gl.constexpr):
     return lo, hi
 
 
+@gluon.constexpr_function
+def _parts(proj):
+    """K parts a fetched projection value holds: the qkvg stage's 4, or
+    one, the previous launch's qnext's 8 parts summed as they load
+    (``proj``)."""
+    return 1 if proj else int(KSPLIT)
+
+
+@gluon.jit
+def _fetch(mb, proj_in, PROJ: gl.constexpr, rows, indices):
+    """The projection words of a tuple of (at most four) index tensors
+    ``indices`` (a value's part words, :func:`_pair_index`) of token rows
+    ``rows`` (a tuple alike): polled from the qkvg region, or with ``PROJ``
+    loaded from ``proj_in`` (int32 ``[rows, PROJ_WORDS]``, which the
+    previous launch stored), its eight K parts added in part order as
+    :func:`_quarters` adds them (one part a value: holding all eight spilled
+    VGPRs at 8 rows)."""
+    out = ()
+    if PROJ:
+        for k in gl.static_range(len(indices)):
+            at = proj_in + rows[k] * PROJ_WORDS + indices[k]
+            s = gl.load(at).to(gl.float32, bitcast=True)
+            for p in gl.static_range(1, NEXT_KSPLIT):
+                s = s + gl.load(at + p * GATE_ROW).to(gl.float32, bitcast=True)
+            out += (s.to(gl.int32, bitcast=True),)
+    else:
+        regions: gl.constexpr = ("qkvg",) * len(indices)
+        at = ()
+        for k in gl.static_range(len(indices)):
+            at += (mb.row_offset(rows[k]) + indices[k],)
+        out = mb.poll_many(regions, at)
+    return out
+
+
 @gluon.jit
 def head_stage(
     mb,
@@ -227,7 +269,9 @@ def head_stage(
     k_cache,
     v_cache,
     cos_sin,
+    proj_in,
     ROPE: gl.constexpr,
+    PROJ: gl.constexpr,
     STAGE: gl.constexpr,
 ):
     """Head task ``task``: k head ``task % 4`` of row ``task // 4`` to the KV
@@ -240,14 +284,15 @@ def head_stage(
         k_cache, v_cache: BF16 or FP8 e4m3 (unit scale) ``[slots, 4, 64]``.
         cos_sin: FP32 ``[positions, 64]``: ``cos`` of the 32 pairs, then ``sin``
             (unused when ``ROPE`` is false).
+        proj_in, PROJ: With ``PROJ`` the projection comes from ``proj_in``
+            (:func:`_fetch`), else from the qkvg stage.
     """
     kv_dtype: gl.constexpr = k_cache.dtype.element_ty
     mb.stamp(STAGE, trace.START)
     row, g, _ = schedule.row_task(mb.plan, task, HEAD_TASKS)
-    mb = mb.row(row)
-    pl: gl.constexpr = _pair_layout(2, gl.num_warps())
+    pl: gl.constexpr = _pair_layout(2, gl.num_warps(), _parts(PROJ))
     j = gl.arange(0, HEAD // 2, gl.SliceLayout(1, pl))
-    e = gl.arange(0, 2 * KSPLIT, gl.SliceLayout(0, pl))[None, :]
+    e = gl.arange(0, 2 * _parts(PROJ), gl.SliceLayout(0, pl))[None, :]
     pos = gl.load(seq_len + row) - 1
     at = gl.load(slot + row).to(gl.int64) * KV_STRIDE + g * HEAD + 2 * j
     if ROPE:
@@ -256,8 +301,11 @@ def head_stage(
         rope = cos_sin + pos.to(gl.int64) * HEAD
         c = gl.load(rope + j)
         s = gl.load(rope + HEAD // 2 + j)
-    kw, vw = mb.poll_many(
-        ("qkvg", "qkvg"),
+    kw, vw = _fetch(
+        mb,
+        proj_in,
+        PROJ,
+        (row, row),
         (
             _pair_index(j[:, None], e, GATE_ROW, K_ROW + g * HEAD),
             _pair_index(j[:, None], e, GATE_ROW, V_ROW + g * HEAD),
@@ -333,13 +381,14 @@ def _q_rows(qb, C: gl.constexpr, layout: gl.constexpr):
 
 
 @gluon.jit
-def _q_index(mb, qb, base, g, qp, eq, C: gl.constexpr):
-    """Pair indices of q block ``qb`` of KV head ``g``'s 8 q heads."""
+def _q_index(qb, base, g, qp, eq, C: gl.constexpr):
+    """Token rows and part indices of q block ``qb`` of KV head ``g``'s 8 q
+    heads (for :func:`_fetch`)."""
     qr, q_tok = _q_rows(qb, C, gl.SliceLayout(1, qp.type.layout))
     q_at = _pair_index(
         qp[:, :, None], eq, GATE_ROW, ((g * GROUP + qr % GROUP) * HEAD)[:, :, None]
     )
-    return mb.row_offset(base + q_tok)[:, :, None] + q_at
+    return (base + q_tok)[:, :, None], q_at
 
 
 @gluon.jit
@@ -364,7 +413,9 @@ def attn_stage(
     k_cache,
     v_cache,
     cos_sin,
+    proj_in,
     ROPE: gl.constexpr,
+    PROJ: gl.constexpr,
     SPLITS: gl.constexpr,
     LAYER_WINDOW: gl.constexpr,
     STAGE: gl.constexpr,
@@ -377,7 +428,7 @@ def attn_stage(
             first row's is read).
         table: int32 page tables of the requests, one row each (``PAGE``
             tokens a page), ``table_stride`` apart.
-        cos_sin, ROPE: As head_stage takes them.
+        cos_sin, ROPE, proj_in, PROJ: As head_stage takes them.
         LAYER_WINDOW: Attended positions of a sliding layer (``WINDOW``), 0 on
             a full layer.
     """
@@ -430,10 +481,10 @@ def attn_stage(
     # trip polls k and v, each later one two q blocks: all of q at once at 8
     # rows (128 VGPRs of tagged pairs) spilled, and k, v and two q blocks in
     # one poll (four tensors of 16 pairs a thread) trapped on a full layer.
-    q3: gl.constexpr = _pair_layout(3, nw)
+    q3: gl.constexpr = _pair_layout(3, nw, _parts(PROJ))
     ql: gl.constexpr = gl.SliceLayout(2, q3)
     qp = gl.arange(0, HEAD // 2, gl.SliceLayout(0, ql))[None, :]
-    eq = gl.arange(0, 2 * KSPLIT, gl.SliceLayout(0, gl.SliceLayout(1, q3)))[
+    eq = gl.arange(0, 2 * _parts(PROJ), gl.SliceLayout(0, gl.SliceLayout(1, q3)))[
         None, None, :
     ]
     # Row L0's RoPE offset grows with the position (int64); the launch's
@@ -445,23 +496,22 @@ def attn_stage(
     k_tok = gl.minimum(gl.arange(0, KT, gl.SliceLayout(1, ql))[:, None], C - 1)
     k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD)
     v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD)
-    k_row = mb.row_offset(base + k_tok)[:, :, None]
+    k_row = (base + k_tok)[:, :, None]
     plain: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     q_smem = gl.allocate_shared_memory(gl.bfloat16, [QM, HEAD], plain)
     NQ: gl.constexpr = QM // 16
-    got_k, got_v = mb.poll_many(("qkvg", "qkvg"), (k_row + k_at, k_row + v_at))
+    got_k, got_v = _fetch(mb, proj_in, PROJ, (k_row, k_row), (k_at, v_at))
     mb.stamp(STAGE, trace.READY)
     if NQ == 1:
-        (got_q0,) = mb.poll_many(("qkvg",), (_q_index(mb, 0, base, g, qp, eq, C),))
+        q_rows0, q_at0 = _q_index(0, base, g, qp, eq, C)
+        (got_q0,) = _fetch(mb, proj_in, PROJ, (q_rows0,), (q_at0,))
         _store_q(q_smem, got_q0, 0, rope, qp, eq, C, ROPE)
     else:
         for qb in gl.static_range(0, NQ, 2):
-            got_qa, got_qb = mb.poll_many(
-                ("qkvg", "qkvg"),
-                (
-                    _q_index(mb, qb, base, g, qp, eq, C),
-                    _q_index(mb, qb + 1, base, g, qp, eq, C),
-                ),
+            q_rows_a, q_at_a = _q_index(qb, base, g, qp, eq, C)
+            q_rows_b, q_at_b = _q_index(qb + 1, base, g, qp, eq, C)
+            got_qa, got_qb = _fetch(
+                mb, proj_in, PROJ, (q_rows_a, q_rows_b), (q_at_a, q_at_b)
             )
             _store_q(q_smem, got_qa, qb, rope, qp, eq, C, ROPE)
             _store_q(q_smem, got_qb, qb + 1, rope, qp, eq, C, ROPE)

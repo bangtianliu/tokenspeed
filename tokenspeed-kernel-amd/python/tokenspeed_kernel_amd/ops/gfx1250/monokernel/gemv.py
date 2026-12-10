@@ -107,7 +107,9 @@ def _tiles(x_smem):
 
 @gluon.constexpr_function
 def _in_flight(buffers, tiles):
-    return min(buffers - 1, tiles)
+    """Tiles that load ahead: all of them when the ring holds the task's
+    whole slice (no buffer is reused), else one buffer stays free."""
+    return tiles if buffers >= tiles else buffers - 1
 
 
 @gluon.jit

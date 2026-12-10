@@ -78,7 +78,6 @@ import os
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
-    MUSE_SPARK_PROJ_WORDS,
     FusedDecodeLayer,
     muse_spark_layer_decode,
     muse_spark_layer_rows_supported,
@@ -493,9 +492,12 @@ class MuseSparkMonokernelState(MonokernelState):
         self.owned_columns = HIDDEN // self.bases.numel()
         # The q | k | v projection a launch hands to the next one (past one
         # row, between two launching layers): launch ``i`` writes copy
-        # ``(i + 1) & 1`` at its end, launch ``i + 1`` reads it at its start.
+        # ``(i + 1) & 1`` at its end, launch ``i + 1`` reads it at its start,
+        # in the kernel's own layout (``proj_words`` a row).
         self.proj = torch.zeros(
-            (2, MAX_ROWS, MUSE_SPARK_PROJ_WORDS), dtype=torch.int32, device=device
+            (2, MAX_ROWS, max(f.proj_words for f in fused.values())),
+            dtype=torch.int32,
+            device=device,
         )
         # Row t of a request of c rows is c - 1 - t tokens short of the
         # request's length: the last c values (row_lengths), made once
@@ -748,13 +750,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             whole_rows=whole_rows,
             tap=None,
             tap_slot=None,
-            # The next launching layer: past one row this launch ends with its
-            # q | k | v projection (and that launch starts at its attention);
-            # for one row it warms its QKVG weights into the MALL. Only for
-            # kernels that warm.
-            warm_next=(
-                served.get(index + 1) if "warm_next" in state.features else None
-            ),
+            warm_next=None,
             proj_in=None,
             proj_out=None,
         )
@@ -762,6 +758,12 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             operands["proj_in"], operands["proj_out"] = projection_hand_off(
                 index, rows, served, state.proj
             )
+        # The next launching layer: past one row this launch ends with its
+        # q | k | v projection (and that launch starts at its attention); a
+        # kernel that warms also warms its QKVG weights into the MALL for
+        # one row.
+        if "warm_next" in state.features or operands["proj_out"] is not None:
+            operands["warm_next"] = served.get(index + 1)
         slot_of_next = state.tap_slots.get(index + 1)
         if state.store_taps and slot_of_next is not None:
             operands["tap"] = state.taps

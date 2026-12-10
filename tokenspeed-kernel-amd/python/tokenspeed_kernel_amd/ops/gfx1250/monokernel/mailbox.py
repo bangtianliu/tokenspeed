@@ -93,12 +93,18 @@ STUCK_RECORD_BYTES = gl.constexpr(STUCK_WORDS * 8)  # the device copy
 
 @gluon.jit
 def launch_tag(step_ptr, layer):
-    """This launch's tag: ``step * LAYER_SLOTS + layer + 1`` (wraps at 2**32).
+    """This launch's tag: ``step * LAYER_SLOTS + layer + 1`` (wraps at 2**32),
+    wave-uniform, in an SGPR. Launch with ``extern_compile_options``.
 
     ``step_ptr`` points at the device step counter that a step's metadata
     kernel advances, so graph replays advance it too.
     """
-    return gl.load(step_ptr) * LAYER_SLOTS + layer + 1
+    # Every poll takes the tag into its asm ("s"). A tag in a VGPR (the
+    # load is per lane) lived through the whole launch and was allocated
+    # past v255, which an inline asm operand must not be: LLVM sets no
+    # VGPR-MSB mode for it, so the asm read v84 for v340 and its polls
+    # never matched (see check_asm_registers).
+    return _extern.wave_uniform_i32(gl.load(step_ptr) * LAYER_SLOTS + layer + 1)
 
 
 @gluon.jit

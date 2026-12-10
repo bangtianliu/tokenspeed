@@ -35,6 +35,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     dims,
     layer,
+    qkvg,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.weights import (
     HEAD_DIM,
@@ -46,13 +47,29 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.weights import (
 )
 
 MAX_ROWS = layer.MAX_ROWS
+# int32 words of a token row of a projection hand-off buffer (proj_in /
+# proj_out): FP32 partial sums of 8 K parts of the 2560 q | k | v rows.
+PROJ_WORDS = int(qkvg.PROJ_WORDS)
 
 
 @functools.lru_cache(maxsize=None)
-def layer_plan(full: bool, rows: int, chain: int) -> Plan:
-    """The plan of one launch: one per (kind of layer, rows, chain), a
-    compile-time argument of the kernel."""
-    return layer.layer_plan(full=full, rows=rows, chain=chain)
+def layer_plan(
+    full: bool, rows: int, chain: int, proj_in: bool, proj_out: bool
+) -> Plan:
+    """The plan of one launch: one per (kind of layer, rows, chain, whether
+    it reads the previous launch's projection, whether it ends with the next
+    layer's), a compile-time argument of the kernel."""
+    return layer.layer_plan(
+        full=full, rows=rows, chain=chain, proj_in=proj_in, proj_out=proj_out
+    )
+
+
+def hand_offs(rows: int) -> tuple[tuple[bool, bool], ...]:
+    """The (proj_in, proj_out) a launch of ``rows`` rows can take: past one
+    row, any."""
+    if rows == 1:
+        return ((False, False),)
+    return tuple((i, o) for i in (False, True) for o in (False, True))
 
 
 def scratch_pairs(full: bool, max_rows: int) -> int:
@@ -61,7 +78,9 @@ def scratch_pairs(full: bool, max_rows: int) -> int:
     chain, and every plan lays the regions out alike (sized for the full
     layer's splits), so one scratch serves both kinds of layer."""
     return max(
-        layer_plan(full, rows, rows).scratch_pairs for rows in range(1, max_rows + 1)
+        layer_plan(full, rows, rows, i, o).scratch_pairs
+        for rows in range(1, max_rows + 1)
+        for i, o in hand_offs(rows)
     )
 
 
@@ -74,6 +93,27 @@ def check_no_spills(amdgcn: str) -> None:
         raise RuntimeError(
             f"the Muse Spark gfx1250 layer spills registers (ScratchSize {sizes}); "
             "a spilling monokernel miscompiles on gfx1250"
+        )
+
+
+def check_asm_registers(amdgcn: str) -> None:
+    """Raise if an inline asm of the compiled layer names a VGPR past v255.
+    gfx1250 addresses VGPRs past v255 through the VGPR-MSB mode, and LLVM
+    sets none for inline asm operands: the asm then reads and writes the
+    register 256 below (a poll compared its tag with stale data and the
+    launch trapped). The disassembly marks such operands ``/*v[...]*/``."""
+    inside, high = False, []
+    for n, line in enumerate(amdgcn.splitlines(), 1):
+        if ";;#ASMSTART" in line:
+            inside = True
+        elif ";;#ASMEND" in line:
+            inside = False
+        elif inside and "/*v" in line:
+            high.append(n)
+    if high:
+        raise RuntimeError(
+            f"the Muse Spark gfx1250 layer passes VGPRs past v255 to inline asm "
+            f"(amdgcn lines {high[:8]}); such an asm reads the wrong registers"
         )
 
 
@@ -94,6 +134,9 @@ def launch_gluon_muse_spark_layer_gfx1250(
     layer_index: int,
     chain: int,
     whole_rows: bool,
+    warm_next: LayerWeights | None,
+    proj_in: torch.Tensor | None,
+    proj_out: torch.Tensor | None,
     stuck_rec: torch.Tensor | None,
     h: torch.Tensor,
     a: torch.Tensor,
@@ -123,6 +166,16 @@ def launch_gluon_muse_spark_layer_gfx1250(
         whole_rows: Store whole residual rows on every rank (for a next
             layer on the regular path, which reads whole rows), not the
             owned columns (for a next launch).
+        warm_next: None, or with ``proj_out`` the next layer's weights.
+        proj_in: None (the launch projects its own q | k | v), or int32
+            ``[rows+, PROJ_WORDS]``: the projection that the previous
+            launch stored with ``proj_out``. Past one row only.
+        proj_out: None, or (past one row, with ``warm_next``) an int32
+            ``[rows+, PROJ_WORDS]`` buffer other than ``proj_in``: the
+            launch ends with ``warm_next``'s q | k | v projection of the
+            rows it outputs, for the next launch's ``proj_in``. That launch
+            adds eight K parts where its own projection adds four: the
+            values agree to FP32 rounding before they round to BF16.
         stuck_rec: None, or the host-visible int64 stuck-poll record buffer
             (``gfx950.monokernel.stuck.stuck_buffer`` of ``layer.GRID``
             CTAs of ``layer.WAVES`` waves): a poll that gives up writes what
@@ -191,7 +244,29 @@ def launch_gluon_muse_spark_layer_gfx1250(
             f"{mailbox.STUCK_WORDS}], got {stuck_rec.dtype} "
             f"{tuple(stuck_rec.shape)}"
         )
-    plan = layer_plan(weights.full, rows, chain)
+    for name, t in (("proj_in", proj_in), ("proj_out", proj_out)):
+        if t is not None and (
+            rows == 1
+            or t.dtype != torch.int32
+            or t.dim() != 2
+            or t.shape[0] < rows
+            or t.shape[1] != PROJ_WORDS
+            or not t.is_contiguous()
+        ):
+            raise ValueError(
+                f"{name}: past one row, contiguous int32 [>={rows}, {PROJ_WORDS}]"
+            )
+    if (proj_out is None) != (warm_next is None):
+        raise ValueError("proj_out and warm_next (its weights) come together")
+    if (
+        proj_in is not None
+        and proj_out is not None
+        and proj_in.data_ptr() == proj_out.data_ptr()
+    ):
+        raise ValueError("proj_in and proj_out: two buffers (the launch reads one)")
+    plan = layer_plan(
+        weights.full, rows, chain, proj_in is not None, proj_out is not None
+    )
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(
             f"scratch: int64 of at least {plan.scratch_pairs} pairs, got "
@@ -218,6 +293,9 @@ def launch_gluon_muse_spark_layer_gfx1250(
         table_stride,
         moe_ops,
         expert_ops,
+        proj_in,
+        proj_out,
+        None if warm_next is None else warm_next.qkvg,
         plan.key,
         weights.rank,
         attention.FULL_SPLITS if weights.full else attention.SLIDING_SPLITS,
@@ -235,6 +313,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
             **extern_compile_options(),
         )
         check_no_spills(kernel.asm["amdgcn"])
+        check_asm_registers(kernel.asm["amdgcn"])
         return
     layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
         *args, num_warps=dims.NUM_WARPS, **extern_compile_options()
@@ -243,7 +322,10 @@ def launch_gluon_muse_spark_layer_gfx1250(
 
 __all__ = [
     "MAX_ROWS",
+    "check_asm_registers",
     "launch_gluon_muse_spark_layer_gfx1250",
+    "PROJ_WORDS",
+    "hand_offs",
     "layer_plan",
     "scratch_pairs",
 ]

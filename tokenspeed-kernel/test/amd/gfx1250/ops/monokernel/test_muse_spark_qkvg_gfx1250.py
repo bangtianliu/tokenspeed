@@ -31,6 +31,7 @@ if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
 
 from monokernel_testing import payloads  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
@@ -61,7 +62,7 @@ def qkvg_kernel(scratch, step, w, a, a_stride, PLAN: gl.constexpr):
 def _plan(rows: int) -> Plan:
     return Plan(
         grid=256,
-        stages=qkvg.stages({"qkvg": 0, "gate": 80}),
+        stages=qkvg.stages({"qkvg": 0, "gate": 80}, True),
         regions=qkvg.REGIONS,
         rows=rows,
         chain=1,
@@ -79,6 +80,7 @@ def _run(w, a_full, rows: int, step: int):
         a_full.stride(0),
         plan.key,
         num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
     )
     torch.cuda.synchronize()
     return plan, scratch

@@ -59,6 +59,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     dims,
     layer,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
+    PROJ_WORDS,
+)
 
 WORLD, HIDDEN, OWNED, PAGE = 4, 8192, 2048, 64
 # The regular gfx1250 MXFP4 MoE whose prepared experts the kernel reads.
@@ -80,8 +83,8 @@ def _regular_tensors(me: int, full: bool, sh: dict, dev) -> dict:
     canonical FP32 ``[8192, 256]`` router, every gain and coefficient whole,
     and the experts as the gluon MoE prepared them."""
     pages = sh["pages"]
-    w = layer_test._rank_weights(me, pages)
-    ranks = [layer_test._rank_weights(r, pages) for r in range(WORLD)]
+    w = layer_test._rank_weights(me, pages, torch.bfloat16)
+    ranks = [layer_test._rank_weights(r, pages, torch.bfloat16) for r in range(WORLD)]
     w13, s13, w2, s2 = (t.to(dev) for t in layer_test._raw_experts(me))
     return {
         "world": WORLD,
@@ -128,7 +131,8 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         prepared = prepare_muse_spark_layer(
             tensors=_regular_tensors(me, full, sh, dev), max_rows=8
         )
-        assert prepared.features == frozenset({"whole_rows"})
+        assert prepared.features == frozenset({"whole_rows", "projection_hand_off"})
+        assert prepared.proj_words == PROJ_WORDS
         scratch = ctx.zeros((prepared.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
 
@@ -136,7 +140,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         requests = rows // chain
         end = length + rows - 1
         cs = ref.rope_rows(0, end + 1).to(dev)
-        w = layer_test._rank_weights(me, sh["pages"])
+        w = layer_test._rank_weights(me, sh["pages"], torch.bfloat16)
         k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
         positions = torch.arange(length - 1, end)
         slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
@@ -201,10 +205,12 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         attn_ops, table_stride, moe_ops, expert_ops = weights.kernel_args(
             **operands, h_out=h_direct, a_out=a_direct
         )
-        plan = layer.layer_plan(full=full, rows=rows, chain=chain)
+        plan = layer.layer_plan(
+            full=full, rows=rows, chain=chain, proj_in=False, proj_out=False
+        )
         layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
             scratch, step, 1, group.bases, attn_ops, table_stride, moe_ops,
-            expert_ops, plan.key, me,
+            expert_ops, None, None, None, plan.key, me,
             attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
             0 if full else layer.WINDOW, not full, False,
             num_warps=dims.NUM_WARPS, **extern_compile_options(),
@@ -267,14 +273,17 @@ def test_the_packer_refuses_a_group_or_experts_the_kernel_does_not_read():
         )
 
 
-@pytest.mark.parametrize("operand", ["tap", "warm_next", "proj_in"])
-def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand):
-    """The gfx1250 layer stores no draft tap, warms nothing and hands no
-    projection on: the decode op raises rather than drop such an operand."""
+@pytest.mark.parametrize(
+    "operand, refused", [("tap", "tap"), ("warm_next", "warm_next without proj_out")]
+)
+def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand, refused):
+    """The gfx1250 layer stores no draft tap and warms nothing (it takes the
+    next layer only for its projection, proj_out): the decode op raises
+    rather than drop such an operand."""
     prepared = prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=8)
     given = dict(tap=None, warm_next=None, proj_in=None)
     given[operand] = prepared if operand == "warm_next" else torch.zeros(1)
-    with pytest.raises(ValueError, match=f"does not take {operand}"):
+    with pytest.raises(ValueError, match=f"does not take {refused}"):
         prepared.decode(
             weights=prepared.weights,
             scratch=None,

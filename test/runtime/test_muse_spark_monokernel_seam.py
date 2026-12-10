@@ -325,7 +325,7 @@ def test_other_moe_splits_keep_the_regular_path(moe_tp, moe_ep) -> None:
 _GFX950_FEATURES = frozenset(
     {"whole_rows", "draft_tap", "projection_hand_off", "warm_next"}
 )
-_GFX1250_FEATURES = frozenset({"whole_rows"})
+_GFX1250_FEATURES = frozenset({"whole_rows", "projection_hand_off"})
 
 
 def _fused(features: frozenset[str], scratch_pairs: int = 4096):
@@ -338,6 +338,7 @@ def _fused(features: frozenset[str], scratch_pairs: int = 4096):
         late_weights=None,
         features=features,
         max_rows=MAX_ROWS,
+        proj_words=2560,
     )
 
 
@@ -456,6 +457,7 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
             late_weights=None,
             features=_GFX950_FEATURES,
             max_rows=MAX_ROWS,
+            proj_words=2560,
         )
     model.layers_to_capture = taps
     monkeypatch.setattr(_iris, "_reserved", {})
@@ -486,6 +488,8 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
     assert len(state.tap_slots) == stored
     assert sum(allocated) == reserved
     assert allocated == [_iris.allocation_bytes((4096 + 60,), torch.int64)]
+    # The projection hand-off buffers take the kernel's own row layout.
+    assert state.proj.shape == (2, MAX_ROWS, 2560)
     if stored:
         assert state.taps.shape == (MAX_ROWS, stored, HIDDEN)
         assert state.taps.device.type == "cuda"

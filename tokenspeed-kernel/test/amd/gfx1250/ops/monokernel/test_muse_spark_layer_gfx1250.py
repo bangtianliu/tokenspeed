@@ -62,6 +62,8 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     layer,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
+    PROJ_WORDS,
+    check_asm_registers,
     check_no_spills,
 )
 
@@ -100,7 +102,7 @@ def _shared(launch: int, length: int, rows: int) -> dict:
     )
 
 
-def _rank_weights(rank: int, pages: int) -> dict:
+def _rank_weights(rank: int, pages: int, kv_dtype: torch.dtype) -> dict:
     g = torch.Generator().manual_seed(1000 + rank)
 
     def bf(*shape, k):
@@ -111,12 +113,8 @@ def _rank_weights(rank: int, pages: int) -> dict:
         w_o=bf(HIDDEN, Q, k=Q),
         w_pool=bf(POOLED // WORLD, HIDDEN, k=HIDDEN),
         w_post=bf(OWNED, POOLED, k=POOLED),
-        k_cache=torch.randn(pages * PAGE, KV_HEADS, HEAD, generator=g).to(
-            torch.bfloat16
-        ),
-        v_cache=torch.randn(pages * PAGE, KV_HEADS, HEAD, generator=g).to(
-            torch.bfloat16
-        ),
+        k_cache=torch.randn(pages * PAGE, KV_HEADS, HEAD, generator=g).to(kv_dtype),
+        v_cache=torch.randn(pages * PAGE, KV_HEADS, HEAD, generator=g).to(kv_dtype),
     )
 
 
@@ -132,7 +130,8 @@ def _raw_experts(rank: int):
 
 def _z(qkvg, k_cache, v_cache, table, length, window, cs):
     """One rank's BF16 attention output ``z [rows, 2048]`` with the regular
-    path's roundings (the attention output and z)."""
+    path's roundings (the attention output and z). The launch's own k and
+    v round to the cache's dtype, as the kernel writes and reads them."""
     rope = window != 0
     rows = qkvg.shape[0]
     L0 = length - 1
@@ -143,12 +142,12 @@ def _z(qkvg, k_cache, v_cache, table, length, window, cs):
                 1.0,
                 cs[t],
                 rope,
-                torch.bfloat16,
+                k_cache.dtype,
             )
             for t in range(rows)
         ]
     )
-    v = qkvg[:, V_ROW:GATE_ROW].view(rows, KV_HEADS, HEAD)
+    v = qkvg[:, V_ROW:GATE_ROW].view(rows, KV_HEADS, HEAD).to(v_cache.dtype)
     first = max(0, L0 - window + 1) if window else 0
     cached = torch.arange(first, L0)
     slots = table[cached // PAGE].long() * PAGE + cached % PAGE
@@ -190,8 +189,21 @@ def _rel_rms(got, want):
 
 
 def _worker(
-    me: int, port: int, full: bool, rows: int, length: int, whole: bool
+    me: int,
+    port: int,
+    full: bool,
+    rows: int,
+    length: int,
+    whole: bool,
+    hand: bool,
+    fp8: bool,
 ) -> None:
+    """Two launches, or with ``hand`` three: each but the last ends with the
+    next one's q | k | v projection (proj_out), and each but the first
+    starts from it (proj_in), its input rows then the previous launch's
+    output rows. ``fp8``: an FP8 e4m3 KV cache, else BF16."""
+    kv = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    launches = 3 if hand else 2
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -204,8 +216,22 @@ def _worker(
         dev = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=512 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, me, dev)
-        plan = layer.layer_plan(full=full, rows=rows, chain=rows)
-        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        plans = [
+            layer.layer_plan(
+                full=full,
+                rows=rows,
+                chain=rows,
+                proj_in=hand and launch > 0,
+                proj_out=hand and launch < launches - 1,
+            )
+            for launch in range(launches)
+        ]
+        scratch = ctx.zeros((max(p.scratch_pairs for p in plans),), dtype=torch.int64)
+        projs = [
+            torch.zeros(rows, PROJ_WORDS, dtype=torch.int32, device=dev)
+            for _ in range(2)
+        ]
+        prev_a_out = None
         group.finish_prepare()
         own = slice(me * OWNED, (me + 1) * OWNED)
         window = 0 if full else layer.WINDOW
@@ -216,11 +242,22 @@ def _worker(
             w13.stride(0), w13.stride(2), s13.stride(0), s13.stride(2),
             w2.stride(0), w2.stride(2), s2.stride(0), s2.stride(2),
         )  # fmt: skip
-        for launch in range(2):
+        for launch in range(launches):
+            plan = plans[launch]
             sh = _shared(launch, length, rows)
+            if hand and launch > 0:
+                # The projection that launch 0 handed on is of its output.
+                sh["a_in"] = prev_a_out.cpu()
+            w_next = (
+                _rank_weights(me, _shared(launch + 1, length, rows)["pages"], kv)[
+                    "w_qkvg"
+                ].to(dev)
+                if hand and launch < launches - 1
+                else None
+            )
             end = length + rows - 1
             cs = ref.rope_rows(0, end + 1)
-            w = _rank_weights(me, sh["pages"])
+            w = _rank_weights(me, sh["pages"], kv)
             k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
             positions = torch.arange(length - 1, end)
             slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
@@ -255,8 +292,10 @@ def _worker(
                 h_next,
                 a_out,
             )
-            step, layer_index = 3, 1 + launch
-            kernel = layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
+            # Not layer 1: Triton specializes an integer argument of 1 as a
+            # constant, a build that serving launches for one layer only.
+            step, layer_index = 3, 2 + launch
+            args = (
                 scratch,
                 torch.full((1,), step, dtype=torch.int32, device=dev),
                 layer_index,
@@ -265,19 +304,37 @@ def _worker(
                 sh["table"].numel(),
                 moe_ops,
                 expert_ops,
+                projs[(launch - 1) % 2] if hand and launch > 0 else None,
+                projs[launch % 2] if hand and launch < launches - 1 else None,
+                w_next,
                 plan.key,
                 me,
                 attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
                 window,
                 not full,
                 whole,
-                num_warps=dims.NUM_WARPS,
-                **extern_compile_options(),
             )
+            options = dict(num_warps=dims.NUM_WARPS, **extern_compile_options())
+            # The serving launcher refuses a build that spills or passes VGPRs
+            # past v255 to inline asm (either miscompiles, and the launch
+            # traps): check before launching, as it does.
+            kernel = layer.gluon_muse_spark_layer_gfx1250.warmup(
+                *args, grid=(plan.grid,), **options
+            )
+            try:
+                check_no_spills(kernel.asm["amdgcn"])
+                check_asm_registers(kernel.asm["amdgcn"])
+                refused = ""
+            except RuntimeError as e:
+                refused = f"launch {launch} of {launches}: {e}"
+            # Every rank refuses together: a lone launch would wait on its
+            # peers until it traps.
+            refusals = [None] * WORLD
+            dist.all_gather_object(refusals, refused)
+            assert not any(refusals), refusals
+            layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](*args, **options)
             torch.cuda.synchronize()
             dist.barrier()
-            # The serving launcher refuses a spilling build (it miscompiles).
-            check_no_spills(kernel.asm["amdgcn"])
             tag = launch_tag(step, layer_index)
             copy = layer_index & 1
 
@@ -325,7 +382,7 @@ def _worker(
             # The reference.
             b = torch.zeros(rows, HIDDEN)
             for r in range(WORLD):
-                wr = w if r == me else _rank_weights(r, sh["pages"])
+                wr = w if r == me else _rank_weights(r, sh["pages"], kv)
                 qkvg = (sh["a_in"].float() @ wr["w_qkvg"].float().T).to(torch.bfloat16)
                 z = _z(
                     qkvg, wr["k_cache"], wr["v_cache"], sh["table"], length, window,
@@ -338,7 +395,7 @@ def _worker(
             assert _rel_rms(kernel_hp, hp) < 2**-8, _rel_rms(kernel_hp, hp)
             u = u.float()
             w_pool = torch.cat(
-                [_rank_weights(r, sh["pages"])["w_pool"] for r in range(WORLD)]
+                [_rank_weights(r, sh["pages"], kv)["w_pool"] for r in range(WORLD)]
             )
             want_pooled = u.to(torch.bfloat16).float() @ w_pool.float().T
             assert _rel_rms(pooled, want_pooled) < 2**-7, _rel_rms(pooled, want_pooled)
@@ -365,7 +422,7 @@ def _worker(
                     .cpu()
                 )  # fmt: skip
             w_post = torch.cat(
-                [_rank_weights(r, sh["pages"])["w_post"] for r in range(WORLD)]
+                [_rank_weights(r, sh["pages"], kv)["w_post"] for r in range(WORLD)]
             )
             for t in range(rows):
                 p = routes[t].to(torch.bfloat16).float() * sh["pen_gain"]
@@ -382,27 +439,55 @@ def _worker(
                 assert err < 2**-6, (t, err)
                 err = _rel_rms(a_out[t].cpu(), a[0])
                 assert err < 2**-6, (t, err)
+            prev_a_out = a_out
             dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize(
-    "full, rows, length, whole",
+    "full, rows, length, whole, hand, fp8",
     [
-        (False, 1, 3000, False),
-        (True, 1, 3000, False),
-        (False, 8, 3000, False),
-        (True, 8, 3000, True),
+        (False, 1, 3000, False, False, False),
+        (True, 1, 3000, False, False, True),
+        (False, 8, 3000, False, False, False),
+        (True, 8, 3000, True, False, False),
+        (False, 8, 3000, False, False, True),
+        (True, 8, 3000, False, False, True),
+        (False, 8, 3000, False, True, True),
+        (True, 8, 3000, True, True, True),
+        (True, 2, 3000, False, True, False),
     ],
 )
-def test_layer_matches_the_reference(full: bool, rows: int, length: int, whole: bool):
+def test_layer_matches_the_reference(
+    full: bool, rows: int, length: int, whole: bool, hand: bool, fp8: bool
+):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, full, rows, length, whole), nprocs=WORLD, join=True)
+    mp.spawn(
+        _worker,
+        args=(port, full, rows, length, whole, hand, fp8),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+def test_one_row_refuses_the_hand_off():
+    with pytest.raises(ValueError, match="past one row"):
+        layer.layer_plan(full=False, rows=1, chain=1, proj_in=True, proj_out=False)
+
+
+def test_check_asm_registers_refuses_high_vgprs_in_asm():
+    low = ";;#ASMSTART\nv_cmp_ne_u64 vcc_lo, v[20:21], v[6:7]\n;;#ASMEND\n"
+    # Outside inline asm the compiler sets the VGPR-MSB mode itself.
+    compiled = "v_add_nc_u64_e32 v[16:17] /*v[272:273]*/, s[10:11], v[20:21]\n"
+    check_asm_registers(low + compiled)
+    high = ";;#ASMSTART\nv_cmp_ne_u64 vcc_lo, v[84:85] /*v[340:341]*/, v[6:7]\n"
+    with pytest.raises(RuntimeError, match="past v255"):
+        check_asm_registers(high + ";;#ASMEND\n")
 
 
 def test_check_no_spills_refuses_scratch():

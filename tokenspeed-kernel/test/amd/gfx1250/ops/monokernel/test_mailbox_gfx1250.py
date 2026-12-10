@@ -45,6 +45,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 )
 
 if is_cdna5():
+    from tokenspeed_kernel_amd._extern import extern_compile_options
     from tokenspeed_kernel_amd._triton import gl, gluon
     from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
     from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
@@ -98,7 +99,7 @@ if is_cdna5():
 
     def test_stage_rounds_run_every_task_once_on_its_cta():
         ran = torch.zeros(21, dtype=torch.int32, device="cuda")
-        _rounds_kernel[(8,)](ran, _ROUNDS_PLAN, num_warps=1)
+        _rounds_kernel[(8,)](ran, _ROUNDS_PLAN, num_warps=1, **extern_compile_options())
         # Task t runs once, on CTA (5 + t) % 8. The kernel records CTA + 1.
         assert ran.tolist() == [(5 + t) % 8 + 1 for t in range(21)]
 
@@ -119,6 +120,7 @@ if is_cdna5():
                 consumers,
                 Plan(grid=grid, stages=(), regions=(), rows=1, chain=1).key,
                 num_warps=8,
+                **extern_compile_options(),
             )
             torch.cuda.synchronize()
             assert bad[:consumers].tolist() == [0] * consumers
@@ -143,6 +145,7 @@ if is_cdna5():
             consumers,
             Plan(grid=grid, stages=(), regions=(), rows=1, chain=1).key,
             num_warps=8,
+            **extern_compile_options(),
         )
         torch.cuda.synchronize()
         assert bad[:consumers].tolist() == [0] * consumers
@@ -185,6 +188,7 @@ if is_cdna5():
             3,
             Plan(grid=2, stages=(), regions=(), rows=1, chain=1).key,
             num_warps=8,
+            **extern_compile_options(),
         )
         torch.cuda.synchronize()
         tag = launch_tag(5, 3)
@@ -200,6 +204,7 @@ if is_cdna5():
     _STUCK_POLL = textwrap.dedent("""
         import torch
         from tokenspeed_kernel_amd._triton import gl, gluon
+        from tokenspeed_kernel_amd._extern import extern_compile_options
         from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
         from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 
@@ -216,7 +221,7 @@ if is_cdna5():
         out = torch.zeros(256, dtype=torch.int32, device="cuda")
         plan = Plan(grid=1, stages=(), regions=(), rows=1, chain=1,
                     poll_check=64, poll_timeout_shift=10)
-        _stuck_kernel[(1,)](scratch, step, out, plan.key, num_warps=4)
+        _stuck_kernel[(1,)](scratch, step, out, plan.key, num_warps=4, **extern_compile_options())
         torch.cuda.synchronize()
         print("the poll returned")
         """)
@@ -259,6 +264,7 @@ if is_cdna5():
         import sys
         import torch
         from tokenspeed_kernel_amd._triton import gl, gluon
+        from tokenspeed_kernel_amd._extern import extern_compile_options
         from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck
         from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
         from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
@@ -298,7 +304,7 @@ if is_cdna5():
         scratch[at] = (old << 32) | 0x1234
         step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
         out = torch.zeros(512, dtype=torch.int32, device="cuda")
-        _stuck_kernel[(2,)](scratch, step, buf.tensor, out, plan.key, num_warps=4)
+        _stuck_kernel[(2,)](scratch, step, buf.tensor, out, plan.key, num_warps=4, **extern_compile_options())
         torch.cuda.synchronize()
         print("the poll returned")
         """)
@@ -357,6 +363,7 @@ if is_cdna5():
         import sys
         import torch
         from tokenspeed_kernel_amd._triton import gl, gluon
+        from tokenspeed_kernel_amd._extern import extern_compile_options
         from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck
         from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace
         from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
@@ -387,7 +394,7 @@ if is_cdna5():
 
         scratch = torch.zeros(2, dtype=torch.int64, device="cuda")
         buf = stuck.stuck_buffer(1, 2, sys.argv[1], scratch.data_ptr(), 0)
-        _two_wave_kernel[(1,)](scratch, buf.tensor, num_warps=2)
+        _two_wave_kernel[(1,)](scratch, buf.tensor, num_warps=2, **extern_compile_options())
         torch.cuda.synchronize()
         print("the poll returned")
         """)
@@ -420,6 +427,7 @@ if is_cdna5():
         import sys
         import torch
         from tokenspeed_kernel_amd._triton import gl, gluon
+        from tokenspeed_kernel_amd._extern import extern_compile_options
         from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck
         from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
         from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
@@ -456,7 +464,7 @@ if is_cdna5():
         at = plan.row_pairs + plan.offset("flag") + 37
         scratch[at] = int(sys.argv[2])
         step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
-        _stuck_flag_kernel[(2,)](scratch, step, buf.tensor, plan.key, num_warps=4)
+        _stuck_flag_kernel[(2,)](scratch, step, buf.tensor, plan.key, num_warps=4, **extern_compile_options())
         torch.cuda.synchronize()
         print("the poll returned")
         """)
@@ -520,7 +528,9 @@ if is_cdna5():
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
         step = torch.zeros(1, dtype=torch.int32, device="cuda")
         for parity in (0, 1, 0, 1):
-            _parity_kernel[(1,)](scratch, step, parity, plan.key, num_warps=4)
+            _parity_kernel[(1,)](
+                scratch, step, parity, plan.key, num_warps=4, **extern_compile_options()
+            )
             torch.cuda.synchronize()
             # The region keeps the last parity plus one.
             assert int(scratch[plan.offset("parity")]) == parity + 1
@@ -528,6 +538,7 @@ if is_cdna5():
     _REPEATED_PARITY = textwrap.dedent("""
         import torch
         from tokenspeed_kernel_amd._triton import gl, gluon
+        from tokenspeed_kernel_amd._extern import extern_compile_options
         from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
         from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
 
@@ -546,7 +557,7 @@ if is_cdna5():
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
         step = torch.zeros(1, dtype=torch.int32, device="cuda")
         for parity in (1, 1):
-            _parity_kernel[(1,)](scratch, step, parity, plan.key, num_warps=4)
+            _parity_kernel[(1,)](scratch, step, parity, plan.key, num_warps=4, **extern_compile_options())
             torch.cuda.synchronize()
         print("the repeated parity passed")
         """)

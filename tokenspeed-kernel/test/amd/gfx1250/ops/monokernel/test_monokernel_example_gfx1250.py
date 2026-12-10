@@ -40,6 +40,7 @@ from utils import is_cdna5
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
 
+from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
@@ -170,6 +171,7 @@ def test_example_monokernel_computes_each_rows_dot_product(rows, traced):
             trace_buf,
             plan.key,
             num_warps=NUM_WARPS,
+            **extern_compile_options(),
         )
         torch.cuda.synchronize()
         torch.testing.assert_close(out, x @ w, rtol=1e-5, atol=1e-4)

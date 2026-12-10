@@ -33,6 +33,15 @@ input rows that the previous launch wrote, and publishes its 128 FP32
 partial sums per row in the region's K-quarter slot. A consumer adds the
 four quarters in order and rounds the sum to BF16, as the regular path
 rounds its FP32 sums.
+
+* qnext, 160 tasks (past one row): the next layer's q | k | v blocks, at
+  the end of this launch, so that the next launch starts at its attention.
+  A task takes one 128-row block and one K eighth (256 KiB): the whole
+  slice fits in LDS, so its loads issue while the CTA's earlier tail tasks
+  run, and only the GEMV waits for this launch's output rows (the tagged
+  pairs ``anx``). It stores its FP32 partial sums to the next launch's
+  projection buffer (``PROJ_WORDS`` words a row: [K eighth][q | k | v row]),
+  whose consumers add the eight parts in order.
 """
 
 from __future__ import annotations
@@ -54,6 +63,10 @@ TILES = gl.constexpr(HIDDEN // KSPLIT // BK)  # weight tiles a task
 BUFFERS = gl.constexpr(4)  # LDS ring of weight tiles
 QKV_BLOCKS = gl.constexpr(GATE_ROW // GEMV_ROWS)  # 20
 GATE_BLOCKS = gl.constexpr((QKVG - GATE_ROW) // GEMV_ROWS)  # 16
+NEXT_KSPLIT = gl.constexpr(8)
+NEXT_TILES = gl.constexpr(HIDDEN // NEXT_KSPLIT // BK)  # weight tiles a qnext task
+# int32 words a row of the projection buffer: FP32 [K eighth][q | k | v row].
+PROJ_WORDS = gl.constexpr(int(NEXT_KSPLIT) * int(GATE_ROW))
 
 # FP32 partial sums [K quarter][row]: of q | k | v, and of the gate.
 REGIONS = (
@@ -62,13 +75,21 @@ REGIONS = (
 )
 
 
-def stages(bases: dict[str, int]) -> tuple[Stage, ...]:
-    """QKVG and gate, placed by ``bases``."""
+def stages(bases: dict[str, int], own: bool) -> tuple[Stage, ...]:
+    """QKVG (when the launch projects its own q | k | v: ``own``) and gate,
+    placed by ``bases``."""
     qkv, gate = placement(bases, ("qkvg", "gate"))
     return (
-        Stage("qkvg", int(KSPLIT * QKV_BLOCKS), qkv, writes=("qkvg",)),
+        (Stage("qkvg", int(KSPLIT * QKV_BLOCKS), qkv, writes=("qkvg",)),) if own else ()
+    ) + (
         Stage("gate", int(KSPLIT * GATE_BLOCKS), gate, writes=("gate",)),
     )
+
+
+def next_stages(bases: dict[str, int]) -> tuple[Stage, ...]:
+    """The next layer's q | k | v tasks (qnext), placed by ``bases``."""
+    (qnext,) = placement(bases, ("qnext",))
+    return (Stage("qnext", int(NEXT_KSPLIT * QKV_BLOCKS), qnext, reads=("anx",)),)
 
 
 @gluon.jit
@@ -139,4 +160,49 @@ def gate_stage(mb, task, w, a, a_stride, STAGE: gl.constexpr):
     out, blk, quarter = _block_task(mb, task, w, a, a_stride, QKV_BLOCKS, STAGE)
     mb.stamp(STAGE, trace.COMPUTED)
     _put_rows(mb, "gate", out, quarter * (QKVG - GATE_ROW) + blk * GEMV_ROWS)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def qnext_issue(mb, task, w, STAGE: gl.constexpr):
+    """Issue qnext task ``task``'s weight loads, its whole slice (nothing
+    waits). Returns the descriptor and the LDS tiles for
+    :func:`qnext_finish`.
+
+    Args:
+        w: The next layer's fused weight, BF16 ``[4608, 8192]``.
+    """
+    mb.stamp(STAGE, trace.START)
+    desc = gemv.weight_descriptor(w, QKVG, HIDDEN, HIDDEN, GEMV_ROWS, BK)
+    ring = gemv.weight_ring(desc, NEXT_TILES)
+    n0 = task // NEXT_KSPLIT * GEMV_ROWS
+    k0 = task % NEXT_KSPLIT * (HIDDEN // NEXT_KSPLIT)
+    gemv.prefetch(desc, ring, n0, k0, NEXT_TILES)
+    return desc, ring
+
+
+@gluon.jit
+def qnext_finish(mb, task, desc, ring, proj, STAGE: gl.constexpr):
+    """Qnext task ``task`` after :func:`qnext_issue`: poll this launch's
+    output rows of the task's K eighth (``anx``), and store the FP32 partial
+    sums of its 128 rows to ``proj`` (int32 ``[rows, PROJ_WORDS]``)."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    eighth = task % NEXT_KSPLIT
+    n0 = task // NEXT_KSPLIT * GEMV_ROWS
+    k0 = eighth * (HIDDEN // NEXT_KSPLIT)
+    xs = gemv.row_buffer(BK, NEXT_TILES)
+    gemv.store_pair_rows(xs, mb, "anx", k0)
+    gemv.lds_barrier()
+    mb.stamp(STAGE, trace.READY)
+    out = gemv.gemv(xs, desc, ring, n0, k0)
+    mb.stamp(STAGE, trace.COMPUTED)
+    nw: gl.constexpr = gl.num_warps()
+    cl: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
+    # + 0.0 maps -0.0 to +0.0, as summing a row out of zeros does.
+    v = gl.convert_layout(out + 0.0, cl)
+    r = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, cl))[:, None]
+    i = gl.arange(0, out.shape[1], gl.SliceLayout(0, cl))[None, :]
+    at = r * PROJ_WORDS + eighth * GATE_ROW + n0 + i
+    # (i >= 0) is always true: it broadcasts the row mask to the tile's shape.
+    gl.store(proj + at, v.to(gl.int32, bitcast=True), mask=(r < R) & (i >= 0))
     mb.stamp(STAGE, trace.END)

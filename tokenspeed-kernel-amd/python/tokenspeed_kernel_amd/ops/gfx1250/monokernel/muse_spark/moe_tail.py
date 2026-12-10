@@ -98,12 +98,15 @@ def regions() -> tuple[tuple[str, int], ...]:
         # BF16 pairs of p, FP32 alpha h' [column], then the FP32 sums:
         # [rank][block][sum].
         ("ffn", int(SUMS_AT) + world * int(BLOCKS) * int(SUMS)),
+        # BF16 pairs of the next attention input, for the launch's qnext.
+        ("anx", int(HIDDEN) // 2),
     )
 
 
-def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
+def stages(bases: dict[str, int], rows: int, publish: bool) -> tuple[Stage, ...]:
     """comb1, comb2, unpool, unr and out of ``rows`` token rows, placed by
-    ``bases``."""
+    ``bases``. With ``publish`` out also puts the next attention input
+    rows in ``anx``, for the launch's qnext."""
     comb, unpool, unr, out = placement(bases, ("comb", "unpool", "unr", "out"))
     c = int(COMB_TASKS) * rows
     return (
@@ -111,7 +114,13 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
         Stage("comb2", c, comb, reads=("ss3", "route"), writes=("cmb",)),
         Stage("unpool", int(UNPOOL_TASKS), unpool, reads=("cmb",), writes=("up",)),
         Stage("unr", int(BLOCKS) * rows, unr, reads=("up", "hp"), writes=("ffn",)),
-        Stage("out", int(OUT_TASKS) * rows, out, reads=("ffn",)),
+        Stage(
+            "out",
+            int(OUT_TASKS) * rows,
+            out,
+            reads=("ffn",),
+            writes=("anx",) if publish else (),
+        ),
     )
 
 
@@ -376,6 +385,10 @@ def out_stage(
         a_out.to(gl.pointer_type(gl.int32), bitcast=True) + row * (HIDDEN // 2) + i,
         word,
     )
+    if schedule.has_stage(mb.plan, "qnext"):
+        # The launch's own qnext reads the rows here, not from a_out: a CTA
+        # never reads another CTA's plain store of the same launch.
+        mb.put("anx", i, word)
     if WHOLE_ROWS:
         # The same arithmetic on every rank as on the owner of the columns:
         # the whole rows match a gather of every rank's owned columns.

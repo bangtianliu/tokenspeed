@@ -49,6 +49,31 @@ Kernels import them from `ops/gfx950/monokernel`.
   In the experts' slot loops this took the TP4 layer at 8 rows (all 256
   experts routable, cold weights) from 128.3 to 117.0 us.
 
+## Projection hand-off
+
+Past one row, a launch between two launching layers ends with the next
+layer's q | k | v projection (`qnext`, `proj_out`), and the next launch
+skips its qkvg stage: head and attn start at once and read the projection
+with plain loads (`proj_in`). This follows gfx950's hand-off with gfx1250's
+sizes:
+
+- qnext has 160 tasks, each one 128-row block and one K eighth (256 KiB).
+  A task's whole weight slice fits in LDS, so a CTA issues it before its
+  unr and out tasks and only the GEMV waits for this launch's output.
+- out puts the next attention input rows into the local `anx` region as
+  tagged pairs, since a CTA never reads another CTA's plain store from the
+  same launch. qnext polls its K eighth of them.
+- The buffer holds FP32 partial sums, `[K eighth][q | k | v row]` (20480
+  int32 words a row). head and attn add the eight parts in order, where
+  their own projection adds four.
+- With the hand-off, the gate tasks leave CTAs 0 .. 127 to attention and
+  move to 192 .. 255, and qnext runs on 96 .. 255 (`HAND_OFF_BASES`).
+
+At 8 rows, length 3000 (all experts routable, two weight sets), the
+sliding-window layer went from 108.0 to 102.3 us. The full-attention layer
+stayed level, at 109 us: attention there starts about 3.5 us earlier, but
+qnext ends about 4 us after out.
+
 ## GEMV
 
 The gfx950 GEMVs read weights that the host packs in MFMA lane order. On

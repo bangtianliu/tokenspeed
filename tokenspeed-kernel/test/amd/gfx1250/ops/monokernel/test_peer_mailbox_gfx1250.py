@@ -198,8 +198,9 @@ def _worker(rank: int, port: int, world: int, words: bool) -> None:
                 plan.key,
                 rank,
                 num_warps=1,
-                # raise_flag_peers waits on its stores with an intrinsic.
-                **(extern_compile_options() if words else {}),
+                # The launch tag and raise_flag_peers' store wait are
+                # intrinsics of the extern library.
+                **extern_compile_options(),
             )
         torch.cuda.synchronize()
         for k in range(LAUNCHES):

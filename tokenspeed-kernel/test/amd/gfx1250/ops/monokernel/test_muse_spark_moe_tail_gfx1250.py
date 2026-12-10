@@ -194,7 +194,7 @@ def _worker(me: int, port: int, rows: int) -> None:
         plan = Plan(
             grid=256,
             stages=moe_tail.stages(
-                {"comb": 128, "unpool": 0, "unr": 0, "out": 0}, rows
+                {"comb": 128, "unpool": 0, "unr": 0, "out": 0}, rows, False
             ),
             regions=(
                 ("route", 2 * TOP_K),

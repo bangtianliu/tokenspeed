@@ -73,7 +73,17 @@ def attention_kernel(
     task, active = schedule.stage_task(PLAN, "head")
     if active:
         attention.head_stage(
-            mb, task, seq_len, slot, k_cache, v_cache, cos_sin, ROPE, "head"
+            mb,
+            task,
+            seq_len,
+            slot,
+            k_cache,
+            v_cache,
+            cos_sin,
+            None,
+            ROPE,
+            False,
+            "head",
         )
     G: gl.constexpr = schedule.grid(PLAN)
     attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
@@ -87,7 +97,9 @@ def attention_kernel(
             k_cache,
             v_cache,
             cos_sin,
+            None,
             ROPE,
+            False,
             SPLITS,
             WINDOW,
             "attn",
@@ -101,7 +113,7 @@ def _plan(splits: int, rows: int, chain: int) -> Plan:
     return Plan(
         grid=256,
         stages=attention.stages(
-            {"head": 0, "attn": 0, "merge": 0}, splits, rows, chain
+            {"head": 0, "attn": 0, "merge": 0}, splits, rows, chain, True
         ),
         regions=qkvg_stage.REGIONS + attention.regions(splits),
         rows=rows,
