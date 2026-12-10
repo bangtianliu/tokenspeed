@@ -342,11 +342,15 @@ def _check_projection(rank, world_size, port):
     # output columns, then the column gather and the norm.
     concatenated = torch.cat(taps, dim=-1).bfloat16()
     projected = model.project_target_hidden(concatenated)
-    reference = model.hidden_norm(concatenated @ full_weight.T)
-    # The per-rank GEMM over fewer output columns may pick another BLAS
-    # kernel, which can round an output 1 BF16 step differently; the norm
-    # passes that on as 1 step (measured on MI355X at TP 1/4/8).
-    assert _bf16_steps_apart(projected, reference).max() <= 1
+    local = model.fc(concatenated)[0]
+    shards = [torch.empty_like(local) for _ in range(world_size)]
+    dist.all_gather(shards, local)
+    columns = torch.cat(shards, dim=-1)
+    # The per-rank GEMM over fewer output columns may pick another kernel,
+    # which can round an output 1 BF16 step differently. Compare before the
+    # norm: its own rounding can widen that step (2 steps on gfx1250 at TP 1).
+    assert _bf16_steps_apart(columns, concatenated @ full_weight.T).max() <= 1
+    assert torch.equal(projected, model.hidden_norm(columns))
     # The capture sink: each tap copied as it lands, one projection and
     # write at the last tap, all on the current stream.
     spec_num_tokens = 4
