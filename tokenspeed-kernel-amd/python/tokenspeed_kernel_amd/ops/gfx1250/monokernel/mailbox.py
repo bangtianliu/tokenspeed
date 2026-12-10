@@ -81,7 +81,7 @@ from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import LAYER_SLOTS as _SLOTS
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import POLL_TIMEOUT_MANTISSA
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, trace
 
 LAYER_SLOTS = gl.constexpr(_SLOTS)  # the device copy of plan.LAYER_SLOTS
 # int64 words of a wave's stuck-poll record: expected tag, observed pair, stale
@@ -600,7 +600,9 @@ def pre_poll(scratch, hints, tag, plan: gl.constexpr):
 def _pre_poll(scratch, hints, tag, SCOPE: gl.constexpr, stuck, plan: gl.constexpr):
     lanes = gl.arange(0, 32 * gl.num_warps(), lane_layout(gl.num_warps()))
     _poll_n(scratch, (hints,), tag, (lanes < 32).to(gl.int32), SCOPE, stuck, plan)
-    gl.barrier()
+    # LDS-only: a full barrier would wait for this wave's earlier peer
+    # stores, an xGMI round trip (~3 us) the other waves need not see.
+    gemv.lds_barrier()
 
 
 @gluon.constexpr_function
@@ -945,7 +947,7 @@ class Mailbox:
             self.stuck,
             self.plan,
         )
-        gl.barrier()
+        gemv.lds_barrier()
         (pairs,) = _poll_n(
             self.scratch + self._base(region),
             (indices,),

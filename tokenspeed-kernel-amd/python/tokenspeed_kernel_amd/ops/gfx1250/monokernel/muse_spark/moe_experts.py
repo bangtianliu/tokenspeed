@@ -239,7 +239,7 @@ def _poll_slots(mb):
     """Wait for the slot table and meet at a barrier."""
     lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
     mb.poll_flags("sltf", lanes * 0)
-    gl.barrier()
+    gemv.lds_barrier()
 
 
 @gluon.jit
@@ -464,7 +464,7 @@ def ex1_stage(
     experts, count = _lane_table(mb, lane, picks_smem, LANES)
     lanes = gl.arange(0, 32 * nw, mailbox.lane_layout(nw))
     mb.poll_flags("xqf", mb.row_offset(gl.minimum(lanes, R - 1)) + half)
-    gl.barrier()
+    gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
     x_smem, xs_smem = mxgemv.row_buffers(BK, STEPS)
     _load_xq(mb, x_smem, xs_smem, half)
