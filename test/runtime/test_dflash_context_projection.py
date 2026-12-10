@@ -32,6 +32,7 @@ import sys
 import traceback
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -518,6 +519,42 @@ def test_extend_warmup_compiles_the_projection_gather():
     mp.spawn(_warmup_worker, args=(8, _open_port(), error_dict), nprocs=8, join=True)
     if error_dict:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna5,
+    reason="gfx1250's dense WMMA GEMM picks its row tile by the row count",
+)
+def test_extend_warmup_compiles_every_short_context_projection_tile():
+    """A context write brings any row count up to the chunk: a prompt past a
+    cached prefix often brings 17 to 64. gfx1250's dense GEMM projects those
+    rows with a 16-, 32- or 64-row tile, each its own compile, so the extend
+    warmup compiles all three and no such write compiles while serving."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        _wmma_tdm_dense_kernel,
+    )
+
+    device = torch.device("cuda")
+    hidden = 8192
+    model = _draft(Mapping(rank=0, world_size=1, attn_tp_size=1), hidden)
+    model = model.to(device=device, dtype=torch.bfloat16)
+    drafter = _sink_drafter(model, device, 1, 8)
+    with kernel_warmup(enabled=True):
+        drafter.warmup_extend(8192)
+    taps = torch.zeros((64, TAPS * hidden), dtype=torch.bfloat16, device=device)
+    no_compile = _kernel_test_utils().assert_no_triton_compile(_wmma_tdm_dense_kernel)
+    with (
+        patch.object(
+            _wmma_tdm_dense_kernel, "run", wraps=_wmma_tdm_dense_kernel.run
+        ) as launches,
+        no_compile,
+    ):
+        for rows in (5, 20, 48, 64):
+            model.project_target_hidden(taps[:rows])
+        torch.cuda.synchronize()
+    # The rows reach the dense WMMA GEMM, not a fallback.
+    assert launches.call_count == 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU projection")

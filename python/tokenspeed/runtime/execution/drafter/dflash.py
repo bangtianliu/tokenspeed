@@ -151,11 +151,14 @@ def _resolve_draft_query_width(verify_width: int, sample_from_anchor: bool) -> i
     return verify_width - 1 if sample_from_anchor else verify_width
 
 
-# A short context projection that warmup_extend also compiles: the column
-# all-gather picks its subgroup layout by the rank-local payload size, so a
-# short chunk (here one 8-row draft block's verify rows) takes another
-# layout than a long extend's.
-_SHORT_CONTEXT_PROJECTION_ROWS = 8
+# Short context projections that warmup_extend also compiles below the long
+# chunk. The column all-gather picks its subgroup layout by the rank-local
+# payload size, so a short chunk (8 rows: one draft block's verify rows)
+# takes another layout than a long extend's. Small-row GEMMs pick their row
+# tile by the row count: gfx1250's dense WMMA GEMM takes a 16-, 32- or
+# 64-row tile, each its own compile, and a prompt past a cached prefix often
+# writes 17 to 64 rows. One row count per tile covers them.
+_SHORT_CONTEXT_PROJECTION_ROWS = (8, 32, 64)
 
 # Dtypes a replicated draft head can carry over from the target's shards.
 # A whitelist, not a blacklist: the draft matmuls the gathered rows directly,
@@ -1013,9 +1016,9 @@ class DFlash(BaseDrafter):
         rows write to. The projection ends in a column all-gather over the
         attention TP group, and the per-layer K/V write runs kernels such as
         the K norm at head width; a decode warmup whose context write takes
-        the draft monokernels or the fused write reaches neither. Warm both
-        long and short chunks because the gather chooses its subgroup count
-        by the rank-local payload size."""
+        the draft monokernels or the fused write reaches neither. Also warm
+        the short chunks of ``_SHORT_CONTEXT_PROJECTION_ROWS``, whose gather
+        and GEMM variants a long chunk does not reach."""
         model = self.draft_model_runner.model
         taps = torch.zeros(
             (num_tokens, model.context_in_features),
@@ -1025,9 +1028,9 @@ class DFlash(BaseDrafter):
         positions = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
         slots = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
         self._write_native_cache(taps, positions, slots)
-        if num_tokens > _SHORT_CONTEXT_PROJECTION_ROWS:
-            rows = _SHORT_CONTEXT_PROJECTION_ROWS
-            self._write_native_cache(taps[:rows], positions[:rows], slots[:rows])
+        for rows in _SHORT_CONTEXT_PROJECTION_ROWS:
+            if rows < num_tokens:
+                self._write_native_cache(taps[:rows], positions[:rows], slots[:rows])
 
     def set_cache_pool(self, token_to_kv_pool: CachePool | None) -> None:
         """The stacked KV views and their raw pointers name the old arena."""
