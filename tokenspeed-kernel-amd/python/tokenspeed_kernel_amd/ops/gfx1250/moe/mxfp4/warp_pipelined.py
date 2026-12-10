@@ -74,6 +74,9 @@ class PrefillTiles:
         num_buffers: LDS ring depth: 3 or 4, or 2 for the down GEMM; K must
             span at least this many 256-wide K tiles.
         resolve_partition_conflicts: Split X and W over the two LDS partitions.
+            Down projection only: the gate/up GEMM gathers X with TDM, and
+            tokenspeed-triton rejects a TDM gather (and the staged output
+            store) into a partitioned LDS layout.
         xcd_swizzle: Give each XCD a contiguous run of tiles.
         group_m: M tiles per swizzle group.
         waves_per_eu: Occupancy hint, 0 for none.
@@ -125,7 +128,8 @@ class DecodeTiles:
 # 128-row clusters of one workgroup, three-slot rings and one program per
 # CU: the ring of a 128 x 512 x 256 tile fills the WGP's LDS. Splitting the
 # gate/up X and W over the two LDS partitions measured 3% slower to 1% faster on
-# the benchmarked shapes, so only the down GEMM splits them.
+# the benchmarked shapes, and its TDM gather cannot write them, so only the
+# down GEMM splits them.
 PREFILL_GATE_UP_TILES = PrefillTiles(
     block_m=128,
     cta_m=1,
@@ -382,6 +386,11 @@ def launch_gluon_moe_gate_up_warp_pipelined_gfx1250(
     n = _check_weight(w, w_mx_scale, k)
     if n % 2:
         raise ValueError(f"gate/up N must be even, got {n}")
+    if tiles.resolve_partition_conflicts:
+        raise ValueError(
+            "the gate/up GEMM gathers X with TDM, which cannot write a "
+            "partitioned LDS layout; resolve_partition_conflicts is down-only"
+        )
     cluster_m = _check_prefill(tiles, k, min_buffers=3)
     rows = int(gather_indx.shape[0])
     y = torch.empty((rows, n // 2), device=x.device, dtype=torch.float8_e4m3fn)

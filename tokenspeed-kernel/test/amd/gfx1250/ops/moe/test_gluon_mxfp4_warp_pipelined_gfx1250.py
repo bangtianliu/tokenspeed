@@ -250,20 +250,20 @@ PREFILL_CASES = [
 ]
 
 
-def _prefill_param(case: Case, down_persistent: bool, partitioned: bool):
+def _prefill_param(case: Case, down_persistent: bool, down_partitioned: bool):
     return pytest.param(
         case,
         down_persistent,
-        partitioned,
-        id=f"{partitioned}-{down_persistent}-{case}",
+        down_partitioned,
+        id=f"{down_partitioned}-{down_persistent}-{case}",
     )
 
 
-# Every case runs both down kernels. Partitioned LDS only moves where values
-# land, so it alternates rather than doubling the cases; each pair of settings
-# still occurs.
+# Every case runs both down kernels. Partitioned LDS (down only) only moves
+# where values land, so it alternates rather than doubling the cases; each pair
+# of settings still occurs.
 @pytest.mark.parametrize(
-    "case,down_persistent,partitioned",
+    "case,down_persistent,down_partitioned",
     [
         _prefill_param(PREFILL_CASES[0], False, False),
         _prefill_param(PREFILL_CASES[0], True, True),
@@ -274,56 +274,60 @@ def _prefill_param(case: Case, down_persistent: bool, partitioned: bool):
     ],
 )
 def test_prefill_matches_reference_gfx1250(
-    case: Case, down_persistent: bool, partitioned: bool
+    case: Case, down_persistent: bool, down_partitioned: bool
 ) -> None:
     layer = _make_layer(case, seed=20261116 + case.tokens)
     actual = _run_warp_pipelined(
         layer,
         case,
         decode=False,
-        gate_up_tiles=replace(
-            warp_pipelined.PREFILL_GATE_UP_TILES,
-            resolve_partition_conflicts=partitioned,
-        ),
+        gate_up_tiles=warp_pipelined.PREFILL_GATE_UP_TILES,
         down_tiles=replace(
             warp_pipelined.PREFILL_DOWN_TILES,
             persistent=down_persistent,
-            resolve_partition_conflicts=partitioned,
+            resolve_partition_conflicts=down_partitioned,
         ),
     )
     _assert_matches(actual, layer, case)
 
 
-# Partitioned LDS changes where each value lands, not which values the WMMAs
-# reduce, so the results match the unpartitioned kernels bit for bit; this
-# also covers 64-row tiles, wide gather indices and two-workgroup clusters.
+# 64-row tiles, two-workgroup clusters and gather indices past 16 bits.
 @pytest.mark.parametrize(
     ("block_m", "cta_m", "tokens"),
-    [(128, 1, 512), (64, 1, 512), (64, 2, 1024), (128, 1, 66_000)],
+    [(64, 1, 512), (64, 2, 1024), (128, 1, 66_000)],
 )
-def test_partitioned_gate_up_matches_unpartitioned_gfx1250(
+def test_gate_up_tile_shapes_match_reference_gfx1250(
     block_m: int, cta_m: int, tokens: int
 ) -> None:
     case = Case(
         tokens, 4, 1024, 768, 1 if tokens > 65_535 else 4, "swiglu", True, False
     )
     layer = _make_layer(case, seed=17)
-    gate_up = replace(
-        warp_pipelined.PREFILL_GATE_UP_TILES, block_m=block_m, cta_m=cta_m
+    actual = _run_warp_pipelined(
+        layer,
+        case,
+        decode=False,
+        gate_up_tiles=replace(
+            warp_pipelined.PREFILL_GATE_UP_TILES, block_m=block_m, cta_m=cta_m
+        ),
+        down_tiles=warp_pipelined.PREFILL_DOWN_TILES,
     )
-    plain, partitioned = (
+    _assert_matches(actual, layer, case)
+
+
+def test_partitioned_gate_up_is_rejected_gfx1250() -> None:
+    case = Case(256, 4, 1024, 768, 4, "swiglu", False, False)
+    layer = _make_layer(case, seed=19)
+    with pytest.raises(ValueError, match="down-only"):
         _run_warp_pipelined(
             layer,
             case,
             decode=False,
-            gate_up_tiles=replace(gate_up, resolve_partition_conflicts=flag),
+            gate_up_tiles=replace(
+                warp_pipelined.PREFILL_GATE_UP_TILES, resolve_partition_conflicts=True
+            ),
             down_tiles=warp_pipelined.PREFILL_DOWN_TILES,
         )
-        for flag in (False, True)
-    )
-    torch.cuda.synchronize()
-    assert torch.count_nonzero(plain).item() > 0
-    torch.testing.assert_close(partitioned, plain, atol=0.0, rtol=0.0)
 
 
 # Down K of 384 (Kimi K3 TP8, a partial second K tile) and 512 (GLM-5.3-Flash)
