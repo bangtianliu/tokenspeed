@@ -283,7 +283,7 @@ def _worker(
                 sh["bias"].to(dev),
                 w["w_pool"].to(dev),
                 sh["pre_exp_gain"].to(dev),
-                sh["pen_gain"][me * 1024 : (me + 1) * 1024].to(dev),
+                sh["pen_gain"].to(dev),
                 w["w_post"].to(dev),
                 sh["post_gain"].to(dev),
                 sh["alpha2"][own].to(dev),

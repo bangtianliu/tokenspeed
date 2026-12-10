@@ -55,7 +55,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     moe_tail,
 )
 
-WORLD, HIDDEN, POOLED, TOP_K, OWNED, OWNED_POOL = 4, 8192, 4096, 8, 2048, 1024
+WORLD, HIDDEN, POOLED, TOP_K, OWNED = 4, 8192, 4096, 8, 2048
 
 
 @gluon.jit
@@ -199,7 +199,7 @@ def _worker(me: int, port: int, rows: int) -> None:
             regions=(
                 ("route", 2 * TOP_K),
                 ("hp", OWNED),
-                ("rr", WORLD * TOP_K * OWNED_POOL // 2),
+                ("rr", WORLD * TOP_K * POOLED // 2),
             )
             + moe_tail.regions(),
             rows=rows,
@@ -212,7 +212,6 @@ def _worker(me: int, port: int, rows: int) -> None:
         rank = me
         group.finish_prepare()
         own = slice(rank * OWNED, (rank + 1) * OWNED)
-        own_pool = slice(rank * OWNED_POOL, (rank + 1) * OWNED_POOL)
         for launch in range(2):
             step = 20 + launch
             tag = launch_tag(step, 0)
@@ -224,7 +223,7 @@ def _worker(me: int, port: int, rows: int) -> None:
                 fill(scratch, plan, "route", route.to(device), tag, row=row)
                 hp_own = hp[row, own].contiguous().view(torch.int32)
                 fill(scratch, plan, "hp", hp_own.to(device), tag, row=row)
-                rr = parts[row, :, :, own_pool].contiguous().view(torch.int32)
+                rr = parts[row].contiguous().view(torch.int32)
                 fill(
                     scratch,
                     plan,
@@ -240,7 +239,7 @@ def _worker(me: int, port: int, rows: int) -> None:
                 scratch,
                 torch.full((1,), step, dtype=torch.int32, device=device),
                 group.bases,
-                pen[own_pool].to(device),
+                pen.to(device),
                 w_post[own].contiguous().to(device),
                 post.to(device),
                 alpha[own].to(device),
@@ -257,9 +256,7 @@ def _worker(me: int, port: int, rows: int) -> None:
             dist.barrier()
             for row in range(rows):
                 cmb_exact, cmb_bound = _reference(parts[row], w[row], pen)
-                cmb = payloads(
-                    scratch, plan, "cmb", POOLED // 2, tag, row=row, copy=step & 1
-                )
+                cmb = payloads(scratch, plan, "cmb", POOLED // 2, tag, row=row)
                 cmb = cmb.view(torch.bfloat16).cpu()
                 err = (cmb.double() - cmb_exact).abs()
                 assert torch.all(err <= cmb_bound), float((err / cmb_bound).max())

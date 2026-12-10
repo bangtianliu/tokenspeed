@@ -81,7 +81,9 @@ class LayerWeights:
     w2: torch.Tensor
     w2s: torch.Tensor
     pre_exp_gain: torch.Tensor  # FP32 [POOLED]
-    pen_gain: torch.Tensor  # FP32 [POOL_OWNED], post-expert norm
+    pen_gain: (
+        torch.Tensor
+    )  # FP32 [4096], post-expert norm (every rank combines all columns)
     post: torch.Tensor  # BF16 [OWNED, POOLED]
     post_gain: torch.Tensor  # FP32 [HIDDEN], post-FFN norm: out reads it all
     alpha2: torch.Tensor  # FP32 [OWNED]
@@ -271,7 +273,7 @@ def pack_layer(
         w2=w2,
         w2s=w2s,
         pre_exp_gain=pre_exp_gain.contiguous(),
-        pen_gain=pen_gain[pool_own].contiguous(),
+        pen_gain=pen_gain.contiguous(),
         post=post[own],
         post_gain=post_gain.contiguous(),
         alpha2=alpha2[own],

@@ -60,7 +60,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
 # and the slot lanes run several slots. Picks of a set number of distinct
 # experts (_picks) cover up to 16 slots a lane.
 WORLD, POOLED, INTER, EXPERTS, TOP_K = 4, 4096, 1024, 128, 8
-OWNED = POOLED // WORLD
 RANDOM_EXPERTS = 24
 
 
@@ -156,7 +155,6 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
         w13, s13 = _swizzle_mxfp4(*_raw_experts(me, device)[:2])
         w2, s2 = _swizzle_mxfp4(*_raw_experts(me, device)[2:])
         group.finish_prepare()
-        own = slice(me * OWNED, (me + 1) * OWNED)
         for launch in range(2):
             step = 10 + launch
             tag = launch_tag(step, 0)
@@ -215,7 +213,7 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
                         pooled.to(device),
                         gain.to(device),
                         ids.long().to(device),
-                        own,
+                        slice(0, POOLED),
                     )
                 )
                 for src in range(WORLD)
@@ -225,12 +223,12 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
                     scratch,
                     plan,
                     "rr",
-                    WORLD * TOP_K * OWNED // 2,
+                    WORLD * TOP_K * POOLED // 2,
                     tag,
                     row=row,
                     copy=step & 1,
                 )
-                got = got.view(torch.bfloat16).view(WORLD, TOP_K, OWNED).cpu()
+                got = got.view(torch.bfloat16).view(WORLD, TOP_K, POOLED).cpu()
                 for src in range(WORLD):
                     exact, bound = want[src]
                     err = (got[src].double() - exact[row]).abs()

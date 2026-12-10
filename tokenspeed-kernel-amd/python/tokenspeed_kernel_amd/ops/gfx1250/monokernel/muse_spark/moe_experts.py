@@ -55,8 +55,11 @@ that picked its expert, under that row's pick.
   slot): twice ex1's lanes, so a lane runs half as many slots in series,
   each with its poll, barrier and puts. A task polls the slot's
   rows' intermediates into LDS, runs the slot, rounds to BF16 and puts the
-  rows' partials to the rank that owns those columns (``rr``: [source
-  rank][pick][column] a row), which sums the 4 ranks' partials.
+  rows' partials to every rank (``rr``: [source rank][pick][column] a
+  row). Each rank then sums the 4 ranks' partials of all 4096 columns
+  itself, so the post-expert norm and the combined row need no exchange
+  between ranks (:mod:`.moe_tail`): two fabric round trips traded for
+  four times ex2's puts.
 
 Slot ``l < 8`` is always row 0's pick ``l``, so an ex1 task issues its
 first slot's weights from the route, before the slot table exists. ex2
@@ -103,8 +106,6 @@ EX2_N = gl.constexpr(2 * BLOCK_N)
 NB2 = gl.constexpr(POOLED // EX2_N)  # 16
 EX1_TASKS = gl.constexpr(LANES * NB1 * KSPLIT)
 EX2_TASKS = gl.constexpr(EX2_LANES * NB2)
-OWNED_OUT = gl.constexpr(POOLED // WORLD)  # output columns a rank reduces
-OWNED_BLOCKS = gl.constexpr(OWNED_OUT // EX2_N)
 MAX_ROWS = gl.constexpr(16)
 # The slot table: a word a slot, then [slot][row] row picks.
 SLT_PICKS = gl.constexpr(128)
@@ -127,8 +128,8 @@ def regions() -> tuple[tuple[str, int], ...]:
         ("xqf", int(KSPLIT)),
         ("p1", k * int(NB1) * int(BLOCK_N)),  # FP32 [pick][block][column]
         ("h1", k * int(H1_PAIRS)),
-        # BF16 pairs [source rank][pick][owned column]
-        ("rr", int(WORLD) * k * int(OWNED_OUT) // 2),
+        # BF16 pairs [source rank][pick][column]
+        ("rr", int(WORLD) * k * int(POOLED) // 2),
     )
 
 
@@ -623,7 +624,6 @@ def ex2_stage(
     lane = task // NB2
     blk = task % NB2
     n0 = blk * EX2_N
-    owner = blk // OWNED_BLOCKS
     picks_smem = _picks_buffer()
     _poll_slots(mb)
     experts, count = _lane_table(mb, lane, picks_smem, EX2_LANES)
@@ -686,15 +686,14 @@ def ex2_stage(
             kw = k[:, None]
             rw = gl.arange(0, 16, gl.SliceLayout(1, wl))[:, None]
             cw = gl.arange(0, EX2_N // 2, gl.SliceLayout(0, wl))[None, :]
-            at = (RANK * TOP_K + kw) * (OWNED_OUT // 2) + (blk % OWNED_BLOCKS) * (
-                EX2_N // 2
-            )
-            mb.put_peer(
-                "rr",
-                owner,
-                mb.row_offset(rw) + at + cw,
-                word,
-                mask=(kw >= 0) & (cw >= 0),
-            )
+            at = (RANK * TOP_K + kw) * (POOLED // 2) + blk * (EX2_N // 2)
+            for p in gl.static_range(WORLD):
+                mb.put_peer(
+                    "rr",
+                    p,
+                    mb.row_offset(rw) + at + cw,
+                    word,
+                    mask=(kw >= 0) & (cw >= 0),
+                )
             acc = mxgemv.zeros(w_ring)
     mb.stamp(STAGE, trace.END)

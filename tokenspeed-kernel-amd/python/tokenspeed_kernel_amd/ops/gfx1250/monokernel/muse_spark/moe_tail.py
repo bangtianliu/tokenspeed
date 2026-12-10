@@ -24,12 +24,14 @@ The gfx950 module (``ops/gfx950/monokernel/muse_spark/moe_tail.py``) at
 TP4. Rank ``r`` owns pooled columns ``1024 r ..`` of the expert outputs and
 hidden columns ``2048 r ..`` of the residual.
 
-* comb1, comb2, 8 tasks of 128 owned pooled columns per row (same CTAs):
-  the rank-order sum of the 4 ranks' BF16 route partials (``rr``), rounded
-  to BF16, times the post-expert gain; then each route's RMS norm over all
-  4096 columns (one exchange of partial sums of squares per route,
-  ``ss3``) and the weighted sum of the 8 routes, rounded to BF16, put into
-  every rank's ``cmb``.
+* comb1, comb2, the same tasks (32 a row of 128 pooled columns, 16 of 256
+  past 8 rows, so a launch fits the grid): every rank combines all 4096
+  columns, since ex2 puts every rank's partials to every rank. The
+  rank-order sum of the 4 ranks' BF16 route partials (``rr``), rounded to
+  BF16, times the post-expert gain; then each route's RMS norm over all
+  4096 columns (the tasks' partial sums of squares meet in ``ss3``, on
+  the rank) and the weighted sum of the 8 routes, rounded to BF16, into
+  the rank's ``cmb``.
 * unpool, 256 tasks: the post-expert projection (BF16 ``[2048, 4096]`` a
   rank, 16 MiB) in 16 blocks of 128 owned hidden columns times 16 K parts
   of 256, on the TDM GEMV block. A task polls the K range of every combined
@@ -69,12 +71,10 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     WORLD,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.moe_experts import (
-    OWNED_OUT,
     TOP_K,
 )
 
-COMB_TASKS = gl.constexpr(8)
-COMB_COLS = gl.constexpr(OWNED_OUT // COMB_TASKS)  # 128
+MAX_COMB_TASKS = gl.constexpr(32)  # a row's comb tasks up to 8 rows
 BLOCKS = gl.constexpr(OWNED // GEMV_ROWS)  # 16 column blocks of 128
 UKS = gl.constexpr(16)  # unpool K parts
 UK = gl.constexpr(POOLED // UKS)  # 256
@@ -86,13 +86,19 @@ OUT_TASKS = gl.constexpr(16)
 AH_AT = gl.constexpr(int(HIDDEN) // 2)  # where ``alpha h'`` starts in ``ffn``
 SUMS_AT = gl.constexpr(3 * int(HIDDEN) // 2)  # where the sums start in ``ffn``
 
-PEERS = ("ss3", "cmb", "ffn")
+PEERS = ("ffn",)
+
+
+def comb_tasks(rows: int) -> int:
+    """A row's comb tasks: 32 up to 8 rows, then 16, so a launch's comb
+    tasks fit the 256-CTA grid."""
+    return int(MAX_COMB_TASKS) if rows <= 8 else int(MAX_COMB_TASKS) // 2
 
 
 def regions() -> tuple[tuple[str, int], ...]:
     world, k = int(WORLD), int(TOP_K)
     return (
-        ("ss3", world * int(COMB_TASKS) * k),  # FP32 [rank][task][route]
+        ("ss3", int(MAX_COMB_TASKS) * k),  # FP32 [task][route]
         ("cmb", int(POOLED) // 2),  # BF16 pairs of the combined row
         ("up", int(UKS) * int(OWNED)),  # FP32 [K part][owned column]
         # BF16 pairs of p, FP32 alpha h' [column], then the FP32 sums:
@@ -108,7 +114,7 @@ def stages(bases: dict[str, int], rows: int, publish: bool) -> tuple[Stage, ...]
     ``bases``. With ``publish`` out also puts the next attention input
     rows in ``anx``, for the launch's qnext."""
     comb, unpool, unr, out = placement(bases, ("comb", "unpool", "unr", "out"))
-    c = int(COMB_TASKS) * rows
+    c = comb_tasks(rows) * rows
     return (
         Stage("comb1", c, comb, reads=("rr", "route"), writes=("ss3",)),
         Stage("comb2", c, comb, reads=("ss3", "route"), writes=("cmb",)),
@@ -145,13 +151,18 @@ def _hi(word):
 
 @gluon.jit
 def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
-    """Comb1 and comb2 task ``task``: owned pooled columns ``128 (task % 8)
-    ..`` of row ``task // 8``.
+    """Comb1 and comb2 task ``task``: block ``task % T`` of the pooled
+    columns of row ``task // T``, for ``T`` tasks a row (:func:`comb_tasks`).
 
     Args:
-        pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, owned columns.
+        pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, all 4096
+            columns.
     """
     mb.stamp("comb1", trace.START)
+    COMB_TASKS: gl.constexpr = schedule.stage_tasks(mb.plan, "comb1") // schedule.rows(
+        mb.plan
+    )
+    COMB_COLS: gl.constexpr = POOLED // COMB_TASKS
     row, task, _ = schedule.row_task(mb.plan, task, COMB_TASKS)
     mb = mb.row(row)
     nw: gl.constexpr = gl.num_warps()
@@ -175,7 +186,7 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     gain_lo = gl.load(pen_gain + c)
     gain_hi = gl.load(pen_gain + c + 1)
     (got,) = mb.poll_many(
-        ("rr",), (((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j,)
+        ("rr",), (((src * TOP_K + k) * POOLED + task * COMB_COLS) // 2 + j,)
     )
     mb.stamp("comb1", trace.READY)
     lo_all = _lo(got)
@@ -191,13 +202,12 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     ssq = gl.sum(lo * lo + hi * hi, axis=1)  # [8 routes]
     kk = gl.arange(0, TOP_K, gl.SliceLayout(1, L2))
     word = ssq.to(gl.int32, bitcast=True)
-    for p in gl.static_range(WORLD):
-        mb.put_peer("ss3", p, (RANK * COMB_TASKS + task) * TOP_K + kk, word)
+    mb.put("ss3", task * TOP_K + kk, word)
     mb.stamp("comb1", trace.END)
 
     mb.stamp("comb2", trace.START)
     tl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 8], [nw, 1], [1, 0])
-    rt = gl.arange(0, WORLD * COMB_TASKS, gl.SliceLayout(1, tl))[:, None]
+    rt = gl.arange(0, COMB_TASKS, gl.SliceLayout(1, tl))[:, None]
     kt = gl.arange(0, TOP_K, gl.SliceLayout(0, tl))[None, :]
     wl: gl.constexpr = gl.BlockedLayout([1], [32], [nw], [0])
     got_s, got_w = mb.poll_many(
@@ -212,8 +222,7 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     out_lo = gl.sum(lo * scale[:, None], axis=0)
     out_hi = gl.sum(hi * scale[:, None], axis=0)
     word = _bf16_word(out_lo, out_hi)
-    for p in gl.static_range(WORLD):
-        mb.put_peer("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word)
+    mb.put("cmb", task * COMB_COLS // 2 + jj, word)
     mb.stamp("comb2", trace.END)
 
 
@@ -236,15 +245,14 @@ def unpool_stage(mb, task, w, STAGE: gl.constexpr):
     ring = gemv.weight_ring(desc, UBUFFERS)
     gemv.prefetch(desc, ring, n0, k0, UK // UBK)
     xs = gemv.row_buffer(UBK, UK // UBK)
-    # Throttle: the 256 unpool CTAs wait here for most of the expert work,
-    # and all their waves spinning on the system-scope pairs of cmb delay
-    # the peers' stores into this rank by milliseconds (at one row). Wave 0
-    # waits first, on the last pair of each of the part's two comb tasks,
-    # in the last row.
+    # Throttle: the 256 unpool CTAs wait here for most of the expert work.
+    # When cmb came from the peers, all their waves spinning on its
+    # system-scope pairs delayed the peers' stores into this rank by
+    # milliseconds (at one row); ex2's puts still arrive meanwhile. Wave 0
+    # waits first, on the last pair of each half of the part's K range
+    # (two comb tasks up to 8 rows), in the last row.
     lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
-    mb.row(R - 1).pre_poll(
-        "cmb", k0 // 2 + (lanes % 2) * (COMB_COLS // 2) + COMB_COLS // 2 - 1
-    )
+    mb.row(R - 1).pre_poll("cmb", k0 // 2 + (lanes % 2 + 1) * (UK // 4) - 1)
     gemv.store_pair_rows(xs, mb, "cmb", k0)
     gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
