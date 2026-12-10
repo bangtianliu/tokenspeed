@@ -54,7 +54,7 @@ BLOCKS = gl.constexpr(POOL_ROWS // GEMV_ROWS)  # 8
 KSPLIT = gl.constexpr(8)
 KCHUNK = gl.constexpr(HIDDEN // KSPLIT)  # 1024
 BK = gl.constexpr(128)
-BUFFERS = gl.constexpr(4)
+BUFFERS = gl.constexpr(8)  # the whole K eighth (256 KiB): it streams before xin lands
 
 PEERS = ("cg",)
 
