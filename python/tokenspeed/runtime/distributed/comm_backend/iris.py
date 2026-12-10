@@ -44,6 +44,9 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
     )
+    from tokenspeed_kernel.ops.communication._iris.word_exchange import (
+        IrisWordExchange,
+    )
     from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
 
@@ -74,6 +77,7 @@ class IrisBackend(CommBackend):
         self._broadcasts: dict[Group, IrisBroadcast] = {}
         self._ordinary_all_reduces: dict[Group, ProducerAllReduce] = {}
         self._pull_exchanges: dict[Group, IrisPullExchange] = {}
+        self._word_exchanges: dict[Group, IrisWordExchange] = {}
         self._word_maxes: dict[Group, LamportWordMax] = {}
         self._topk_merges: dict[Group, IrisTopkGatherMerge] = {}
         self._producer_direct_max_bytes = producer_direct_max_bytes
@@ -188,6 +192,14 @@ class IrisBackend(CommBackend):
             gathered_rider=gathered_rider,
         )
 
+    def install_word_exchange(self, group: Group, state: "IrisWordExchange") -> None:
+        """Serve the group's small all-gathers and rank-0 broadcasts with a
+        prepared word exchange (gfx1250)."""
+        previous = self._word_exchanges.get(group)
+        if previous is not None and previous is not state:
+            raise RuntimeError("cannot replace a prepared Iris word exchange")
+        self._word_exchanges[group] = state
+
     def install_pull_exchange(self, group: Group, state: "IrisPullExchange") -> None:
         """Bind a prepared pull exchange without replacing captured storage."""
         previous = self._pull_exchanges.get(group)
@@ -231,6 +243,10 @@ class IrisBackend(CommBackend):
         return self._gathers.get((group, dtype))
 
     def broadcast_from_first_rank(self, tensor: torch.Tensor, group: Group) -> bool:
+        words = self._word_exchanges.get(group)
+        if words is not None and tensor.is_contiguous() and words.serves(tensor.nbytes):
+            words.broadcast(tensor)
+            return True
         state = self._broadcasts.get(group)
         if state is None or not state.can_run(tensor):
             return False
@@ -544,6 +560,15 @@ class IrisBackend(CommBackend):
         state = self._pull_exchanges.get(group)
         if state is not None and state.can_all_gather(output, input):
             return state.all_gather(output, input)
+        words = self._word_exchanges.get(group)
+        if (
+            words is not None
+            and input.is_contiguous()
+            and output.is_contiguous()
+            and words.serves(input.nbytes)
+            and output.nbytes == len(group) * input.nbytes
+        ):
+            return words.all_gather(output, input)
         return self._fallback.all_gather_single(output, input, group)
 
     def reduce_scatter(self, tensor: torch.Tensor, group: Group) -> torch.Tensor:

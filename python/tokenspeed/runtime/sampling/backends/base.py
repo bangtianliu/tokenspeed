@@ -533,8 +533,9 @@ class SamplingBackend(ABC):
         if self._tp_pg is None:
             return
         for t in tensors:
+            # A prepared Iris broadcast (gfx950) or word exchange (gfx1250).
             if (
-                current_platform().is_cdna4
+                (current_platform().is_cdna4 or current_platform().is_cdna5)
                 and self.config.tp_group is not None
                 and get_global_backend().broadcast_from_first_rank(
                     t, self.config.tp_group

@@ -395,8 +395,10 @@ class AutoBackend(CommBackend):
         return self._iris.get_prepared_all_gather(group, dtype)
 
     def broadcast_from_first_rank(self, tensor: torch.Tensor, group: Group) -> bool:
+        # gfx950 prepares an Iris broadcast, gfx1250 a word exchange.
+        platform = current_platform()
         if (
-            not current_platform().is_cdna4
+            not (platform.is_cdna4 or platform.is_cdna5)
             or len(group) not in (4, 8)
             or self._group_spans_nodes(group)
         ):

@@ -197,6 +197,11 @@ _GATHER_MXFP4_MAX_ROWS = 320
 # Lamport window (172 rows of a 1024-wide shard). It matches the separate norm
 # within one BF16 ulp, not bit for bit, so it keeps its bound.
 _GATHER_RMSNORM_MAX_ROWS = 172
+# 32-bit words per rank that gfx1250's Iris word exchange carries (1 MiB of
+# heap at TP4): the sampling path's top-k candidate gathers (a few dozen words
+# a row) and token broadcasts, up to a few hundred rows. Larger calls keep the
+# general collective.
+MUSE_WORD_EXCHANGE_WORDS = 16384
 # The QKV projection's FP8 row window (--dense-fp8-small-m): up to 32 rows its
 # decode stays on the BF16 projection.
 _DENSE_FP8_QKV_MIN_ROWS = 33
@@ -3347,8 +3352,18 @@ class MuseSparkModel(BaseTransformerModel):
                 MUSE_BOUNDARY_MAX_ROWS,
                 MuseLamportBoundary,
             )
+            from tokenspeed_kernel.ops.communication._iris.word_exchange import (
+                IrisWordExchange,
+            )
             from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
 
+            # The sampling path's small gathers and broadcasts.
+            reserve_iris_heap(
+                "muse_spark_word_exchange",
+                IrisWordExchange.heap_bytes(
+                    mapping.attn.tp_size, MUSE_WORD_EXCHANGE_WORDS
+                ),
+            )
             reserve_iris_heap(
                 "muse_spark_lamport_boundary",
                 MuseLamportBoundary.heap_bytes(
@@ -4000,6 +4015,15 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         )
         for layer in self.model.layers:
             layer.lamport_boundary = boundary
+        from tokenspeed_kernel.ops.communication._iris.word_exchange import (
+            IrisWordExchange,
+        )
+
+        peers = backend.iris.state(group, torch.bfloat16).peers
+        backend.iris.install_word_exchange(
+            group, IrisWordExchange(peers, MUSE_WORD_EXCHANGE_WORDS)
+        )
+        peers.finish_prepare()
         if not _route_scatter_applies(self.mapping, self.config):
             return
         from tokenspeed_kernel.ops.communication._iris.muse_spark import (
