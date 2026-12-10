@@ -523,13 +523,15 @@ def test_extend_warmup_compiles_the_projection_gather():
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not current_platform().is_cdna5,
-    reason="gfx1250's dense WMMA GEMM picks its row tile by the row count",
+    reason="gfx1250's dense GEMMs specialize on the row class",
 )
-def test_extend_warmup_compiles_every_short_context_projection_tile():
-    """A context write brings any row count up to the chunk: a prompt past a
-    cached prefix often brings 17 to 64. gfx1250's dense GEMM projects those
-    rows with a 16-, 32- or 64-row tile, each its own compile, so the extend
-    warmup compiles all three and no such write compiles while serving."""
+def test_extend_warmup_compiles_every_context_projection_row_class():
+    """A served extend writes its context at its own row count, anywhere up
+    to the chunk. gfx1250's dense GEMMs take their tiles and K split from
+    the row count (16-, 32- and 64-row tiles through 64 rows, then a grid
+    sized by each further 64 rows through 512), each class its own compile,
+    so the extend warmup compiles every class and no such write compiles
+    while serving."""
     from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         _wmma_tdm_dense_kernel,
@@ -542,7 +544,11 @@ def test_extend_warmup_compiles_every_short_context_projection_tile():
     drafter = _sink_drafter(model, device, 1, 8)
     with kernel_warmup(enabled=True):
         drafter.warmup_extend(8192)
-    taps = torch.zeros((64, TAPS * hidden), dtype=torch.bfloat16, device=device)
+    # One count inside each class through 512 rows, as served extends bring.
+    row_counts = (1, 5, 20, 48, 64, 100, 150, 224, 300, 333, 400, 500)
+    taps = torch.zeros(
+        (max(row_counts), TAPS * hidden), dtype=torch.bfloat16, device=device
+    )
     no_compile = _kernel_test_utils().assert_no_triton_compile(_wmma_tdm_dense_kernel)
     with (
         patch.object(
@@ -550,11 +556,11 @@ def test_extend_warmup_compiles_every_short_context_projection_tile():
         ) as launches,
         no_compile,
     ):
-        for rows in (5, 20, 48, 64):
+        for rows in row_counts:
             model.project_target_hidden(taps[:rows])
         torch.cuda.synchronize()
-    # The rows reach the dense WMMA GEMM, not a fallback.
-    assert launches.call_count == 4
+    # Every count reaches the dense WMMA GEMM, not a fallback.
+    assert launches.call_count == len(row_counts)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU projection")

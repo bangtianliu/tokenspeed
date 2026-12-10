@@ -51,6 +51,7 @@ __all__ = [
     "is_warming_up",
     "kernel_warmup",
     "load_autotune_cache",
+    "projection_warmup_rows",
     "save_autotune_cache",
     "set_autotune_max_num_tokens",
     "set_autotune_process_group",
@@ -119,6 +120,25 @@ def extra_warmup_forward_rows(max_rows: int) -> tuple[int, ...]:
     if not current_platform().is_cdna4:
         return ()
     return tuple(rows for rows in _CDNA4_EXTRA_WARMUP_FORWARD_ROWS if rows < max_rows)
+
+
+def projection_warmup_rows(max_rows: int) -> tuple[int, ...]:
+    """Return the row counts that, with one projection at ``max_rows``,
+    compile every specialization the platform's dense BF16 GEMMs reach for a
+    fixed weight at any unpadded row count up to ``max_rows``.
+
+    For projections that run at the rows they are handed rather than at a
+    graph bucket, such as a draft's context projection of an extend's rows.
+    ``max_rows`` is exclusive, as in :func:`extra_warmup_forward_rows`. Only
+    gfx1250's row classes are described; elsewhere this is empty.
+    """
+    if not current_platform().is_cdna5:
+        return ()
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        dense_warmup_rows_gfx1250,
+    )
+
+    return dense_warmup_rows_gfx1250(max_rows)
 
 
 @functools.cache

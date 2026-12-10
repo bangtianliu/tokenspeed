@@ -2109,6 +2109,30 @@ def _mm_a16w16_wide_tiles(
     return block_m, 128, 128, 6 if block_m == 16 else 4, _WARP_BASES_N8, 1
 
 
+def dense_warmup_rows_gfx1250(max_rows: int) -> tuple[int, ...]:
+    """Return one row count per row class of the dense BF16 GEMMs below
+    ``max_rows``, an exclusive bound.
+
+    The 1-to-64-row WMMA GEMM and ``gluon_mm_a16w16_gfx1250`` take their
+    tiles, K split and split-K reduction from the row count, so a projection
+    at an unpadded row count compiles a new specialization whenever that
+    count enters another class. The classes are one row; 2 to 16, 17 to 32
+    and 33 to 64 rows (the row tiles); then each further 64 rows through
+    ``_DECODE_TILES_MAX_M``, whose 64- and 128-row tiles size the grid, and
+    from it the K split, by the 64-row count. Past that these kernels do not
+    run. Projecting each class's largest count, plus ``max_rows`` itself,
+    compiles every specialization a fixed weight reaches up to ``max_rows``.
+    """
+    tops = (
+        1,
+        16,
+        _DENSE_ROW_TILE_32_MAX_M,
+        _DENSE_MAX_M,
+        *range(2 * 64, _DECODE_TILES_MAX_M + 1, 64),
+    )
+    return tuple(rows for rows in tops if rows < max_rows)
+
+
 def use_gluon_mm_a16w16_gfx1250(m: int, k: int, n: int) -> bool:
     """Return whether the general CDNA5 BF16 GEMM accepts this shape."""
     return m >= 1 and n % 16 == 0 and k % 128 == 0

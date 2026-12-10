@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import is_cdna5
+from utils import assert_warmup_covers, is_cdna5
 
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
@@ -200,3 +200,32 @@ def test_decode_tiles_cover_the_batch_with_64_row_tiles() -> None:
     # Outside 65 to 512 rows.
     assert _mm_a16w16_decode_tiles(64, 1024, 8192) is None
     assert _mm_a16w16_decode_tiles(513, 1024, 8192) is None
+
+
+# Draft context projections at TP4/TP8 and TP1 (5 taps of 8192), and a narrow
+# projection that keeps the 16-column tiles.
+@pytest.mark.parametrize(("n", "k"), [(2048, 40960), (8192, 40960), (1024, 8192)])
+def test_projection_warmup_rows_compile_every_row_count(n, k) -> None:
+    """A projection handed any row count up to the warmed maximum, as a
+    draft's context write of an extend is, compiles nothing new once the
+    warmup has projected ``projection_warmup_rows`` and the maximum."""
+    from tokenspeed_kernel.ops.tuning import projection_warmup_rows
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        _wmma_tdm_dense_kernel,
+        gluon_wmma_dense_reduce_gfx1250,
+    )
+
+    max_rows = 512
+    A, B = _operands(max_rows, n, k, seed=n + k)
+
+    def warm() -> None:
+        for rows in (*projection_warmup_rows(max_rows), max_rows):
+            mm(A[:rows], B)
+
+    assert_warmup_covers(
+        (_wmma_tdm_dense_kernel, gluon_wmma_dense_reduce_gfx1250),
+        warm,
+        lambda rows: mm(A[:rows], B),
+        range(1, max_rows + 1),
+    )
+    torch.cuda.synchronize()

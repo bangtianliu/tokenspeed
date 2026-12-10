@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import distributed_argmax as _dist_
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     supports_dist_argmax_shape as _supports_dist_argmax_shape,
 )
+from tokenspeed_kernel.ops.tuning import projection_warmup_rows
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, all_gather_single
@@ -151,14 +152,10 @@ def _resolve_draft_query_width(verify_width: int, sample_from_anchor: bool) -> i
     return verify_width - 1 if sample_from_anchor else verify_width
 
 
-# Short context projections that warmup_extend also compiles below the long
-# chunk. The column all-gather picks its subgroup layout by the rank-local
-# payload size, so a short chunk (8 rows: one draft block's verify rows)
-# takes another layout than a long extend's. Small-row GEMMs pick their row
-# tile by the row count: gfx1250's dense WMMA GEMM takes a 16-, 32- or
-# 64-row tile, each its own compile, and a prompt past a cached prefix often
-# writes 17 to 64 rows. One row count per tile covers them.
-_SHORT_CONTEXT_PROJECTION_ROWS = (8, 32, 64)
+# One draft block's verify rows: the context projection's column all-gather
+# picks its subgroup layout by the rank-local payload size, so a chunk this
+# short takes another layout than a long extend's. warmup_extend writes it.
+_VERIFY_BLOCK_CONTEXT_ROWS = 8
 
 # Dtypes a replicated draft head can carry over from the target's shards.
 # A whitelist, not a blacklist: the draft matmuls the gathered rows directly,
@@ -1016,9 +1013,11 @@ class DFlash(BaseDrafter):
         rows write to. The projection ends in a column all-gather over the
         attention TP group, and the per-layer K/V write runs kernels such as
         the K norm at head width; a decode warmup whose context write takes
-        the draft monokernels or the fused write reaches neither. Also warm
-        the short chunks of ``_SHORT_CONTEXT_PROJECTION_ROWS``, whose gather
-        and GEMM variants a long chunk does not reach."""
+        the draft monokernels or the fused write reaches neither. A served
+        extend writes its own row count, not a graph bucket's, so also write
+        one chunk per row class of the projection's GEMM
+        (``projection_warmup_rows``) and one draft block's verify rows, whose
+        gather layout a long chunk does not reach."""
         model = self.draft_model_runner.model
         taps = torch.zeros(
             (num_tokens, model.context_in_features),
@@ -1028,7 +1027,8 @@ class DFlash(BaseDrafter):
         positions = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
         slots = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
         self._write_native_cache(taps, positions, slots)
-        for rows in _SHORT_CONTEXT_PROJECTION_ROWS:
+        short_rows = {_VERIFY_BLOCK_CONTEXT_ROWS, *projection_warmup_rows(num_tokens)}
+        for rows in sorted(short_rows):
             if rows < num_tokens:
                 self._write_native_cache(taps[:rows], positions[:rows], slots[:rows])
 
