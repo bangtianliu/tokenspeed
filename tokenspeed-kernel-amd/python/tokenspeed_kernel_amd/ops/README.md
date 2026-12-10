@@ -987,7 +987,11 @@ verify rows plus a prompt in a mixed round) at up to 8192 columns, for
 For example, cold, 104 rows of the 1024 x 8192 pre-expert
 projection take 25 us instead of 67.5 us, and 24 rows of the 2304 x 8192
 QKV+gate take 15 us instead of 41 us. Wider outputs (LM-head shards), batched
-activations and larger batches keep hipBLASLt.
+activations and larger batches keep hipBLASLt. Up to 16 rows the 16 x 16
+tiles of a narrow output leave CUs idle, so outputs up to 4096 wide split K
+(each split at least 2048 values, at most two programs per CU) and sum the
+partials in a separate launch: cold, 8 rows, K 8192, 256 outputs 7.3 -> 4.7 us,
+2048 outputs 8.4 -> 6.1 us.
 
 #### Contract
 

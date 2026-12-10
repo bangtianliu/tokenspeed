@@ -1998,6 +1998,32 @@ def _select_split_k(ctas: int, k_tiles: int, candidates: tuple[int, ...]) -> int
     return 1
 
 
+# Up to 16 rows, outputs narrower than two one-warp programs per CU split K,
+# each split streaming at least 2048 K values, into at most two programs per
+# CU. MI455X, cold weights, 8 rows, K 8192, us (unsplit -> split): N 256 7.3
+# -> 4.7 (4 splits), 512 7.7 -> 5.2 (4), 1024 8.0 -> 5.5 (4), 2048 8.4 -> 6.1
+# (4), 2560 8.4 -> 7.1 (2), 4096 8.9 -> 7.9 (2); 8192 outputs stay unsplit
+# (14.2 split against 10.5), as does K 2048 (+1.5 us split). 17 to 32 rows
+# gained less and lost from 2560 outputs, so they stay unsplit.
+_NARROW_SPLIT_K = (8, 4, 2)
+_NARROW_SPLIT_MIN_K = 2048
+_NARROW_SPLIT_MAX_PROGRAMS = 2 * _NUM_CUS
+
+
+def _narrow_split_k(n: int, k: int, block_k: int) -> int:
+    """Return the K split of an up-to-16-row launch of 16 x 16 tiles."""
+    tiles = triton.cdiv(n, 16)
+    k_tiles = k // block_k
+    for split in _NARROW_SPLIT_K:
+        if (
+            k_tiles % split == 0
+            and k // split >= _NARROW_SPLIT_MIN_K
+            and tiles * split <= _NARROW_SPLIT_MAX_PROGRAMS
+        ):
+            return split
+    return 1
+
+
 def _mm_a16w16_tiles(
     m: int, n: int, k: int
 ) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int] | None:
@@ -2006,7 +2032,7 @@ def _mm_a16w16_tiles(
     if m <= 32:
         block_k = 256 if k % 256 == 0 else 128
         if m <= 16:
-            return 16, 16, block_k, 6, _WARP_BASES_1, 1
+            return 16, 16, block_k, 6, _WARP_BASES_1, _narrow_split_k(n, k, block_k)
         return 32, 16, block_k, 6, _WARP_BASES_M2, 1
     if m <= 128:
         block_m = 64 if m <= 64 else 128
