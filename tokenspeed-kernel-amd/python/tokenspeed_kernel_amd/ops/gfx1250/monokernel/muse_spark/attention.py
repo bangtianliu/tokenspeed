@@ -325,6 +325,36 @@ def _softmax_step(q, keys, values, valid, m, l, acc):
 
 
 @gluon.jit
+def _q_rows(qb, C: gl.constexpr, layout: gl.constexpr):
+    """WMMA rows of q block ``qb`` (16 rows, a (row, head) each) and their
+    tokens (rows past the launch's repeat its last)."""
+    qr = qb * 16 + gl.arange(0, 16, layout)[:, None]
+    return qr, gl.minimum(qr // GROUP, C - 1)
+
+
+@gluon.jit
+def _q_index(mb, qb, base, g, qp, eq, C: gl.constexpr):
+    """Pair indices of q block ``qb`` of KV head ``g``'s 8 q heads."""
+    qr, q_tok = _q_rows(qb, C, gl.SliceLayout(1, qp.type.layout))
+    q_at = _pair_index(
+        qp[:, :, None], eq, GATE_ROW, ((g * GROUP + qr % GROUP) * HEAD)[:, :, None]
+    )
+    return mb.row_offset(base + q_tok)[:, :, None] + q_at
+
+
+@gluon.jit
+def _store_q(q_smem, got, qb, rope, qp, eq, C: gl.constexpr, ROPE: gl.constexpr):
+    """Normed, rotated q block ``qb`` from its polled pairs into ``q_smem``
+    (rows past the launch's q rows zero)."""
+    _, q_tok = _q_rows(qb, C, gl.SliceLayout(1, qp.type.layout))
+    q_lo, q_hi = _norm_rope_rows(got, eq, Q_GAIN, rope, q_tok, qp, ROPE)
+    q = gl.reshape(gl.join(q_lo, q_hi), [16, HEAD])
+    rows = qb * 16 + gl.arange(0, 16, gl.SliceLayout(1, q.type.layout))
+    q = gl.where(rows[:, None] < C * GROUP, q, 0.0)
+    q_smem.slice(qb * 16, 16).store(q.to(gl.bfloat16))
+
+
+@gluon.jit
 def attn_stage(
     mb,
     task,
@@ -395,12 +425,13 @@ def attn_stage(
         )
 
     # The launch's k and v (16 rows: rows past C repeat C - 1), then q of the
-    # 8 heads of every row, 16 rows at a time into LDS: a thread holds one
-    # pair, a wave's 32 lanes a head, as head_stage holds them. Polling all
-    # of q at once at 8 rows held 128 VGPRs of tagged pairs and spilled.
+    # 8 heads of every row, 16 WMMA rows a block into LDS: a thread holds one
+    # pair, a wave's 32 lanes a head, as head_stage holds them. One round
+    # trip polls k and v, each later one two q blocks: all of q at once at 8
+    # rows (128 VGPRs of tagged pairs) spilled, and k, v and two q blocks in
+    # one poll (four tensors of 16 pairs a thread) trapped on a full layer.
     q3: gl.constexpr = _pair_layout(3, nw)
     ql: gl.constexpr = gl.SliceLayout(2, q3)
-    r16 = gl.arange(0, 16, gl.SliceLayout(1, ql))[:, None]
     qp = gl.arange(0, HEAD // 2, gl.SliceLayout(0, ql))[None, :]
     eq = gl.arange(0, 2 * KSPLIT, gl.SliceLayout(0, gl.SliceLayout(1, q3)))[
         None, None, :
@@ -408,34 +439,33 @@ def attn_stage(
     # Row L0's RoPE offset grows with the position (int64); the launch's
     # rows past it are in-tile offsets.
     rope = cos_sin + L0.to(gl.int64) * HEAD
+    # 16 rows of k and v: polling fewer (the launch's rows rounded up to a
+    # power of two) trapped a full-layer FP8 launch of 8 rows.
     KT: gl.constexpr = 16
-    k_tok = gl.minimum(r16, C - 1)
+    k_tok = gl.minimum(gl.arange(0, KT, gl.SliceLayout(1, ql))[:, None], C - 1)
     k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD)
     v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD)
     k_row = mb.row_offset(base + k_tok)[:, :, None]
-    got_k, got_v = mb.poll_many(("qkvg", "qkvg"), (k_row + k_at, k_row + v_at))
-    mb.stamp(STAGE, trace.READY)
-    k_lo, k_hi = _norm_rope_rows(got_k, eq, 1.0, rope, k_tok, qp, ROPE)
-    v_lo, v_hi = _pair_values(got_v, eq, 2)
     plain: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     q_smem = gl.allocate_shared_memory(gl.bfloat16, [QM, HEAD], plain)
-    for qb in gl.static_range(QM // 16):
-        qr = qb * 16 + r16
-        q_tok = gl.minimum(qr // GROUP, C - 1)
-        q_at = _pair_index(
-            qp[:, :, None],
-            eq,
-            GATE_ROW,
-            ((g * GROUP + qr % GROUP) * HEAD)[:, :, None],
-        )
-        (got_q,) = mb.poll_many(
-            ("qkvg",), (mb.row_offset(base + q_tok)[:, :, None] + q_at,)
-        )
-        q_lo, q_hi = _norm_rope_rows(got_q, eq, Q_GAIN, rope, q_tok, qp, ROPE)
-        q = gl.reshape(gl.join(q_lo, q_hi), [16, HEAD])
-        rows = qb * 16 + gl.arange(0, 16, gl.SliceLayout(1, q.type.layout))
-        q = gl.where(rows[:, None] < C * GROUP, q, 0.0)
-        q_smem.slice(qb * 16, 16).store(q.to(gl.bfloat16))
+    NQ: gl.constexpr = QM // 16
+    got_k, got_v = mb.poll_many(("qkvg", "qkvg"), (k_row + k_at, k_row + v_at))
+    mb.stamp(STAGE, trace.READY)
+    if NQ == 1:
+        (got_q0,) = mb.poll_many(("qkvg",), (_q_index(mb, 0, base, g, qp, eq, C),))
+        _store_q(q_smem, got_q0, 0, rope, qp, eq, C, ROPE)
+    else:
+        for qb in gl.static_range(0, NQ, 2):
+            got_qa, got_qb = mb.poll_many(
+                ("qkvg", "qkvg"),
+                (
+                    _q_index(mb, qb, base, g, qp, eq, C),
+                    _q_index(mb, qb + 1, base, g, qp, eq, C),
+                ),
+            )
+            _store_q(q_smem, got_qa, qb, rope, qp, eq, C, ROPE)
+            _store_q(q_smem, got_qb, qb + 1, rope, qp, eq, C, ROPE)
+    k_lo, k_hi = _norm_rope_rows(got_k, eq, 1.0, rope, k_tok, qp, ROPE)
     v_lo, v_hi = _pair_values(got_v, eq, 2)
     # The launch's k and v as the cache holds them: rounded once to its
     # dtype, in the first KT rows of a page-sized tile whose other rows are
