@@ -150,7 +150,9 @@ def layer_plan(
             chain,
             not proj_in,
         )
-        + attn_tail.stages({k: b[k] for k in ("oproj", "tail")}, rows)
+        # Full layers keep o_proj whole: their attention holds a quarter of
+        # the CTAs past the others, and the split costs registers.
+        + attn_tail.stages({k: b[k] for k in ("oproj", "tail")}, rows, 1 if full else 4)
         + moe_route.stages({k: b[k] for k in ("router", "topk")}, rows)
         + moe_pool.stages({k: b[k] for k in ("pool", "pred")}, rows)
         + moe_experts.stages({k: b[k] for k in ("slt", "xq", "ex1", "ex2")}, rows)

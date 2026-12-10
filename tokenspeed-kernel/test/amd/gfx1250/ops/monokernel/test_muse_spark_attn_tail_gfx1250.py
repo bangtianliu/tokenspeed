@@ -81,10 +81,10 @@ def tail_kernel(
         attn_tail.tail_stages(mb, task, h, alpha, beta, pre_gain, RANK)
 
 
-def _plan(rows: int) -> Plan:
+def _plan(rows: int, ksplit: int) -> Plan:
     return Plan(
         grid=256,
-        stages=attn_tail.stages({"oproj": 0, "tail": 64}, rows),
+        stages=attn_tail.stages({"oproj": 0, "tail": 64}, rows, ksplit),
         regions=(("z", Q // 2),) + attn_tail.regions(),
         rows=rows,
         chain=rows,
@@ -151,7 +151,7 @@ def _reference_tail(launch: int, b: torch.Tensor, present):
     return hp, hp * inv_hp * pre_gain, hp_size, hp_size * inv_hp * pre_gain.abs()
 
 
-def _worker(me: int, port: int, rows: int, present) -> None:
+def _worker(me: int, port: int, rows: int, ksplit: int, present) -> None:
     """One process a rank of the TP4 group."""
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -165,7 +165,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plan = _plan(rows)
+        plan = _plan(rows, ksplit)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         rank, model, bases = me, ALL, group.bases
         own = slice(rank * OWNED, (rank + 1) * OWNED)
@@ -254,11 +254,14 @@ def _worker(me: int, port: int, rows: int, present) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("ksplit", [1, 2, 4])
 @pytest.mark.parametrize("rows", [1, 3, 8, 16])
-def test_attention_tail_reduces_scatters_and_normalizes_across_ranks(rows: int):
+def test_attention_tail_reduces_scatters_and_normalizes_across_ranks(
+    rows: int, ksplit: int
+):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, None), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(port, rows, ksplit, None), nprocs=WORLD, join=True)

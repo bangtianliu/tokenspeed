@@ -24,11 +24,16 @@ TP4: rank ``r`` owns hidden columns ``2048 r .. 2048 r + 2047``, keeps only
 that slice of the FP32 residual, and reduces only those columns of the
 output projection (a reduce-scatter).
 
-* oproj, 64 tasks of 128 output columns: the rank's ``o_proj`` partial
-  (BF16 ``[8192, 2048]`` row-major, 512 KiB a task, TDM-streamed) of the
-  gated head-norm output ``z``, rounded to BF16 like the regular path's
-  partial. A task puts its columns of every row into the owner rank's
-  ``red`` slot of this rank.
+* oproj, 64 blocks of 128 output columns, each in ``ksplit`` K parts (1,
+  2 or 4; the layer picks): the rank's ``o_proj`` partial (BF16 ``[8192,
+  2048]`` row-major, TDM-streamed) of the gated head-norm output ``z``,
+  rounded to BF16 like the regular path's partial. A whole block is 512
+  KiB, which one CTA streams at its own bandwidth (~8 us, most of it after
+  ``z`` lands, as its ring holds a quarter); a K quarter of 128 KiB fits
+  the ring before ``z`` lands. Parts 1 .. ``ksplit - 1`` put FP32 partial
+  sums into this rank's ``op``; part 0 adds them in part order, then puts
+  the block's columns of every row into the owner rank's ``red`` slot of
+  this rank.
 * tail1, tail2, 16 tasks of 128 owned columns per row on the same CTAs:
 
   - tail1 sums the 4 ranks' partials in rank order and rounds to BF16
@@ -61,7 +66,8 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
 )
 
 OPROJ_COLS = GEMV_ROWS  # 128 output columns a task
-OPROJ_TASKS = gl.constexpr(HIDDEN // OPROJ_COLS)  # 64
+OPROJ_BLOCKS = gl.constexpr(HIDDEN // OPROJ_COLS)  # 64
+MAX_KSPLIT = gl.constexpr(4)
 BK = gl.constexpr(128)
 BUFFERS = gl.constexpr(4)
 TAIL_COLS = gl.constexpr(128)
@@ -74,6 +80,8 @@ PEERS = ("red", "ss1", "xin")
 def regions() -> tuple[tuple[str, int], ...]:
     world, owned, tasks = int(WORLD), int(OWNED), int(TAIL_TASKS)
     return (
+        # FP32 o_proj partials of K quarters 1 .. 3 [quarter - 1][column]
+        ("op", (int(MAX_KSPLIT) - 1) * int(HIDDEN)),
         ("red", world * owned // 2),  # BF16 pairs [source rank][owned column]
         ("ss1", world * tasks * int(SUMS)),  # FP32 partial sums [rank][task][sum]
         ("hp", owned),  # FP32 owned slice of the residual after attention (h')
@@ -82,12 +90,22 @@ def regions() -> tuple[tuple[str, int], ...]:
     )
 
 
-def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
-    """Oproj, tail1 and tail2 of ``rows`` token rows, placed by ``bases``."""
+def stages(bases: dict[str, int], rows: int, ksplit: int) -> tuple[Stage, ...]:
+    """Oproj (in ``ksplit`` K parts, 1, 2 or 4), tail1 and tail2 of ``rows``
+    token rows, placed by ``bases``."""
+    if ksplit not in (1, 2, 4):
+        raise ValueError(f"oproj ksplit: 1, 2 or 4, got {ksplit}")
     oproj, tail = placement(bases, ("oproj", "tail"))
     tasks = int(TAIL_TASKS) * rows
     return (
-        Stage("oproj", int(OPROJ_TASKS), oproj, reads=("z",), writes=("red",)),
+        # Quarter-0 tasks read the op of the other quarters of the stage.
+        Stage(
+            "oproj",
+            int(OPROJ_BLOCKS) * ksplit,
+            oproj,
+            reads=("z",),
+            writes=("op", "red"),
+        ),
         Stage("tail1", tasks, tail, reads=("red",), writes=("ss1",)),
         Stage("tail2", tasks, tail, reads=("ss1",), writes=("hp", "xin")),
     )
@@ -95,24 +113,56 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
 
 @gluon.jit
 def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Oproj task ``task``: output columns ``128 task ..`` of every row.
+    """Oproj task ``task``: output columns ``128 (task // ksplit) ..`` of
+    every row over K part ``task % ksplit`` (``ksplit``: the stage's tasks
+    over 64).
 
     Args:
         w: The rank's ``o_proj``, BF16 ``[8192, 2048]``, row-major.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
+    OPROJ_KSPLIT: gl.constexpr = schedule.stage_tasks(mb.plan, STAGE) // OPROJ_BLOCKS
+    OPROJ_K: gl.constexpr = Q // OPROJ_KSPLIT
     mb.stamp(STAGE, trace.START)
-    n0 = task * OPROJ_COLS
+    blk = task // OPROJ_KSPLIT
+    kq = task % OPROJ_KSPLIT
+    n0 = blk * OPROJ_COLS
+    k0 = kq * OPROJ_K
     desc = gemv.weight_descriptor(w, HIDDEN, Q, Q, OPROJ_COLS, BK)
     ring = gemv.weight_ring(desc, BUFFERS)
     # The weight streams while the task waits for z.
-    gemv.prefetch(desc, ring, n0, 0, Q // BK)
-    xs = gemv.row_buffer(BK, Q // BK)
-    gemv.store_pair_rows(xs, mb, "z", 0)
+    gemv.prefetch(desc, ring, n0, k0, OPROJ_K // BK)
+    xs = gemv.row_buffer(BK, OPROJ_K // BK)
+    gemv.store_pair_rows(xs, mb, "z", k0)
     gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
-    out = gemv.gemv(xs, desc, ring, n0, 0)  # FP32 [16, 128]
+    out = gemv.gemv(xs, desc, ring, n0, k0)  # FP32 [16, 128]
     mb.stamp(STAGE, trace.COMPUTED)
+    rr, cc = gemv.result_indices(out)
+    rr = rr[:, None]
+    at_op = mb.row_offset(gl.minimum(rr, R - 1)) + n0 + cc[None, :]
+    if OPROJ_KSPLIT == 1:
+        _put_red(mb, out, blk, RANK)
+    elif kq != 0:
+        mb.put(
+            "op",
+            at_op + (kq - 1) * HIDDEN,
+            out.to(gl.int32, bitcast=True),
+            mask=(rr < R) & (cc[None, :] >= 0),
+        )
+    else:
+        for q in gl.static_range(1, OPROJ_KSPLIT):
+            out += mb.poll("op", at_op + (q - 1) * HIDDEN).to(gl.float32, bitcast=True)
+        _put_red(mb, out, blk, RANK)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _put_red(mb, out, blk, RANK: gl.constexpr):
+    """Round the rank's o_proj block ``blk`` (FP32 ``[16, 128]``) to BF16
+    and put it into the owner rank's ``red`` slot of this rank."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    task = blk
     nw: gl.constexpr = gl.num_warps()
     pairs: gl.constexpr = gl.BlockedLayout([1, 1, 2], [2, 16, 1], [nw, 1, 1], [2, 1, 0])
     values = gl.convert_layout(
@@ -137,7 +187,6 @@ def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
         word,
         mask=(r < R) & (p >= 0),
     )
-    mb.stamp(STAGE, trace.END)
 
 
 @gluon.constexpr_function
