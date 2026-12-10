@@ -27,8 +27,7 @@ stages, in the order a CTA runs its tasks (see each module):
 * attention: qkvg, gate, head, attn, merge (``qkvg``, ``attention``);
 * output projection and attention tail: oproj, tail1, tail2 (``attn_tail``);
 * routing and pooler: router, topk, pool, pred (``moe_route``, ``moe_pool``);
-* experts: slt, xq, ex1, ex2 (``moe_experts``); a CTA issues its ex2 task's
-  first weights after its pooler tasks, before its slot table and ex1;
+* experts: slt, xq, ex1, ex2 (``moe_experts``);
 * combine, post-expert projection and boundary: comb1, comb2, unpool, unr,
   out (``moe_tail``).
 
@@ -365,14 +364,6 @@ def gluon_muse_spark_layer_gfx1250(
     task, active = schedule.stage_task(PLAN, "pred")
     if active:
         moe_pool.pred_stage(mb, task, RANK, "pred")
-    # ex2's first weights stream once routing names row 0's picks, ahead of
-    # the CTA's slot table and ex1 task.
-    task2, active2 = schedule.stage_task(PLAN, "ex2")
-    w_ring, s_ring = moe_experts.ex2_rings()
-    if active2:
-        moe_experts.ex2_issue(
-            mb, task2, w_ring, s_ring, w2, s2, s2_we, s2_wn, s2_se, s2_sn
-        )
     task, active = schedule.stage_task(PLAN, "slt")
     if active:
         moe_experts.slot_table_stage(mb, "slt")
@@ -382,10 +373,9 @@ def gluon_muse_spark_layer_gfx1250(
     task, active = schedule.stage_task(PLAN, "ex1")
     if active:
         moe_experts.ex1_stage(mb, task, w13, s13, s13_we, s13_wn, s13_se, s13_sn, "ex1")
-    if active2:
-        moe_experts.ex2_stage(
-            mb, task2, w_ring, s_ring, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2"
-        )
+    task, active = schedule.stage_task(PLAN, "ex2")
+    if active:
+        moe_experts.ex2_stage(mb, task, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2")
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         moe_tail.comb_stages(mb, task, pen_gain, RANK)

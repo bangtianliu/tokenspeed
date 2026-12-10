@@ -87,13 +87,6 @@ def experts_kernel(
 ):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
-    # ex2's first weights stream first, before every other stage of the CTA.
-    task2, active2 = schedule.stage_task(PLAN, "ex2")
-    w_ring, s_ring = moe_experts.ex2_rings()
-    if active2:
-        moe_experts.ex2_issue(
-            mb, task2, w_ring, s_ring, w2, s2, s2_we, s2_wn, s2_se, s2_sn
-        )
     task, active = schedule.stage_task(PLAN, "slt")
     if active:
         moe_experts.slot_table_stage(mb, "slt")
@@ -103,10 +96,9 @@ def experts_kernel(
     task, active = schedule.stage_task(PLAN, "ex1")
     if active:
         moe_experts.ex1_stage(mb, task, w13, s13, s13_we, s13_wn, s13_se, s13_sn, "ex1")
-    if active2:
-        moe_experts.ex2_stage(
-            mb, task2, w_ring, s_ring, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2"
-        )
+    task, active = schedule.stage_task(PLAN, "ex2")
+    if active:
+        moe_experts.ex2_stage(mb, task, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2")
 
 
 def _raw_experts(rank: int, device: torch.device):

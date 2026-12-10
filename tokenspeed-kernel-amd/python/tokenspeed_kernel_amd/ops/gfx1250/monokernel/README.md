@@ -106,6 +106,13 @@ preshuffled scale row. The step un-shuffles the scales in LDS as
 over 2048 K values (BK 512) read 7.9 TB/s, including launch; BK 256 drops
 to 6.2 TB/s.
 
+In the layer, a lane of ex1 or ex2 runs its slots in series, and each slot
+pays a poll, a barrier and its puts besides its weights. ex2 therefore runs
+16 lanes of 256 columns rather than 8 of 128: the same 256 tasks, half the
+slots in series a lane (26 distinct experts at 8 rows: 2 slots a lane, not
+4). This took the 8-row bench (all experts routable) from about 100 to 95
+us on the sliding-window layer and from 106 to 103 us on the full one.
+
 ## Tests
 
 `tokenspeed-kernel/test/amd/gfx1250/ops/monokernel/` holds three tests:
