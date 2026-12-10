@@ -585,9 +585,16 @@ def test_muse_mxfp4_honors_quark_expert_exclusions(
     assert quantized.quantized_experts is True
     assert quantized.expert_quant_kind == "mxfp4"
     assert quantized.experts.w13_weight.dtype == torch.uint8
-    assert quantized.experts.plan["solution"] == "triton"
     assert quantized.experts.supports_deferred_finalize is True
-    assert quantized.experts.deferred_output_is_token_order is False
+    if current_platform().is_cdna5:
+        assert (
+            quantized.experts.plan["apply_kernel_name"]
+            == "gluon_mxfp4_gfx1250_precomputed_moe_apply"
+        )
+        assert quantized.experts.deferred_output_is_token_order is True
+    else:
+        assert quantized.experts.plan["solution"] == "triton"
+        assert quantized.experts.deferred_output_is_token_order is False
 
 
 @requires_gpu
