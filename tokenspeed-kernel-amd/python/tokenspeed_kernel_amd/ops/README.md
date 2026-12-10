@@ -964,8 +964,12 @@ runs the dense BF16 projection's TDM pipeline (64-column tiles, four waves,
 WMMA operand to the activation type in registers, where E4M3 is exact, and
 scales the FP32 sum once. When the column tiles fill at most half the CUs, two
 K splits store scaled FP32 partials, which the dense GEMM's reduction sums in
-split order. MI455X at 8 rows: 8192x8192 7.4 us, 28672x8192 18 us, 8192x2048
-3.5 us, about twice the portable Triton GEMV.
+split order. Up to 16 rows, weights wider than one round of 64-column tiles
+over the CUs take 128-column tiles over eight waves when that needs no more
+rounds (a 128-column round counting as two); the larger tile keeps twice the
+bytes in flight per CU. MI455X at 8 rows: 8192x8192 7.4 us, 28672x8192 18 us,
+8192x2048 3.5 us, 50512x8192 (DFlash2 LM-head shard at TP4) 29.4 us, about
+twice the portable Triton GEMV.
 
 ### gfx1250 BF16 GEMM
 

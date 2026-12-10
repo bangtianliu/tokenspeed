@@ -84,7 +84,9 @@ class IrisWordExchange:
         self.mailbox = peers.ctx.zeros(
             (2, peers.world_size, max_words), dtype=torch.int64
         )
-        self.epochs = peers.ctx.zeros((self._max_programs(max_words),), dtype=torch.int32)
+        self.epochs = peers.ctx.zeros(
+            (self._max_programs(max_words),), dtype=torch.int32
+        )
 
     def serves(self, nbytes: int) -> bool:
         """Whether a call of ``nbytes`` per rank fits: whole words, at most
@@ -102,7 +104,9 @@ class IrisWordExchange:
                 f"output holds {output.nbytes} bytes, not {self.peers.world_size} "
                 f"times the input's {input.nbytes}"
             )
-        self._launch(input.view(-1).view(torch.int32), output.view(-1).view(torch.int32), False)
+        self._launch(
+            input.view(-1).view(torch.int32), output.view(-1).view(torch.int32), False
+        )
 
     def broadcast(self, tensor: torch.Tensor) -> None:
         """Group rank 0's ``tensor`` bytes into every rank's, in place.
@@ -112,7 +116,9 @@ class IrisWordExchange:
         words = tensor.view(-1).view(torch.int32)
         self._launch(words, words, True)
 
-    def _launch(self, input: torch.Tensor, output: torch.Tensor, broadcast: bool) -> None:
+    def _launch(
+        self, input: torch.Tensor, output: torch.Tensor, broadcast: bool
+    ) -> None:
         words = input.numel()
         if not 0 < words <= self.max_words:
             raise ValueError(f"{words} words do not fit {self.max_words}")

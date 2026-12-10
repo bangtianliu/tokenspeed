@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.gemm.native import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp8.gemv_a16w8 import (  # noqa: E402
     _block_m,
     _split_k,
+    _wide_columns,
     gluon_gemv_a16w8_gfx1250,
     launch_gluon_gemv_a16w8_gfx1250,
     supports_gluon_gemv_a16w8_gfx1250,
@@ -57,7 +58,8 @@ def _reference(x, q, scale):
     "n,k",
     [
         (8192, 8192),  # two K splits
-        (28672, 8192),  # one
+        (28672, 8192),  # one, 128-column tiles up to 16 rows
+        (50512, 8192),  # ragged 128-column tile (DFlash2 LM-head shard)
         (8192, 2048),  # a ring shorter than eight buffers
         (1000, 768),  # ragged column tile, three K tiles
         (8, 512),
@@ -128,6 +130,58 @@ def test_gemv_a16w8_rows_match_across_row_tiles(n, k, wide):
     assert torch.equal(rows32[:16], rows16)
     torch.testing.assert_close(
         rows32, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
+    )
+
+
+@pytest.mark.parametrize(
+    "n,k,wide",
+    [
+        # DFlash2 draft shards at TP4.
+        (50512, 8192, True),  # LM head: four 64-column rounds, two 128-column
+        (14336, 8192, False),  # gate_up: one round against two
+        # Three 64-column rounds against two 128-column ones (four).
+        (40960, 8192, False),
+    ],
+)
+def test_gemv_a16w8_wide_columns_match_narrow_bits(n, k, wide):
+    # 128-column tiles change which program computes a column, not the
+    # order of its K sums: 16-row launches match the 64-column tiles' bits.
+    assert _split_k(n, k) == 1
+    assert _wide_columns(n, 1, _block_m(16, n, 1)) == wide
+    assert not _wide_columns(n, 1, 32)
+    torch.manual_seed(n + k)
+    q, scale = _quantize(torch.randn(n, k, device="cuda"))
+    x = torch.randn(16, k, device="cuda", dtype=torch.bfloat16)
+    out = launch_gluon_gemv_a16w8_gfx1250(
+        x, q, scale, torch.empty(16, n, device="cuda", dtype=torch.bfloat16)
+    )
+    narrow = torch.empty_like(out)
+    gluon_gemv_a16w8_gfx1250[((n + 63) // 64, 1, 1)](
+        x,
+        q,
+        scale,
+        narrow,
+        x.stride(0),
+        narrow.stride(0),
+        narrow,
+        16 * n,
+        16,
+        n,
+        BLOCK_M=16,
+        BLOCK_N=64,
+        BLOCK_K=256,
+        NUM_BUFFERS=8,
+        K=k,
+        SPLIT_K=1,
+        WARP_BASES=((0, 1), (0, 2)),
+        EVEN_N=n % 64 == 0,
+        num_warps=4,
+        num_stages=1,
+        waves_per_eu=1,
+    )
+    assert torch.equal(out, narrow)
+    torch.testing.assert_close(
+        out, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
     )
 
 

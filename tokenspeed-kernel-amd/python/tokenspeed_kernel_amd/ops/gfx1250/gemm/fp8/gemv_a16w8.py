@@ -63,6 +63,18 @@ _NUM_CUS = 256
 # stages within LDS (eight measured 0.2-0.6 us slower).
 _WIDE_BLOCK_M = 32
 _WIDE_NUM_BUFFERS = 6
+# 16-row tiles take 128 columns over eight waves when that needs no more
+# rounds of programs over the CUs, a 128-column round counting as two
+# 64-column rounds: each program then keeps twice the bytes in flight.
+# MI455X, cold weights, 8 rows, K 8192, us (64 -> 128 columns): N 18432
+# 16.1 -> 13.1, 24576 17.6 -> 14.5, 32768 19.4 -> 17.5, 50512 (DFlash2 LM
+# head shard at TP4) 35.7 -> 29.4, 65536 43.0 -> 35.2; kept: 14336 9.5
+# against 12.3 (one round against two), 40960 27.4 against 27.7 (three
+# against four). 32-row tiles of 128 columns were slower on every shape. Six
+# buffers keep the stages within LDS (five and seven within 0.5 us).
+_WIDE_N_BLOCK_N = 128
+_WIDE_N_NUM_BUFFERS = 6
+_WIDE_N_WARP_BASES = ((0, 1), (0, 2), (0, 4))
 
 
 def _launch_metadata(grid, kernel, args):
@@ -261,6 +273,17 @@ def _block_m(m: int, n: int, split_k: int) -> int:
     return _BLOCK_M
 
 
+def _wide_columns(n: int, split_k: int, block_m: int) -> bool:
+    """Whether a launch takes 128-column tiles: 16-row tiles only, and only
+    when they take no more CU rounds than 64-column tiles, counting each
+    128-column round as two."""
+    if block_m != _BLOCK_M:
+        return False
+    rounds = triton.cdiv(triton.cdiv(n, _BLOCK_N) * split_k, _NUM_CUS)
+    wide_rounds = triton.cdiv(triton.cdiv(n, _WIDE_N_BLOCK_N) * split_k, _NUM_CUS)
+    return rounds > 1 and 2 * wide_rounds <= rounds
+
+
 def launch_gluon_gemv_a16w8_gfx1250(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -300,9 +323,18 @@ def launch_gluon_gemv_a16w8_gfx1250(
         else out
     )
     block_m = _block_m(m, n, split_k)
-    num_buffers = _WIDE_NUM_BUFFERS if block_m == _WIDE_BLOCK_M else _NUM_BUFFERS
+    if _wide_columns(n, split_k, block_m):
+        block_n, num_buffers, warp_bases = (
+            _WIDE_N_BLOCK_N,
+            _WIDE_N_NUM_BUFFERS,
+            _WIDE_N_WARP_BASES,
+        )
+    else:
+        block_n = _BLOCK_N
+        num_buffers = _WIDE_NUM_BUFFERS if block_m == _WIDE_BLOCK_M else _NUM_BUFFERS
+        warp_bases = _WARP_BASES
     gluon_gemv_a16w8_gfx1250[
-        (triton.cdiv(n, _BLOCK_N), split_k, triton.cdiv(m, block_m))
+        (triton.cdiv(n, block_n), split_k, triton.cdiv(m, block_m))
     ](
         x,
         weight,
@@ -315,14 +347,14 @@ def launch_gluon_gemv_a16w8_gfx1250(
         m,
         n,
         BLOCK_M=block_m,
-        BLOCK_N=_BLOCK_N,
+        BLOCK_N=block_n,
         BLOCK_K=_BLOCK_K,
         NUM_BUFFERS=min(num_buffers, k // _BLOCK_K // split_k),
         K=k,
         SPLIT_K=split_k,
-        WARP_BASES=_WARP_BASES,
-        EVEN_N=n % _BLOCK_N == 0,
-        num_warps=1 << len(_WARP_BASES),
+        WARP_BASES=warp_bases,
+        EVEN_N=n % block_n == 0,
+        num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
     )
