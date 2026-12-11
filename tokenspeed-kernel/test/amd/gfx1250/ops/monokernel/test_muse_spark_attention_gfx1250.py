@@ -184,7 +184,12 @@ _LENGTHS = [
     # split, which takes the launch's tokens, has none.
     (6, 0, FULL),
     (3000, 0, FULL),
+    # A full split steps two pages at a time: 9000 keys give 3 pages a split
+    # (the last step pads one page), 5000 give 2 (whole steps), and 40000
+    # give 10 (five steps, the page ring wrapping).
     (9000, 0, FULL),
+    (5000, 0, FULL),
+    (40000, 0, FULL),
 ]
 _LAUNCHES = (((1, 1), (8, 2)), ((1, 2), (8, 1)))
 
