@@ -68,13 +68,19 @@ ROW_PAIR = gl.constexpr(2)  # token rows a router task serves past one row
 ROUTER_SCALE = gl.constexpr(0.17677669529663687)  # output_multiplier
 LOWEST_CHOICE = gl.constexpr(-3.4028234663852886e38)  # -FLT_MAX
 
-PEERS = ("lg", "lg2")
+PEERS = ("lg2",)
+
+
+def sentinels() -> tuple[tuple[str, int], ...]:
+    # FP32 partial logits [source rank][expert] of beta b: on topk's critical
+    # path, so they go as sentinel words (no tag to compare, half the bytes
+    # of tagged pairs, no flag round trip).
+    return (("lg", int(WORLD) * int(EXPERTS)),)
 
 
 def regions() -> tuple[tuple[str, int], ...]:
     return (
-        # FP32 partial logits [source rank][expert] of beta b and of alpha h
-        ("lg", int(WORLD) * int(EXPERTS)),
+        # FP32 partial logits [source rank][expert] of alpha h
         ("lg2", int(WORLD) * int(EXPERTS)),
         ("route", 2 * int(TOP_K)),  # int32 ids, then FP32 weights
     )
@@ -169,8 +175,9 @@ def _router_row(
     mb.stamp(STAGE, trace.READY)
     v = gl.where(k % 2 == 0, lo, hi) * bg
     word = gl.sum(weights * v[None, :], axis=1).to(gl.int32, bitcast=True)
+    lg_at = mb.sentinel_row("lg", 0) + RANK * EXPERTS + e
     for p in gl.static_range(WORLD):
-        mb.put_peer("lg", p, RANK * EXPERTS + e, word)
+        mb.store_sentinel_peer_once("lg", p, lg_at, word, gl.full_like(e, 1), ROUTER_ROWS)
 
 
 @gluon.jit
@@ -224,8 +231,15 @@ def _router_rows(
         v = b_smem.slice(r * OWNED, OWNED).load(gl.SliceLayout(0, wl)) * bg
         lg = gl.where(col == r, gl.sum(weights * v[None, :], axis=1)[:, None], lg)
     word = gl.convert_layout(lg.to(gl.int32, bitcast=True), cl)
+    lg_at = gl.convert_layout(
+        mb.sentinel_row("lg", first + col) + RANK * EXPERTS + e[:, None], cl
+    )
+    N: gl.constexpr = ROUTER_ROWS * RP
+    flat_at = gl.reshape(lg_at, [N])
+    flat_word = gl.reshape(word, [N])
+    flat_put = gl.reshape(put_c.to(gl.int32), [N])
     for p in gl.static_range(WORLD):
-        mb.put_peer("lg", p, at_c, word, mask=put_c)
+        mb.store_sentinel_peer_once("lg", p, flat_at, flat_word, flat_put, N)
 
 
 @gluon.jit
@@ -295,7 +309,8 @@ def topk_stage(mb, task, bias, STAGE: gl.constexpr):
     h_parts = ()
     for p in gl.static_range(WORLD):
         h_parts += (gl.sum(gl.where(src[:, None] == p, parts2, 0.0), axis=0),)
-    got, ss = mb.poll_many(("lg", "ss1"), (at, sums_index(row_tail_tasks(mb.plan), nw)))
+    ss = mb.poll("ss1", sums_index(row_tail_tasks(mb.plan), nw))
+    got = mb.poll_sentinel("lg", mb.sentinel_row("lg", task) + at)
     mb.stamp(STAGE, trace.READY)
     inv, s = norm_scales(ss)
     parts = got.to(gl.float32, bitcast=True)

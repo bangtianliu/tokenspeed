@@ -270,3 +270,42 @@ def test_poll_bound_changes_the_key_without_changing_layout(
 def test_plan_rejects_poll_bounds_that_do_not_fit(bounds):
     with pytest.raises(ValueError, match="poll_"):
         Plan(grid=1, stages=(), regions=(), rows=1, chain=1, **bounds)
+
+
+def _sentinel_plan(rows: int, regions) -> Plan:
+    return Plan(
+        grid=256,
+        stages=(Stage("produce", 4, 0, writes=("s",) + tuple(n for n, _ in regions)),),
+        regions=regions,
+        rows=rows,
+        chain=1,
+        world=4,
+        sentinels=(("s", 40),),
+        sentinel_rows=16,
+    )
+
+
+def test_plan_sentinel_words_sit_where_no_plan_places_a_region():
+    # Plans of other rows and regions share one scratch: the sentinel area
+    # must not move with them, and their regions start after it.
+    small = _sentinel_plan(3, (("a", 33),))
+    large = _sentinel_plan(16, (("b", 1), ("a", 700)))
+    for plan in (small, large):
+        assert plan.sentinel_word("s") == 0
+        assert plan.sentinel_row_words("s") == small.sentinel_row_words("s")
+        assert plan.sentinel_copy_words("s") == 16 * plan.sentinel_row_words("s")
+        # Two copies of 16 rows, in pairs; every region lies past them.
+        assert plan.sentinel_pairs * 2 == 2 * plan.sentinel_copy_words("s")
+        assert min(plan.offset(n) for n, _ in plan.regions) == plan.sentinel_pairs
+        assert plan.scratch_pairs == plan.sentinel_pairs + plan.rows * plan.row_pairs
+    assert small.sentinel_pairs == large.sentinel_pairs
+    assert small.key != replace(small, sentinel_rows=8).key
+
+
+def test_plan_rejects_sentinel_rows_short_of_its_rows_or_one_rank():
+    with pytest.raises(ValueError, match="sentinel_rows"):
+        replace(_sentinel_plan(16, (("a", 1),)), sentinel_rows=8)
+    with pytest.raises(ValueError, match="more than one rank"):
+        replace(_sentinel_plan(1, (("a", 1),)), world=1)
+    with pytest.raises(ValueError, match="duplicate"):
+        _sentinel_plan(1, (("s", 1),))

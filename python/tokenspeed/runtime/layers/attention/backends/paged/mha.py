@@ -52,6 +52,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeCascadeRows,
 )
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify_attention import (
+    dflash_tree_enabled,
+    tree_verify_paged_attention,
+)
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
@@ -541,9 +545,17 @@ class MHAAttnBackend(PagedAttentionBackend):
             bs, max_seqlen_q, metadata.page_table, metadata.seq_lens
         )
         if tree is not None:
-            output = self._tree_cascade(
-                q, layer, token_to_kv_pool, tree, sinks=kwargs.get("sinks")
-            )
+            if dflash_tree_enabled() and not self.tree_lane_step_active:
+                # The portable tree verify (T1): FP8 or BF16 caches, sliding
+                # windows. This branch has no native ancestor-mask decode
+                # kernel yet (G1's TOKENSPEED_DFLASH_TREE_NATIVE).
+                output = self._tree_verify_paged(
+                    q, layer, token_to_kv_pool, tree, sinks=kwargs.get("sinks")
+                )
+            else:
+                output = self._tree_cascade(
+                    q, layer, token_to_kv_pool, tree, sinks=kwargs.get("sinks")
+                )
             if rmsnorm_output_gate is None:
                 return output
             return weightless_rmsnorm_gated_sigmoid(
@@ -606,6 +618,13 @@ class MHAAttnBackend(PagedAttentionBackend):
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def tree_support(self) -> TreeSupport:
+        if dflash_tree_enabled():
+            # tree_verify_paged_attention reads FP8 or BF16 caches and sliding
+            # windows; DFlash2 trees draft no lanes.
+            return TreeSupport(
+                verify_blocker=None,
+                draft_blocker=f"{type(self).__name__} has no tree lane path",
+            )
         if self.kv_cache_dtype == self.qkv_dtype:
             return TreeSupport(verify_blocker=None, draft_blocker=None)
         name = type(self).__name__
@@ -615,6 +634,40 @@ class MHAAttnBackend(PagedAttentionBackend):
             draft_blocker=f"{name} reads the lane window K/V in the model dtype; "
             f"kv_cache_dtype {self.kv_cache_dtype} is not supported",
         )
+
+    def _tree_verify_paged(
+        self,
+        q: torch.Tensor,
+        layer: PagedAttention,
+        token_to_kv_pool,
+        tree: TreeCascadeRows,
+        *,
+        sinks: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Tree verify (TOKENSPEED_DFLASH_TREE): every row reads its visible
+        prefix keys (the sliding window's, for a sliding layer) and its
+        ancestors' window keys straight from the paged cache, FP8 or BF16."""
+        if sinks is not None or layer.logit_cap or layer.sliding_window_sink > 0:
+            raise NotImplementedError(
+                "DFlash2 tree verify has no attention-sink or logit-cap path"
+            )
+        k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
+        scales = layer.fp8_kv_scales
+        out = tree_verify_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            tree.page_table,
+            tree.seq_lens,
+            tree.mask,
+            tree.rows,
+            layer.scaling,
+            window_left=layer.sliding_window_size,
+            k_scale=1.0 if scales is None else float(scales.k),
+            v_scale=1.0 if scales is None else float(scales.v),
+            out_dtype=self.qkv_dtype,
+        )
+        return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _tree_cascade(
         self,

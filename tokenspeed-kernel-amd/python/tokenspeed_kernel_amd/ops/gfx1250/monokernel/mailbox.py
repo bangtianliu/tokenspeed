@@ -431,6 +431,63 @@ def _trap():
 
 
 @gluon.jit
+def _any_zero(words):
+    """Whether any of ``words`` (int32, rank 1 or 2) is 0. The reduction
+    spans the CTA, so every wave sees the same answer."""
+    zero = (words == 0).to(gl.int32)
+    if len(words.shape) == 2:
+        zero = gl.max(zero, axis=1)
+    return gl.max(zero, axis=0) > 0
+
+
+@gluon.constexpr_function
+def _replicates(layout, shape):
+    """Whether ``layout`` gives any element of a tensor of ``shape`` to more
+    than one thread or register (``BlockedLayout`` and slices of it). A
+    slice replicates when more than one thread spans the sliced dimension;
+    the registers one thread holds along it collapse into one element."""
+    if isinstance(layout, gl.SliceLayout):
+        parent = layout.parent
+        d = layout.dim
+        if parent.threads_per_warp[d] * parent.warps_per_cta[d] > 1:
+            return True
+        full = list(shape[:d]) + [parent.size_per_thread[d]] + list(shape[d:])
+        return _replicates(parent, full)
+    cover = [
+        a * b * c
+        for a, b, c in zip(
+            layout.size_per_thread, layout.threads_per_warp, layout.warps_per_cta
+        )
+    ]
+    return any(c > n for c, n in zip(cover, shape))
+
+
+@gluon.constexpr_function
+def _cover_layout(n, nw):
+    """A 2-D layout whose dimension 0 holds ``n`` elements and whose threads
+    cover ``[n, 32 * nw // n]`` exactly once (no element replicated)."""
+    tn = min(n, 32)
+    wn = n // tn
+    return gl.BlockedLayout([1, 1], [tn, 32 // tn], [wn, nw // wn], [1, 0])
+
+
+# A sentinel word's stored form of the value 0 (see store_sentinel_peer).
+SENTINEL_ZERO = gl.constexpr(-(1 << 31))
+
+
+@gluon.jit
+def _realtime():
+    """The 100 MHz realtime clock (int64), uniform across the GPU's CUs."""
+    return gl.inline_asm(
+        "s_sendmsg_rtn_b64 $0, sendmsg(MSG_RTN_GET_REALTIME)\ns_wait_kmcnt 0x0",
+        "=s",
+        [],
+        gl.int64,
+        is_pure=False,
+    )
+
+
+@gluon.jit
 def _spin_all():
     lanes = gl.arange(0, 32 * gl.num_warps(), lane_layout(gl.num_warps()))
     return gl.full_like(lanes, 1)
@@ -688,10 +745,17 @@ class Mailbox:
     trace: gl.shared_memory_descriptor | gl.constexpr
     peers: Peers | gl.constexpr
     stuck: gl.tensor | gl.constexpr
+    # The launch's scratch (row 0's view): the sentinel area does not move
+    # with :meth:`row`.
+    base: gl.tensor
 
     @gluon.constexpr_function
-    def __init__(self, scratch, tag, plan, trace_table, peers=None, stuck=None):
+    def __init__(
+        self, scratch, tag, plan, trace_table, peers=None, stuck=None, base=None
+    ):
         self.scratch = scratch
+        # Omitted: ``scratch`` is the launch's own (row 0's view).
+        self.base = scratch if base is None else base
         self.tag = tag
         self.plan = gl.constexpr(plan)
         self.trace = gl.constexpr(None) if trace.disabled(trace_table) else trace_table
@@ -718,6 +782,7 @@ class Mailbox:
             self.trace,
             self.peers,
             self.stuck,
+            self.base,
         )
 
     @gluon.jit
@@ -785,6 +850,18 @@ class Mailbox:
         )
         self._check_world()
         ptrs = self.peers.translate(self.scratch + self._base(region) + index, peer)
+        _put(ptrs, payload, self.tag, mask, "sys")
+
+    @gluon.jit
+    def put_peers(self, region: gl.constexpr, peers, index, payload, mask=None):
+        """:meth:`put_peer` with a rank a value: ``payload`` at ``index`` of
+        rank ``peers``'s copy (``peers``, ``index`` and ``payload`` share a
+        shape and layout)."""
+        gl.static_assert(
+            schedule.is_peer(self.plan, region), "put_peers needs a peer region"
+        )
+        self._check_world()
+        ptrs = self.peers.translate_lanes(self.scratch + self._base(region) + index, peers)
         _put(ptrs, payload, self.tag, mask, "sys")
 
     @gluon.jit
@@ -909,12 +986,107 @@ class Mailbox:
         )
 
     @gluon.jit
-    def load_words(self, region: gl.constexpr, index):
+    def _sentinel_words(self, region: gl.constexpr):
+        """``int32`` pointer of row 0 of this launch's copy (by parity) of
+        sentinel region ``region``."""
+        gl.static_assert(
+            schedule.is_sentinel(self.plan, region), "not a sentinel region"
+        )
+        word = schedule.sentinel_word(
+            self.plan, region
+        ) + self.peers.parity * schedule.sentinel_copy_words(self.plan, region)
+        return self.base.to(gl.pointer_type(gl.int32), bitcast=True) + word
+
+    @gluon.jit
+    def sentinel_row(self, region: gl.constexpr, row):
+        """Word offset of row ``row`` (any tensor of rows) of sentinel region
+        ``region``; rows past the launch's map to its last."""
+        return gl.minimum(row, schedule.rows(self.plan) - 1) * (
+            schedule.sentinel_row_words(self.plan, region)
+        )
+
+    @gluon.jit
+    def store_sentinel_peer(self, region: gl.constexpr, peer, index, values, mask=None):
+        """Store 32-bit ``values`` at word ``index`` (:meth:`sentinel_row`
+        plus the word in the row) of rank ``peer``'s copy of sentinel region
+        ``region`` (``peer`` may be this rank), as plain words that are
+        their own readiness: the consumer (:meth:`poll_sentinel`) waits
+        until no word is 0, the empty value. A word of value 0 goes as
+        0x80000000 (-0.0 for an FP32 value, a zero for either half of two
+        BF16 values), which reads as the same number. Write-through stores,
+        as :meth:`store_words_peer`; no flag."""
+        self._check_world()
+        # The consumer empties a word once it reads it: a replica's store
+        # from another wave landing after that would leave a stale word.
+        gl.static_assert(
+            not _replicates(index.type.layout, index.shape),
+            "store_sentinel_peer needs an index layout without replicated elements",
+        )
+        word = values.to(gl.int32, bitcast=True)
+        word = gl.where(word == 0, SENTINEL_ZERO, word)
+        base = self.peers.translate(self._sentinel_words(region), peer)
+        gl.amd.gfx1250.buffer_store(word, base, index, mask=mask, cache=".wt")
+
+    @gluon.jit
+    def store_sentinel_peer_once(
+        self, region: gl.constexpr, peer, index, values, mask, N: gl.constexpr
+    ):
+        """:meth:`store_sentinel_peer` of ``N`` words given in any 1-D layout
+        (``mask`` int, non-zero to store), each stored by exactly one
+        thread: for word counts below the CTA's thread count, where every
+        layout replicates elements."""
+        nw: gl.constexpr = gl.num_warps()
+        sl: gl.constexpr = _cover_layout(N, nw)
+        M: gl.constexpr = 32 * nw // N
+        zero = gl.zeros([N, M], gl.int32, sl)
+        first = (gl.arange(0, M, gl.SliceLayout(0, sl))[None, :] + zero) == 0
+        i = gl.convert_layout(index, gl.SliceLayout(1, sl))[:, None] + zero
+        w = gl.convert_layout(values.to(gl.int32, bitcast=True), gl.SliceLayout(1, sl))[:, None] + zero
+        put = gl.convert_layout(mask, gl.SliceLayout(1, sl))[:, None] + zero
+        self.store_sentinel_peer(region, peer, i, w, mask=first & (put != 0))
+
+    @gluon.jit
+    def poll_sentinel(self, region: gl.constexpr, index):
+        """Wait until every word at ``index`` of this launch's copy of
+        sentinel region ``region`` is non-zero, return them (int32), and
+        empty them again for the launch two later, which uses this copy.
+        Each word must have exactly one consumer thread in the launch.
+        Loads go past the caches and a retry follows a short sleep. Past the
+        plan's poll bound the kernel stops (``s_trap 2``); no stuck record
+        is written."""
+        # One loading thread a word: the CTA-wide test sees one replica,
+        # and another replica may still hold the empty value.
+        gl.static_assert(
+            not _replicates(index.type.layout, index.shape),
+            "poll_sentinel needs an index layout without replicated elements",
+        )
+        ptr = self._sentinel_words(region)
+        got = gl.amd.gfx1250.buffer_load(ptr, index, cache=".cv")
+        start = _realtime()
+        retries = 0
+        while _any_zero(got):
+            gl.inline_asm("s_sleep 1\ns_mov_b32 $0, 0", "=s", [], gl.int32, is_pure=False)
+            got = gl.amd.gfx1250.buffer_load(ptr, index, cache=".cv")
+            retries += 1
+            if retries % schedule.poll_check(self.plan) == 0:
+                if _realtime() - start > schedule.poll_timeout_ticks(self.plan):
+                    _trap()
+        gl.amd.gfx1250.buffer_store(gl.zeros_like(got), ptr, index, cache=".wt")
+        return got
+
+    @gluon.jit
+    def load_words(self, region: gl.constexpr, index, mask=None):
         """Load the 32-bit words at ``index`` of ``region`` (int32) that a
         producer published with :meth:`raise_flag`, past the caches
-        (``sc0 sc1``). Call it after the CTA polled the flags and met at a
-        barrier, so no load issues before the poll returns."""
-        return gl.amd.gfx1250.buffer_load(self._words(region), index, cache=".cv")
+        (``sc0 sc1``); 0 where ``mask`` is false (no load issues there).
+        Call it after the CTA polled the flags and met at a barrier, so no
+        load issues before the poll returns."""
+        if mask is None:
+            return gl.amd.gfx1250.buffer_load(self._words(region), index, cache=".cv")
+        else:
+            return gl.amd.gfx1250.buffer_load(
+                self._words(region), index, mask=mask, other=0, cache=".cv"
+            )
 
     @gluon.jit
     def poll_flags(self, region: gl.constexpr, indices):

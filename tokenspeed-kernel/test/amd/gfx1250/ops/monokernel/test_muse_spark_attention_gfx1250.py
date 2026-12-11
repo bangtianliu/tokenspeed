@@ -37,6 +37,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
+    Stage,
     launch_tag,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
@@ -68,6 +69,7 @@ def attention_kernel(
     SPLITS: gl.constexpr,
     WINDOW: gl.constexpr,
     ROPE: gl.constexpr,
+    tree_mask=None,
 ):
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
     task, active = schedule.stage_task(PLAN, "head")
@@ -103,16 +105,22 @@ def attention_kernel(
             SPLITS,
             WINDOW,
             "attn",
+            tree_mask,
         )
     merge_task, merge_rounds = schedule.stage_rounds(PLAN, "merge")
     for i in range(merge_rounds):
         attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
 
 
-def _plan(splits: int, rows: int, chain: int) -> Plan:
+def _plan(splits: int, rows: int, chain: int, late_gate: bool = False) -> Plan:
+    """``late_gate``: a gate stage on CTAs 192 .. 255 before attention, as a
+    full layer's launch places it (the kernel does not run it; attention
+    gives the splits on those CTAs fewer pages)."""
+    late = (Stage("gate", 64, 192),) if late_gate else ()
     return Plan(
         grid=256,
-        stages=attention.stages(
+        stages=late
+        + attention.stages(
             {"head": 0, "attn": 0, "merge": 0}, splits, rows, chain, True
         ),
         regions=qkvg_stage.REGIONS + attention.regions(splits),
@@ -122,18 +130,45 @@ def _plan(splits: int, rows: int, chain: int) -> Plan:
     )
 
 
-def _attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
+def tree_depths(parents: list[int]) -> list[int]:
+    """Each node's depth (the root's 0) of a tree given by its parents (root
+    first, ``-1``; a parent before its child)."""
+    depth = []
+    for p in parents:
+        depth.append(0 if p < 0 else depth[p] + 1)
+    return depth
+
+
+def tree_masks(parents: list[int]) -> list[int]:
+    """Each node's ancestor-or-self bitmask (``TreeSpec.mask_buf``'s)."""
+    masks = []
+    for t, p in enumerate(parents):
+        masks.append((1 << t) | (0 if p < 0 else masks[p]))
+    return masks
+
+
+def _attention_z(qkvg, k_cache, v_cache, table, length, window, cs, parents=None):
     """``ref.attention_z`` at TP4: the gated head-norm output of the rows of
     one request (``qkvg [rows, 4608]``), its exact value and error bound,
-    and the rows' K and V ``[rows, 4, 64]``."""
+    and the rows' K and V ``[rows, 4, 64]``. ``parents``: the rows are the
+    nodes of a token tree (row ``t`` at ``length - 1 + depth(t)``, seeing
+    its ancestors and itself), else a chain."""
     rope = window != 0
     kv_dtype = k_cache.dtype
     rows = qkvg.shape[0]
     L0 = length - 1
+    if parents is None:
+        parents = list(range(-1, rows - 1))
+    depth = tree_depths(parents)
+    masks = tree_masks(parents)
     k = torch.stack(
         [
             ref.norm_rope(
-                qkvg[t, K_ROW:V_ROW].view(KV_HEADS, HEAD), 1.0, cs[t], rope, kv_dtype
+                qkvg[t, K_ROW:V_ROW].view(KV_HEADS, HEAD),
+                1.0,
+                cs[depth[t]],
+                rope,
+                kv_dtype,
             )
             for t in range(rows)
         ]
@@ -149,12 +184,13 @@ def _attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
         q = ref.norm_rope(
             qkvg[t, :K_ROW].view(HEADS, HEAD),
             5.473006248474121,
-            cs[t],
+            cs[depth[t]],
             rope,
             torch.bfloat16,
         )
         gate = torch.sigmoid(qkvg[t, GATE_ROW:].view(HEADS, HEAD).double())
-        seen = max(0, L0 + t - window + 1 - first) if window else 0
+        seen = max(0, L0 + depth[t] - window + 1 - first) if window else 0
+        own = [u for u in range(rows) if masks[t] >> u & 1]
         for kv in range(KV_HEADS):
             heads = slice(kv * GROUP, (kv + 1) * GROUP)
             a, da = ref.verify_attention(
@@ -162,8 +198,8 @@ def _attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
                 q[heads],
                 keys[seen:, kv],
                 values[seen:, kv],
-                k[: t + 1, kv].float(),
-                v[: t + 1, kv].float(),
+                k[own, kv].float(),
+                v[own, kv].float(),
                 HEAD**-0.5,
             )
             exact = a / torch.sqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5)
@@ -224,8 +260,78 @@ def test_attention_matches_the_regular_path_math(
     )
 
 
+@pytest.mark.parametrize(
+    "length, window, splits, kv_dtype",
+    [
+        (32768, 0, FULL, torch.bfloat16),
+        (131072, 0, FULL, torch.float8_e4m3fn),
+        (131072, 2048, SLIDING, torch.float8_e4m3fn),
+    ],
+)
+def test_a_long_context_attends_its_full_pages_unmasked(
+    length, window, splits, kv_dtype
+):
+    """Long contexts: most of a split's pages are seen in full by every row
+    and take the unmasked fixed-reference step, summed over thousands of
+    pages a split (a full layer) or right past the window's start (a sliding
+    one)."""
+    _check_attention(
+        length, window, splits, 8, 1, kv_dtype, page_base=0, position_base=0
+    )
+
+
 # The first page whose first element lies past 2^31 elements of a cache.
 FAR_PAGE = (1 << 31) // (PAGE * KV_HEADS * HEAD) + 1
+
+
+
+@pytest.mark.parametrize(
+    "length, rows, kv_dtype",
+    [
+        # The late splits' share rounds to no page: the last split, which
+        # takes the launch's own tokens, has no cached key.
+        (40000, 8, torch.bfloat16),
+        (131072, 8, torch.float8_e4m3fn),
+        (131072, 16, torch.float8_e4m3fn),
+    ],
+)
+def test_splits_behind_a_gate_stage_take_fewer_pages(length, rows, kv_dtype):
+    """A full layer's launch that runs a gate stage first on CTAs 192 ..
+    255: the splits on those CTAs take fewer pages, the others more, and
+    together they still attend every key once."""
+    _check_attention(
+        length,
+        0,
+        FULL,
+        rows,
+        1,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        late_gate=True,
+    )
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("rows", [5, 12])
+def test_splits_of_many_pages_attend_in_two_key_halves(rows, kv_dtype):
+    """A full layer's launch whose splits hold many pages: each page goes
+    through two wave groups, one per 32-key half, whose sums add after the
+    loop, in one pass (5 rows) or two (12). Two requests of different
+    lengths, so their last pages are partly filled."""
+    _check_attention(40000, 0, FULL, rows, 2, kv_dtype, page_base=0, position_base=0)
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "length, window, splits", [(3000, 2048, SLIDING), (3000, 0, FULL)]
+)
+def test_a_16_token_request_attends_in_two_passes(length, window, splits, kv_dtype):
+    """A request of 16 tokens (128 WMMA rows of (row, head)) runs its
+    softmax in two passes of 64 rows over each page."""
+    _check_attention(
+        length, window, splits, 16, 1, kv_dtype, page_base=0, position_base=0
+    )
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -260,12 +366,25 @@ def test_sliding_attention_reaches_rope_rows_past_2_31_elements():
 
 
 def _check_attention(
-    length, window, splits, rows, requests, kv_dtype, page_base, position_base
+    length,
+    window,
+    splits,
+    rows,
+    requests,
+    kv_dtype,
+    page_base,
+    position_base,
+    trees=None,
+    out=None,
+    late_gate=False,
 ):
     """One launch of ``requests`` requests of ``rows`` tokens against the
     regular path's math; the cache's pages are numbered from ``page_base``.
     The requests' positions start at ``position_base`` (a multiple of
-    ``PAGE``)."""
+    ``PAGE``). ``trees``: each request's tree parents (a tree verify with
+    ancestor masks; ``[]`` passes the chain's masks), else chained rows.
+    ``out``: a dict that receives the launch's z payloads, written K and V
+    rows, and the inputs of a reference tree verify."""
     assert position_base % PAGE == 0
     assert position_base == 0 or (window and length >= window)
     rope = window != 0
@@ -297,16 +416,32 @@ def _check_attention(
     R = requests * rows
     qkvg = torch.randn(R, QKVG, generator=g).to(torch.bfloat16)
     cs = ref.rope_rows(position_base, max(ends) + 1 - position_base)
-    positions = torch.cat([torch.arange(n - 1, n - 1 + rows) for n in lengths])
+    # A verify writes row t's KV at the window's slot L0 + t; a tree row
+    # sits at position L0 + depth(t) (its seq_len, RoPE and window).
+    window_at = torch.cat([torch.arange(n - 1, n - 1 + rows) for n in lengths])
+    parents = None
+    if trees is not None:
+        parents = [t if t else list(range(-1, rows - 1)) for t in trees]
+        positions = torch.cat(
+            [
+                n - 1 + torch.tensor(tree_depths(p))
+                for n, p in zip(lengths, parents)
+            ]
+        )
+        masks = torch.tensor(
+            [m for p in parents for m in tree_masks(p)], dtype=torch.int64
+        )
+    else:
+        positions = window_at
     slots = torch.cat(
         [
-            tables[b][positions[b * rows : (b + 1) * rows] // PAGE].long() * PAGE
-            + positions[b * rows : (b + 1) * rows] % PAGE
+            tables[b][window_at[b * rows : (b + 1) * rows] // PAGE].long() * PAGE
+            + window_at[b * rows : (b + 1) * rows] % PAGE
             for b in range(requests)
         ]
     )
 
-    plan = _plan(splits, R, rows)
+    plan = _plan(splits, R, rows, late_gate)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     step = 5
     tag = launch_tag(step, 0)
@@ -335,9 +470,29 @@ def _check_attention(
         window,
         rope,
         num_warps=dims.NUM_WARPS,
+        **({} if trees is None else {"tree_mask": masks.cuda()}),
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
+    if out is not None:
+        out["z"] = torch.stack(
+            [
+                payloads(scratch, plan, "z", HEADS * HEAD // 2, tag, row=row).cpu()
+                for row in range(R)
+            ]
+        )
+        out["k"] = kc.view(-1, KV_HEADS, HEAD)[slots + page_base * PAGE].cpu()
+        out["v"] = vc.view(-1, KV_HEADS, HEAD)[slots + page_base * PAGE].cpu()
+        out.update(
+            qkvg=qkvg,
+            kc=kc,
+            vc=vc,
+            table=(table + page_base * (table != 0)).to(torch.int32),
+            lengths=lengths,
+            positions=positions,
+            cs=cs,
+            masks=None if trees is None else masks,
+        )
 
     for b in range(requests):
         k, v, z_exact, z_error = _attention_z(
@@ -348,6 +503,7 @@ def _check_attention(
             lengths[b],
             window,
             cs[lengths[b] - 1 - position_base :],
+            None if parents is None else parents[b],
         )
         for t in range(rows):
             row = b * rows + t
@@ -372,3 +528,168 @@ def _placed_at(t: torch.Tensor, first: int) -> torch.Tensor:
     out = torch.empty((first + t.shape[0], *t.shape[1:]), dtype=t.dtype, device="cuda")
     out[first:] = t.cuda()
     return out
+
+
+# DFlash2 tree verify (``attn_stage(tree_mask=...)``): 8-node token trees,
+# root first, each parent before its children.
+TREES = {
+    "branch": [-1, 0, 0, 1, 1, 2, 3, 5],
+    "star": [-1, 0, 0, 0, 0, 0, 0, 0],
+    "lattice": [-1, 0, 1, 1, 2, 3, 5, 4],
+}
+_TREE_LAUNCHES = ((8, 1), (8, 2))
+
+
+def _tree_cases() -> list:
+    cases = []
+    for length, window, splits in _LENGTHS:
+        for kv_dtype, name in ((torch.bfloat16, "bf16"), (torch.float8_e4m3fn, "fp8")):
+            for rows, requests in _TREE_LAUNCHES:
+                cases.append(
+                    pytest.param(
+                        length,
+                        window,
+                        splits,
+                        rows,
+                        requests,
+                        kv_dtype,
+                        id=f"{length}-{window}-{splits}-{rows}-{requests}-{name}",
+                    )
+                )
+    return cases
+
+
+@pytest.mark.parametrize("tree", list(TREES))
+@pytest.mark.parametrize(
+    "length, window, splits, rows, requests, kv_dtype", _tree_cases()
+)
+def test_tree_attention_matches_the_math(
+    tree, length, window, splits, rows, requests, kv_dtype
+):
+    """Each request's rows are the nodes of a token tree: a row rotates by its
+    depth, its window starts at its own position, and it sees the launch's
+    tokens of its ancestors and itself. Two requests take different trees."""
+    names = list(TREES)
+    trees = [TREES[names[(names.index(tree) + b) % len(names)]] for b in range(requests)]
+    _check_attention(
+        length,
+        window,
+        splits,
+        rows,
+        requests,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        trees=trees,
+    )
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "length, window, splits", [(3000, 2048, SLIDING), (9000, 0, FULL), (6, 0, FULL)]
+)
+def test_chain_shaped_tree_is_the_chain_bit_for_bit(length, window, splits, kv_dtype):
+    """A tree launch given the chain's masks and positions writes the chain
+    launch's z and K / V bits exactly (graph warmup and chain control run
+    the tree binary on chains)."""
+    chain, tree = {}, {}
+    _check_attention(
+        length, window, splits, 8, 2, kv_dtype, 0, 0, trees=None, out=chain
+    )
+    _check_attention(
+        length, window, splits, 8, 2, kv_dtype, 0, 0, trees=[[], []], out=tree
+    )
+    assert torch.equal(chain["z"], tree["z"])
+    assert torch.equal(chain["k"].view(torch.uint8), tree["k"].view(torch.uint8))
+    assert torch.equal(chain["v"].view(torch.uint8), tree["v"].view(torch.uint8))
+
+
+def _regular_tree_verify():
+    """The regular path's portable tree verify kernel
+    (``tree_verify_attention.tree_verify_paged_attention``, T1/G1k, the
+    ``TOKENSPEED_DFLASH_TREE_NATIVE=0`` path), loaded from the file that
+    ``MT1_TREE_VERIFY_PY`` names; None when it is not set."""
+    import importlib.util
+    import os
+
+    path = os.environ.get("MT1_TREE_VERIFY_PY")
+    if not path:
+        return None
+    spec = importlib.util.spec_from_file_location("mt1_tree_verify", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.tree_verify_paged_attention
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "length, window, splits", [(3000, 2048, SLIDING), (2100, 2048, SLIDING), (3000, 0, FULL)]
+)
+def test_tree_matches_the_regular_tree_verify_kernel(length, window, splits, kv_dtype):
+    """The same tree verify through the regular path's tree kernel: its
+    attention over the cache the launch wrote (the window keys at their
+    slots), then the gated head norm, agrees with the launch's z."""
+    verify = _regular_tree_verify()
+    if verify is None:
+        pytest.skip("MT1_TREE_VERIFY_PY (regular-path tree_verify_attention.py) not set")
+    rows, requests = 8, 2
+    out = {}
+    _check_attention(
+        length,
+        window,
+        splits,
+        rows,
+        requests,
+        kv_dtype,
+        0,
+        0,
+        trees=[TREES["branch"], TREES["lattice"]],
+        out=out,
+    )
+    rope = window != 0
+    qkvg, cs = out["qkvg"], out["cs"]
+    lengths, positions = out["lengths"], out["positions"]
+    q = torch.stack(
+        [
+            ref.norm_rope(
+                qkvg[r, :K_ROW].view(HEADS, HEAD),
+                5.473006248474121,
+                cs[int(positions[r])],
+                rope,
+                torch.bfloat16,
+            )
+            for r in range(rows * requests)
+        ]
+    ).cuda()
+    seq_lens = torch.tensor([n - 1 + rows for n in lengths], dtype=torch.int32)
+    a = verify(
+        q,
+        out["kc"],
+        out["vc"],
+        out["table"].cuda(),
+        seq_lens.cuda(),
+        out["masks"].cuda(),
+        rows,
+        HEAD**-0.5,
+        window_left=window - 1 if window else -1,
+        out_dtype=torch.bfloat16,
+    ).float().cpu()
+    gate = torch.sigmoid(qkvg[:, GATE_ROW:].float().view(-1, HEADS, HEAD))
+    z = a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * gate
+    got = out["z"].view(torch.bfloat16).float().view(-1, HEADS, HEAD)
+    # Two BF16 roundings of the attention (the kernels' own orders and
+    # softmax precisions) then the norm: a few BF16 steps of |z|.
+    torch.testing.assert_close(got, z, rtol=2**-5, atol=2**-6)
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "length, window, splits", [(3000, 2048, SLIDING), (3000, 0, FULL)]
+)
+def test_a_16_node_tree_attends_in_two_passes(length, window, splits, kv_dtype):
+    """A 16-node tree (one request, 128 WMMA rows): both softmax passes take
+    their rows' depths and ancestor masks."""
+    parents = [-1, 0, 0, 1, 1, 2, 3, 5, 4, 8, 6, 9, 9, 10, 12, 14]
+    _check_attention(
+        length, window, splits, 16, 1, kv_dtype, 0, 0, trees=[parents]
+    )

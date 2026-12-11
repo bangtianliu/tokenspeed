@@ -39,6 +39,15 @@ from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
 from typing_extensions import override
 
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
+from tokenspeed.runtime.execution.drafter.dflash2_tree import (
+    build_lattice_tree,
+    build_lattice_tree_fused,
+    chain_parents,
+    dflash_tree_chain_control,
+    dflash_tree_children,
+    dflash_tree_enabled,
+    dflash_tree_fused_build,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
@@ -129,6 +138,34 @@ class DFlash2(DFlash):
             num_candidates=self.selector_top_k,
         )
         self._draft_q = self.runtime_states.future_draft_q
+
+    @override
+    def bind_tree(self, tree_spec) -> None:
+        """Verify the lattice as a token tree (TOKENSPEED_DFLASH_TREE=1,
+        dflash2_tree.py): the walk writes the tree's tokens in node order and
+        its parents to ``tree_spec.draft_parent_buf``."""
+        if not dflash_tree_enabled():
+            raise NotImplementedError(
+                "DFlash2 drafts lattice trees only under TOKENSPEED_DFLASH_TREE=1"
+            )
+        if tree_spec.num_nodes != self.spec_num_tokens:
+            raise ValueError(
+                f"tree of {tree_spec.num_nodes} nodes over a {self.spec_num_tokens}-row block"
+            )
+        self._tree_spec = tree_spec
+        self._tree_children = dflash_tree_children()
+        self._tree_chain = dflash_tree_chain_control()
+        self._tree_build = (
+            build_lattice_tree_fused if dflash_tree_fused_build() else build_lattice_tree
+        )
+        import logging
+
+        logging.getLogger(__name__).info(
+            f"DFlash2 lattice tree verify: {tree_spec.num_nodes} nodes, "
+            f"top-{self._tree_children} children per node"
+            + (" (chain control: the walk's path as a chain tree)" if self._tree_chain else "")
+            + f", build {self._tree_build.__name__}"
+        )
 
     @override
     def prepare_communication(self) -> None:
@@ -321,3 +358,18 @@ class DFlash2(DFlash):
             tables.pos,
             tables.slot,
         )
+        tree = getattr(self, "_tree_spec", None)
+        if tree is not None:
+            parents = tree.draft_parent_buf[:bs]
+            if self._tree_chain:
+                chain_parents(parents)
+            else:
+                self._tree_build(
+                    candidate_ids,
+                    scores,
+                    self.spec_num_tokens,
+                    self._tree_children,
+                    self.draft_vocab_size,
+                    out,
+                    parents,
+                )

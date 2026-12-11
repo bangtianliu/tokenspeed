@@ -222,6 +222,9 @@ def _worker(
                 chain=rows,
                 proj_in=hand and launch > 0,
                 proj_out=hand and launch < launches - 1,
+                # Consecutive launches are layers of one kind: before a full
+                # layer, the gate's first halves hand off too (gnext/gatec).
+                next_full=full,
             )
             for launch in range(launches)
         ]
@@ -449,6 +452,9 @@ def _worker(
         (False, 8, 3000, True, True),
         (True, 8, 3000, True, True),
         (True, 2, 3000, True, False),
+        # 16 rows: the attention's two passes of 64 WMMA rows.
+        (False, 16, 3000, True, True),
+        (True, 16, 3000, False, False),
     ],
 )
 def test_layer_matches_the_reference(
@@ -469,7 +475,9 @@ def test_layer_matches_the_reference(
 
 def test_one_row_refuses_the_hand_off():
     with pytest.raises(ValueError, match="past one row"):
-        layer.layer_plan(full=False, rows=1, chain=1, proj_in=True, proj_out=False)
+        layer.layer_plan(
+            full=False, rows=1, chain=1, proj_in=True, proj_out=False, next_full=False
+        )
 
 
 def test_check_asm_registers_refuses_high_vgprs_in_asm():

@@ -69,6 +69,7 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     reserve_monokernel_heap,
     row_lengths,
     takes_monokernels,
+    tree_verify_mask,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
@@ -110,7 +111,7 @@ def test_decode_steps_of_up_to_two_requests_take_the_kernels() -> None:
 def test_a_kernel_of_one_requests_rows_leaves_two_verifies_to_the_regular_path() -> (
     None
 ):
-    """Layers packed for launches of one request's rows (gfx1250's kernel
+    """Layers packed for launches of one request's rows (a kernel that
     serves up to 8) take one 8-token verify or two decode tokens, while two
     8-token verifies (16 rows) keep the regular path."""
 
@@ -229,6 +230,39 @@ def test_a_verify_step_gives_each_row_its_token_length() -> None:
     assert row_lengths(seq_lens, offsets, 2, 3).tolist() == [98, 99, 100, 5, 6, 7]
     # One decode row a request reads the metadata as is.
     assert row_lengths(seq_lens, offsets, 2, 1).tolist() == [100, 7]
+
+
+class _TreeInputs:
+    """The attention leaf's bound tree (``TreeVerifyInputs``'s fields)."""
+
+    def __init__(self, num_nodes: int, max_bs: int = 2) -> None:
+        self.num_nodes = num_nodes
+        chain = [(1 << (i + 1)) - 1 for i in range(num_nodes)]
+        self.mask = torch.tensor(chain * max_bs, dtype=torch.int64)
+
+
+def test_a_tree_verify_step_launches_with_ancestor_masks() -> None:
+    """With a token tree bound (DFlash2 under TOKENSPEED_DFLASH_TREE=1), a
+    launch whose requests are the tree's nodes takes their ancestor masks;
+    chained rows (no tree, a decode row, other widths) take none."""
+    tree = _TreeInputs(8)
+    assert torch.equal(tree_verify_mask(tree, 8, 16), tree.mask[:16])
+    assert tree_verify_mask(tree, 8, 8).shape == (8,)
+    assert tree_verify_mask(None, 8, 8) is None
+    assert tree_verify_mask(tree, 1, 2) is None
+    assert tree_verify_mask(tree, 4, 8) is None
+
+
+def test_a_tree_verify_step_gives_each_row_its_position() -> None:
+    """A tree row sits at vc + depth (``TreeSpec.load_step``'s positions): its
+    length is its position plus one, once a step."""
+    state = MuseSparkMonokernelState.__new__(MuseSparkMonokernelState)
+    state.seq_lens = {}
+    positions = torch.tensor([92, 93, 93, 94, 94, 94, 95, 95], dtype=torch.int64)
+    lengths = state.tree_row_lengths(positions, 8)
+    assert lengths.dtype == torch.int32
+    assert lengths.tolist() == [93, 94, 94, 95, 95, 95, 96, 96]
+    assert state.tree_row_lengths(positions, 8) is lengths
 
 
 def _text_config(**overrides) -> dict:

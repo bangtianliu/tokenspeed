@@ -44,6 +44,8 @@ router with one leaf; there is no single-table special case.
 
 from __future__ import annotations
 
+import logging
+
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -58,6 +60,7 @@ from tokenspeed.runtime.layers.attention.backends.base import (
     PrefillRequestLayout,
     reject_bounded_replay,
 )
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify_attention import dflash_tree_enabled
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
 )
@@ -501,7 +504,9 @@ class CacheGroupRouter(AttentionBackend):
         for gid in self.group_ids:
             attn_kind = self.geometry.attn_kinds[gid]
             _, entry_stride_tokens = self.geometry.row_geometry[gid]
-            if attn_kind != "full_history" or entry_stride_tokens not in (None, 1):
+            if entry_stride_tokens not in (None, 1) or (
+                attn_kind != "full_history" and not dflash_tree_enabled()
+            ):
                 unsupported.append(gid)
         if not unsupported:
             return TreeSupport(verify_blocker=None, draft_blocker=None)
@@ -548,6 +553,10 @@ class CacheGroupRouter(AttentionBackend):
                 device=self.device,
             )
             self._tree_window_rows[gid] = (addresses, row_bytes.pop())
+            logging.getLogger(__name__).info(
+                f"draft-tree compaction: group {gid} moves {addresses.numel()} "
+                f"K/V buffers, {self._tree_window_rows[gid][1]} bytes per row"
+            )
         if not self._tree_window_rows:
             raise NotImplementedError(
                 f"draft-tree compaction found no K/V rows in cache groups {self.group_ids}"

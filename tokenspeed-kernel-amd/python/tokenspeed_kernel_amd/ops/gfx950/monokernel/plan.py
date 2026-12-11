@@ -126,6 +126,17 @@ class Plan:
         dims: The model's dimensions that the stages read at compile time
             (``schedule.dims``), a frozen dataclass that is part of the plan
             key; None for a model whose stages hold them as constants.
+        sentinels: ``(name, words)`` of every sentinel region, per row: plain
+            32-bit words whose value is their own readiness (0 is empty, see
+            ``Mailbox.store_sentinel_peer``). They sit at the start of the
+            scratch in a layout that depends only on ``sentinels`` and
+            ``sentinel_rows``, so every plan of a model that declares the
+            same ones places them at the same offsets: no other plan's
+            region aliases them, and the words stay empty between launches.
+            Each holds two copies that alternate by launch, as a peer region.
+            Empty for a plan without them.
+        sentinel_rows: The rows each sentinel region holds (the model's
+            largest launch); at least ``rows`` when ``sentinels`` is set.
     """
 
     grid: int
@@ -140,21 +151,38 @@ class Plan:
     poll_check: int = DEFAULT_POLL_CHECK
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT
     dims: Any = None
+    sentinels: tuple[tuple[str, int], ...] = ()
+    sentinel_rows: int = 0
     # __post_init__ derives these fields: the pairs of one row of every
     # region, and the pair offset of each region in row 0.
     row_pairs: int = field(init=False)
     _offsets: dict = field(init=False, compare=False, hash=False, repr=False)
+    # Pairs before row 0 of the regions (the sentinel area), and the word
+    # offset of each sentinel region's copy 0, row 0.
+    sentinel_pairs: int = field(init=False)
+    _sentinel_words: dict = field(init=False, compare=False, hash=False, repr=False)
 
     def __post_init__(self) -> None:
+        # The sentinel area first: two copies of sentinel_rows rows of each
+        # sentinel region, whatever the plan's rows.
+        sentinel_words, words = {}, 0
+        for name, row_words in self.sentinels:
+            if name in sentinel_words:
+                raise ValueError(f"duplicate sentinel region {name!r}")
+            sentinel_words[name] = words
+            words += 2 * self.sentinel_rows * 2 * _aligned(-(-row_words // 2))
+        sentinel_pairs = words // 2
         offsets, offset = {}, 0
         for name, pairs in self.regions:
-            if name in offsets:
+            if name in offsets or name in sentinel_words:
                 raise ValueError(f"duplicate mailbox region {name!r}")
-            offsets[name] = offset
+            offsets[name] = sentinel_pairs + offset
             copies = 2 if name in self.peers else 1
             offset += copies * _aligned(pairs)
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "row_pairs", offset)
+        object.__setattr__(self, "_sentinel_words", sentinel_words)
+        object.__setattr__(self, "sentinel_pairs", sentinel_pairs)
         self._check()
 
     def _check(self) -> None:
@@ -164,6 +192,10 @@ class Plan:
             raise ValueError("poll_timeout_shift must be between 0 and 56 (int64 ns)")
         if self.rows < 1:
             raise ValueError("a plan serves one row at least")
+        if self.sentinels and not self.rows <= self.sentinel_rows:
+            raise ValueError("sentinel_rows must cover the plan's rows")
+        if self.sentinels and self.world == 1:
+            raise ValueError("sentinel regions need a plan of more than one rank")
         if self.chain < 1 or self.rows % self.chain:
             raise ValueError(
                 f"{self.rows} rows are not requests of {self.chain} tokens"
@@ -190,7 +222,7 @@ class Plan:
                     f"{stage.base} do not fit a grid of {self.grid}"
                 )
             for region in stage.reads + stage.writes:
-                if region not in self._offsets:
+                if region not in self._offsets and region not in self._sentinel_words:
                     raise ValueError(f"stage {stage.name!r}: unknown region {region!r}")
             # The deadlock-freedom rule: inputs come from earlier stages.
             late = [r for r in stage.reads if r not in written]
@@ -266,10 +298,26 @@ class Plan:
             raise ValueError(f"{region} is not a peer region")
         return _aligned(dict(self.regions)[region])
 
+    def is_sentinel(self, region: str) -> bool:
+        """Whether ``region`` is a sentinel region (``sentinels``)."""
+        return region in self._sentinel_words
+
+    def sentinel_word(self, region: str) -> int:
+        """Word offset of copy 0, row 0 of sentinel region ``region``."""
+        return self._sentinel_words[region]
+
+    def sentinel_row_words(self, region: str) -> int:
+        """Words between two rows of sentinel region ``region``."""
+        return 2 * _aligned(-(-dict(self.sentinels)[region] // 2))
+
+    def sentinel_copy_words(self, region: str) -> int:
+        """Words between the two copies of sentinel region ``region``."""
+        return self.sentinel_rows * self.sentinel_row_words(region)
+
     @property
     def scratch_pairs(self) -> int:
         """Pairs of the scratch buffer this plan needs."""
-        return self.rows * self.row_pairs
+        return self.sentinel_pairs + self.rows * self.row_pairs
 
     @property
     def key(self) -> PlanKey:
@@ -287,6 +335,9 @@ class Plan:
             "poll_check": self.poll_check,
             "poll_timeout_shift": self.poll_timeout_shift,
         }
+        if self.sentinels:
+            fields["sentinels"] = self.sentinels
+            fields["sentinel_rows"] = self.sentinel_rows
         if self.dims is not None:
             fields["dims"] = asdict(self.dims)
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)

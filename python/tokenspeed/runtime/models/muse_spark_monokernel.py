@@ -340,11 +340,18 @@ class CompiledLaunches:
         self._done: set[tuple[int, int, int, bool, bool]] = set()
 
     def first(
-        self, index: int, rows: int, chain: int, whole_rows: bool, tap: bool
+        self,
+        index: int,
+        rows: int,
+        chain: int,
+        whole_rows: bool,
+        tap: bool,
+        tree: bool = False,
     ) -> bool:
         """Whether this is the first launch of its binary, which the caller
-        then compiles on every rank. Records it as compiled."""
-        key = (index, rows, chain, whole_rows, tap)
+        then compiles on every rank. Records it as compiled. ``tree``: a
+        tree verify's launch (its own binary)."""
+        key = (index, rows, chain, whole_rows, tap) + ((True,) if tree else ())
         if key in self._done:
             return False
         self._done.add(key)
@@ -420,6 +427,19 @@ def hands_whole_rows(
     whole rows entering it, which it does unless the launches store the
     taps (``store_taps``)."""
     return index + 1 not in served or (index + 1 in tapped and not store_taps)
+
+
+def tree_verify_mask(tree, chain: int, rows: int) -> torch.Tensor | None:
+    """The ancestor-or-self masks (int64 ``[rows]``) of a step's verify rows
+    when the attention leaf verifies a token tree (``tree``: its bound
+    ``TreeVerifyInputs``, e.g. a DFlash2 lattice tree under
+    ``TOKENSPEED_DFLASH_TREE=1``) and the launch's requests are its ``chain``
+    nodes each; None for chained rows. The executor's ``TreeSpec.load_step``
+    refreshes the masks and turns the rows' positions into ``vc + depth``
+    before the forward."""
+    if tree is None or chain < 2 or chain != tree.num_nodes:
+        return None
+    return tree.mask[:rows]
 
 
 def row_lengths(
@@ -626,6 +646,15 @@ class MuseSparkMonokernelState(MonokernelState):
             self.seq_lens[group_id] = lengths
         return lengths
 
+    def tree_row_lengths(self, positions: torch.Tensor, rows: int) -> torch.Tensor:
+        """A tree verify's row lengths: each row's position (``vc + depth``)
+        plus one, int32, once a step."""
+        lengths = self.seq_lens.get("tree")
+        if lengths is None:
+            lengths = (positions[:rows] + 1).to(torch.int32)
+            self.seq_lens["tree"] = lengths
+        return lengths
+
     def write_stuck_sidecar(self) -> None:
         """Describe the launches next to a file-backed stuck-poll record (its
         ``.json``), for decoding the file after the process died."""
@@ -685,7 +714,14 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
         if self.fused is None or not takes_monokernels(rows, ctx, self.fused.max_rows):
             return None
-        return rows // ctx.bs
+        chain = rows // ctx.bs
+        if "tree_mask" not in self.fused.features:
+            # A kernel without the tree's ancestor masks would verify a tree's
+            # rows as a chain: the regular code serves them.
+            leaf = ctx.attn_backend.leaves[self.self_attn.attn.group_id]
+            if tree_verify_mask(getattr(leaf, "tree_verify", None), chain, rows) is not None:
+                return None
+        return chain
 
     def _decode(
         self,
@@ -749,6 +785,14 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         whole_rows = whole_residual or hands_whole_rows(
             index, served, state.tapped, state.store_taps
         )
+        tree_mask = tree_verify_mask(getattr(leaf, "tree_verify", None), chain, rows)
+        if tree_mask is None:
+            seq_len = state.row_lengths(
+                group_id, leaf.forward_decode_metadata.seq_lens, requests, chain
+            )
+        else:
+            # A tree's row t sits at vc + depth(t), not vc + t.
+            seq_len = state.tree_row_lengths(positions, rows)
         h_out = h.new_empty(rows, HIDDEN if whole_rows else owned)
         a_out = attention_input.new_empty(rows, HIDDEN)
         operands = dict(
@@ -756,9 +800,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             a=attention_input[:rows],
             h_out=h_out,
             a_out=a_out,
-            seq_len=state.row_lengths(
-                group_id, leaf.forward_decode_metadata.seq_lens, requests, chain
-            ),
+            seq_len=seq_len,
             slot=slot[:rows],
             page_table=view.page_table[:requests],
             k_cache=k_cache.view(-1, attn.num_kv_heads, HEAD_DIM),
@@ -777,6 +819,8 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             proj_in=None,
             proj_out=None,
         )
+        if tree_mask is not None:
+            operands["tree_mask"] = tree_mask
         if "projection_hand_off" in state.features:
             operands["proj_in"], operands["proj_out"] = projection_hand_off(
                 index, rows, served, state.proj
@@ -797,12 +841,19 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         # decodes or one 2-token verify): each variant compiles on every rank
         # first.
         tap = operands["tap"] is not None
-        if state.compiled.first(index, rows, chain, whole_rows, tap):
+        if state.compiled.first(
+            index, rows, chain, whole_rows, tap, tree_mask is not None
+        ):
             # A launch traps when its peers' values do not come within about
             # a minute, and a first launch compiles for longer on some ranks
             # than on others: every rank compiles, then the ranks meet.
             muse_spark_layer_decode(fused, compile_only=True, **operands)
             dist.barrier(group=state.cpu_group)
+            if tree_mask is not None and fused.weights.rank == 0:
+                logger.info(
+                    f"Muse Spark monokernel tree verify: layer {index}, {rows} "
+                    f"rows of {chain}-node trees (ancestor masks)"
+                )
             if (rows, chain) not in state.launches:
                 state.launches.add((rows, chain))
                 state.write_stuck_sidecar()
@@ -846,10 +897,11 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
     if unserved:
         raise ValueError(unserved_error(name, unserved))
     reserve_monokernel_heap(model)
-    served = sum(layer.fused is not None for layer in layers)
+    served = [layer.fused for layer in layers if layer.fused is not None]
     logger.info(
-        f"Decode monokernel: {served} of {len(layers)} {name} layers (the first "
-        "and the last keep the regular code)"
+        f"Decode monokernel: {len(served)} of {len(layers)} {name} layers (the "
+        "first and the last keep the regular code), launches of up to "
+        f"{min((f.max_rows for f in served), default=0)} rows"
     )
 
 

@@ -142,6 +142,26 @@ caches. The tag still guards reuse: a word is read only after this launch's
 flag. The choice is a stage's: plain words halve the bytes a consumer
 reads, and the producer waits for its stores to land before the flag.
 
+**Short critical hops may carry sentinel words.** A sentinel word is a
+plain 32-bit value that is its own readiness: 0 means empty, and a producer
+stores a value of 0 as 0x80000000 (-0.0), which reads as the same number.
+The consumer polls the words until none is 0, then stores 0 back. No tag
+guards these words, so three rules replace it. The words sit in a sentinel
+area at the start of the scratch whose layout depends only on the model's
+sentinel regions and its largest row count, never on a plan's rows or
+stages; so no region of another plan aliases them. Each region has two
+copies that alternate by launch parity, as a peer region does, so the
+emptying store of one launch lands before the producers of the launch two
+later write that copy. Each word has exactly one consumer thread in a
+launch. The area starts empty because the scratch is zero-initialized, and
+it shares the Iris heap's lifecycle, as the heap's Lamport mailboxes do.
+A sentinel hop saves the flag's round trip and the tag compare; use it
+where a few KiB cross on the critical path, and tagged pairs elsewhere. Every word has exactly one producer thread and, in a poll, one loading
+thread: a store or load that another wave repeats is not ordered with the
+empty, so a late repeat leaves a stale word, or a poll passes on one copy
+while the value used comes from another. Stores and polls check at
+compile time that their index layouts replicate no element.
+
 **A step starts and ends in the model.** One step is one forward. The model
 calls `start_step()` on its monokernel state before its layers and
 `finish_step()` after them. The values that cross layers within a step live in

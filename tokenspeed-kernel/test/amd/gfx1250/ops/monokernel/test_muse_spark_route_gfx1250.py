@@ -51,6 +51,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
     attn_tail,
     dims,
+    layer,
     moe_route,
 )
 
@@ -116,8 +117,30 @@ def _inputs(seed: int, rows: int, present):
     return (b, h, alpha, beta), hp, pre_gain, w, bias
 
 
-def _worker(me: int, port: int, rows: int, present) -> None:
-    """Three routing launches against the reference, one process a rank."""
+def _plan(rows: int) -> Plan:
+    return Plan(
+        grid=256,
+        stages=moe_route.stages({"router": 0, "topk": 128}, rows),
+        regions=(
+            ("red", WORLD * HIDDEN // 2),
+            ("ss1", attn_tail.tail_tasks(rows) * SUMS),
+        )
+        + moe_route.regions(),
+        rows=rows,
+        chain=rows,
+        external=("red", "ss1"),
+        world=WORLD,
+        peers=moe_route.PEERS,
+        sentinels=moe_route.sentinels(),
+        sentinel_rows=layer.MAX_ROWS,
+    )
+
+
+def _worker(me: int, port: int, row_counts: tuple[int, ...], present) -> None:
+    """Routing launches against the reference, one process a rank: three
+    launches a row count of ``row_counts``, in turn, on one scratch. Every
+    launch must leave the sentinel area empty (all words 0) for the next,
+    whatever its row count."""
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -130,25 +153,16 @@ def _worker(me: int, port: int, rows: int, present) -> None:
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plan = Plan(
-            grid=256,
-            stages=moe_route.stages({"router": 0, "topk": 128}, rows),
-            regions=(
-                ("red", WORLD * HIDDEN // 2),
-                ("ss1", attn_tail.tail_tasks(rows) * SUMS),
-            )
-            + moe_route.regions(),
-            rows=rows,
-            chain=rows,
-            external=("red", "ss1"),
-            world=WORLD,
-            peers=moe_route.PEERS,
+        plans = {rows: _plan(rows) for rows in row_counts}
+        scratch = ctx.zeros(
+            (max(p.scratch_pairs for p in plans.values()),), dtype=torch.int64
         )
-        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         rank, model, bases = me, ALL, group.bases
         group.finish_prepare()
         own = slice(rank * OWNED, (rank + 1) * OWNED)
-        for k, seed in enumerate((1, 2, 3)):
+        launches = [(rows, seed) for seed in (1, 2, 3) for rows in row_counts]
+        for k, (rows, seed) in enumerate(launches):
+            plan = plans[rows]
             step = 4 + k
             (b, h, alpha, beta), hp, pre_gain, w, bias = _inputs(seed, rows, model)
             tag = launch_tag(step, 0)
@@ -220,17 +234,24 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                     atol=1e-6,
                 )
             dist.barrier()
+            # Every launch empties the sentinel words it polled, so the area
+            # is all zero between launches (another plan's launch would
+            # otherwise read a stale word as ready).
+            assert not scratch[: plan.sentinel_pairs].any().item()
+            # Before the next launch: its stores reach the other ranks'
+            # sentinel area, which their asserts above still read.
+            dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-def _spawn(rows: int, present) -> None:
+def _spawn(row_counts: tuple[int, ...], present) -> None:
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     mp.spawn(
         _worker,
-        args=(port, rows, present),
+        args=(port, row_counts, present),
         nprocs=WORLD,
         join=True,
     )
@@ -240,4 +261,13 @@ def _spawn(rows: int, present) -> None:
 def test_routing_sums_the_ranks_partial_logits_and_picks_the_top_8(rows: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    _spawn(rows, None)
+    _spawn((rows,), None)
+
+
+def test_routing_launches_of_any_row_count_share_one_scratch():
+    """Launches of 16, 3, 8 and 1 rows in turn on one scratch: the sentinel
+    logits sit where no other plan's region does, and each launch leaves
+    them empty."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    _spawn((16, 3, 8, 1), None)

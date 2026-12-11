@@ -53,10 +53,11 @@ def _compact_rows_kernel(
     N_PAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Program (0, req) packs request req's accepted hidden rows to the front of
-    its window; program (1, req) shifts its positions back to vc + i."""
+    """Program (0, req) shifts request req's positions back to vc + i;
+    program (1 + c, req) packs column block c of its accepted hidden rows to
+    the front of its window (column blocks move in parallel)."""
     req = tl.program_id(1)
-    if tl.program_id(0) == 1:
+    if tl.program_id(0) == 0:
         # Row i now holds the path node at depth i: back from vc + depth to vc + i.
         nodes = tl.arange(0, N_PAD)
         ok = nodes < N
@@ -66,17 +67,15 @@ def _compact_rows_kernel(
             positions_ptr + req * N + nodes, pos + (nodes - depth).to(tl.int64), mask=ok
         )
     else:
-        offs = tl.arange(0, BLOCK)
+        cols = (tl.program_id(0) - 1) * BLOCK + tl.arange(0, BLOCK)
         # The path is increasing, so row d never overwrites a later row's source.
         for d in range(N):
             src = tl.load(path_ptr + req * N + d)
             if (src >= 0) & (src != d):
                 src_row = hidden_ptr + (req * N + src).to(tl.int64) * stride_hidden
                 dst_row = hidden_ptr + (req * N + d).to(tl.int64) * stride_hidden
-                for start in range(0, HIDDEN, BLOCK):
-                    cols = start + offs
-                    row = tl.load(src_row + cols, mask=cols < HIDDEN)
-                    tl.store(dst_row + cols, row, mask=cols < HIDDEN)
+                row = tl.load(src_row + cols, mask=cols < HIDDEN)
+                tl.store(dst_row + cols, row, mask=cols < HIDDEN)
 
 
 @dataclass(frozen=True)
@@ -158,7 +157,7 @@ class TreeSpec:
         bs, n = path.shape
         if bs == 0:
             return
-        _compact_rows_kernel[(2, bs)](
+        _compact_rows_kernel[(1 + triton.cdiv(hidden.shape[1], 1024), bs)](
             path,
             hidden,
             hidden.stride(0),

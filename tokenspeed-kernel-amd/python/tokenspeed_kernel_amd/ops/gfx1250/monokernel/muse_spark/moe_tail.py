@@ -321,11 +321,26 @@ def unr_stage(
     q = gl.arange(0, SUMS, gl.BlockedLayout([1], [32], [nw], [0]))
     sums = gl.where(q == 0, s_y, gl.where(q == 1, s_by, gl.where(q == 2, s_x, s_ah)))
     mb.stamp(STAGE, trace.COMPUTED)
-    hc = RANK * OWNED + c  # hidden column
+    # The puts go out as [rank, word]: each wave stores whole 128 B lines
+    # of one rank's copy (a lane a pair), so no wave stores to several
+    # ranks in turn and no store fills part of a line. In the pair layout
+    # every wave holds every value, so one wave would issue them all.
+    WORDS: gl.constexpr = GEMV_ROWS // 2
+    gl.static_assert(nw % WORLD == 0)
+    ul: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [WORLD, nw // WORLD], [1, 0])
+    dst = gl.arange(0, WORLD, gl.SliceLayout(1, ul))[:, None]
+    hc0 = RANK * OWNED + blk * GEMV_ROWS  # the block's first hidden column
+    w = gl.arange(0, WORDS, gl.SliceLayout(0, ul))[None, :]
+    pw = gl.convert_layout(p_word, gl.SliceLayout(0, ul))[None, :] + gl.zeros_like(dst)
+    mb.put_peers("ffn", dst, hc0 // 2 + w + gl.zeros_like(dst), pw)
+    # alpha h' in column order: a pair's low value, then its high one.
+    ah = gl.reshape(gl.join(ah_lo, ah_hi), [GEMV_ROWS])
+    v = gl.arange(0, GEMV_ROWS, gl.SliceLayout(0, ul))[None, :]
+    ahw = gl.convert_layout(ah.to(gl.int32, bitcast=True), gl.SliceLayout(0, ul))
+    mb.put_peers(
+        "ffn", dst, AH_AT + hc0 + v + gl.zeros_like(dst), ahw[None, :] + gl.zeros_like(dst)
+    )
     for p in gl.static_range(WORLD):
-        mb.put_peer("ffn", p, hc // 2, p_word)
-        mb.put_peer("ffn", p, AH_AT + hc, ah_lo.to(gl.int32, bitcast=True))
-        mb.put_peer("ffn", p, AH_AT + hc + 1, ah_hi.to(gl.int32, bitcast=True))
         mb.put_peer(
             "ffn",
             p,

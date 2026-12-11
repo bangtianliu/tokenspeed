@@ -129,10 +129,10 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         length = 3000
         sh = layer_test._shared(0, length, rows)
         prepared = prepare_muse_spark_layer(
-            tensors=_regular_tensors(me, full, sh, dev), max_rows=8
+            tensors=_regular_tensors(me, full, sh, dev), max_rows=max(rows, 8)
         )
         assert prepared.features == frozenset(
-            {"whole_rows", "whole_residual", "projection_hand_off"}
+            {"whole_rows", "whole_residual", "projection_hand_off", "tree_mask"}
         )
         assert prepared.proj_words == PROJ_WORDS
         scratch = ctx.zeros((prepared.scratch_pairs,), dtype=torch.int64)
@@ -208,7 +208,12 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
             **operands, h_out=h_direct, a_out=a_direct
         )
         plan = layer.layer_plan(
-            full=full, rows=rows, chain=chain, proj_in=False, proj_out=False
+            full=full,
+            rows=rows,
+            chain=chain,
+            proj_in=False,
+            proj_out=False,
+            next_full=False,
         )
         layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
             scratch, step, 1, group.bases, attn_ops, table_stride, moe_ops,
@@ -238,13 +243,23 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
 
 @pytest.mark.parametrize(
     "full, rows, chain",
-    [(False, 1, 1), (True, 1, 1), (False, 8, 8), (True, 8, 8), (True, 8, 4)],
+    [
+        (False, 1, 1),
+        (True, 1, 1),
+        (False, 8, 8),
+        (True, 8, 8),
+        (True, 8, 4),
+        (False, 16, 8),
+        (True, 16, 8),
+    ],
     ids=[
         "sliding-decode",
         "full-decode",
         "sliding-verify",
         "full-verify",
         "full-two-verifies",
+        "sliding-two-8-row-verifies",
+        "full-two-8-row-verifies",
     ],
 )
 def test_a_prepared_layer_launches_as_the_kernel_does(full, rows, chain):
@@ -303,10 +318,12 @@ def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand, refused
         )
 
 
-def test_the_layer_serves_one_requests_verify_and_no_more():
-    """The gfx1250 kernel's 16-row builds spill registers, and a spilling
-    monokernel miscompiles: it serves launches of up to 8 rows, and a
-    16-row layer finds no kernel (that step keeps the regular path)."""
+def test_the_layer_serves_two_requests_verifies_and_no_more():
+    """The gfx1250 kernel serves launches of up to 16 rows (two requests'
+    8-row verifies, concurrency 2); a layer of more rows finds no kernel
+    (that step keeps the regular path)."""
     assert muse_spark_layer_rows_supported(8)
-    assert not muse_spark_layer_rows_supported(16)
-    assert prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=16) is None
+    assert muse_spark_layer_rows_supported(16)
+    assert not muse_spark_layer_rows_supported(17)
+    assert prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=16)
+    assert prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=17) is None

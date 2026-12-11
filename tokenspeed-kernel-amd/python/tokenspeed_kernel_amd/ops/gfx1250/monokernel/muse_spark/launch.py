@@ -47,19 +47,31 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.weights import (
 
 MAX_ROWS = layer.MAX_ROWS
 # int32 words of a token row of a projection hand-off buffer (proj_in /
-# proj_out): FP32 partial sums of 8 K parts of the 2560 q | k | v rows.
+# proj_out): FP32 partial sums of 8 K parts of the 2560 q | k | v rows, then
+# (before a full-attention layer) gnext's sums of the gate tasks' first halves.
 PROJ_WORDS = int(qkvg.PROJ_WORDS)
 
 
 @functools.lru_cache(maxsize=None)
 def layer_plan(
-    full: bool, rows: int, chain: int, proj_in: bool, proj_out: bool
+    full: bool,
+    rows: int,
+    chain: int,
+    proj_in: bool,
+    proj_out: bool,
+    next_full: bool,
 ) -> Plan:
     """The plan of one launch: one per (kind of layer, rows, chain, whether
     it reads the previous launch's projection, whether it ends with the next
-    layer's), a compile-time argument of the kernel."""
+    layer's, whether that next layer is a full-attention one), a
+    compile-time argument of the kernel."""
     return layer.layer_plan(
-        full=full, rows=rows, chain=chain, proj_in=proj_in, proj_out=proj_out
+        full=full,
+        rows=rows,
+        chain=chain,
+        proj_in=proj_in,
+        proj_out=proj_out,
+        next_full=proj_out and next_full,
     )
 
 
@@ -77,7 +89,7 @@ def scratch_pairs(full: bool, max_rows: int) -> int:
     chain, and every plan lays the regions out alike (sized for the full
     layer's splits), so one scratch serves both kinds of layer."""
     return max(
-        layer_plan(full, rows, rows, i, o).scratch_pairs
+        layer_plan(full, rows, rows, i, o, o).scratch_pairs
         for rows in range(1, max_rows + 1)
         for i, o in hand_offs(rows)
     )
@@ -148,6 +160,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
     v_cache: torch.Tensor,
     cos_sin: torch.Tensor | None,
     compile_only: bool,
+    tree_mask: torch.Tensor | None = None,
 ) -> None:
     """One step of one rank's layer for the rows of whole requests (a decode
     row each, or a speculative verify's ``chain`` consecutive tokens), on
@@ -190,6 +203,12 @@ def launch_gluon_muse_spark_layer_gfx1250(
         cos_sin: FP32 ``[positions, 64]`` rotary table (cos, then sin) for
             a sliding layer; None for a full-attention (NoPE) layer, which
             does not read it.
+        tree_mask: None, or (a speculative verify of ``chain`` rows a
+            request, at most 16) int64 ``[rows]``: each row's
+            ancestor-or-self bitmask over its request's rows, the root first
+            (a DFlash2 tree verify). ``seq_len`` then holds each row's
+            position plus one (its depth past the root's), and ``slot`` its
+            verify-window slot. None compiles the chain's code.
         compile_only: Only compile the launch, without running it: the caller
             compiles on every rank, synchronizes them, then launches (a
             launch polls its peers for about a minute before it traps).
@@ -245,6 +264,12 @@ def launch_gluon_muse_spark_layer_gfx1250(
             f"{mailbox.STUCK_WORDS}], got {stuck_rec.dtype} "
             f"{tuple(stuck_rec.shape)}"
         )
+    if tree_mask is not None:
+        _check("tree_mask", tree_mask, (rows,), (torch.int64,))
+        if chain < 2 or chain > 16:
+            raise ValueError(
+                f"tree_mask: a tree verify of 2 to 16 rows a request, got {chain}"
+            )
     for name, t in (("proj_in", proj_in), ("proj_out", proj_out)):
         if t is not None and (
             rows == 1
@@ -266,7 +291,12 @@ def launch_gluon_muse_spark_layer_gfx1250(
     ):
         raise ValueError("proj_in and proj_out: two buffers (the launch reads one)")
     plan = layer_plan(
-        weights.full, rows, chain, proj_in is not None, proj_out is not None
+        weights.full,
+        rows,
+        chain,
+        proj_in is not None,
+        proj_out is not None,
+        warm_next is not None and warm_next.full,
     )
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(
@@ -305,18 +335,21 @@ def launch_gluon_muse_spark_layer_gfx1250(
         not weights.full,
         stuck_rec,
     )
+    # A tree verify compiles its own binary; a chain's takes no mask operand.
+    extra = {} if tree_mask is None else {"tree_mask": tree_mask}
     if compile_only:
         kernel = layer.gluon_muse_spark_layer_gfx1250.warmup(
             *args,
             grid=(plan.grid,),
             num_warps=dims.NUM_WARPS,
+            **extra,
             **extern_compile_options(),
         )
         check_no_spills(kernel.asm["amdgcn"])
         check_asm_registers(kernel.asm["amdgcn"])
         return
     layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
-        *args, num_warps=dims.NUM_WARPS, **extern_compile_options()
+        *args, num_warps=dims.NUM_WARPS, **extra, **extern_compile_options()
     )
 
 

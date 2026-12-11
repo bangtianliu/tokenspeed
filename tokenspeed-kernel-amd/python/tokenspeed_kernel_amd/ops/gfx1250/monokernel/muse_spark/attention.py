@@ -40,16 +40,29 @@ token at position ``L0 + t``.
   K and V tiles come through a ring of ``NBUF`` pages, so two pages load
   while one is computed, and the first two load before the projection's
   poll. The keys and values widen to BF16 (exactly, from FP8) for BF16
-  WMMAs with an online base-2 softmax. The last split also takes the
-  launch's tokens, as one more page. A task publishes FP32 ``acc / l`` and
-  the LSE of its 8 q heads of each row (an empty split ``-inf``) as plain
-  words, then one flag.
+  WMMAs. The cached keys take a base-2 softmax of fixed reference 0 (no
+  running maximum: the norms bound a score, see attn_stage), with no masks
+  on a page every row sees in full. The last split also takes the
+  launch's tokens, as one more page, continuing it as an online softmax.
+  A task publishes FP32 ``acc / l`` and the LSE of its 8 q heads of each
+  row (an empty split ``-inf``) as plain words, then one flag.
 * merge, 32 tasks a row, one per q head: after the splits' flags, the LSE
   merge, BF16, then the gated head norm ``bf16(v rsqrt(mean(v^2) + eps)
   sigmoid(gate))``, put in ``z`` for the output projection.
 
 The projection is the qkvg stage's four FP32 K-quarter partial sums: a
 value is their sum in quarter order, rounded to BF16.
+
+Tree verify (``tree_mask``, DFlash2 lattice trees): a request's rows are the
+nodes of a token tree, root first, rather than a chain. Row ``t`` is at
+position ``seq_len[t] - 1 = L0 + depth(t)`` (head_stage already writes its k
+there), and ``tree_mask[t]`` (int64) has bit ``u`` set when row ``u`` is
+``t`` or one of its ancestors. attn then rotates q and the launch's k by the
+row's depth, starts a sliding window at ``L0 + depth(t) - WINDOW + 1``, and
+lets row ``t`` see launch token ``u`` iff bit ``u`` is set. The cached keys
+before ``L0`` are every row's prefix, as for a chain. Without ``tree_mask``
+the stage compiles to the chain code; a chain-shaped mask gives the chain's
+values bit for bit.
 """
 
 from __future__ import annotations
@@ -81,7 +94,9 @@ HEAD = HEAD_DIM
 GROUP = gl.constexpr(Q_HEADS // KV_HEADS)  # q heads a KV head: 8
 PAGE = gl.constexpr(64)  # tokens a KV page, and the keys of a step
 KV_STRIDE = KV  # cache elements a slot: its 4 KV heads
-NBUF = gl.constexpr(3)  # pages in LDS: two load while one is computed
+NBUF = gl.constexpr(3)
+# Fewest pages per split for the two-group one-pass loop (attention_stage).
+BATCH_MIN_PAGES = gl.constexpr(8)  # pages in LDS: two load while one is computed
 WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own included
 EPS = gl.constexpr(1e-5)
 Q_GAIN = gl.constexpr(5.473006248474121)  # qk_scale_factor as an FP32 norm gain
@@ -134,6 +149,56 @@ def stages(
     )
 
 
+# Weight-streaming stages that a plan may place before attention on some of
+# its CTAs (which ones is read from the plan: _late_splits). Those CTAs start
+# their attention tasks later by the stage's time, and the merge waits for
+# the last split.
+LATE_STAGES = ("gate", "gatec")
+# Pages a split on such a CTA takes fewer than the others: the start delay
+# over a page's time, both measured. Delay: per-CTA traces of a TP4 131k
+# full layer (hand-off launch, gate on CTAs 192 .. 255) put those CTAs'
+# attention starts 6.5-9 us after the others' (gate ~7.5 us at 16 rows,
+# gatec ~6.5 us at 8). Page time: ~0.41 us in one pass (8 rows), ~0.58 us in
+# two (16), FP8 cache, from 65k -> 131k single-GPU timings of this loop.
+# Re-measure both when the gate's placement or size, or this loop, changes;
+# too few pages shed leaves the late splits last, too many the early ones.
+LATE_PAGES_ONE_PASS = gl.constexpr(16)
+LATE_PAGES_TWO_PASSES = gl.constexpr(13)
+
+
+@gluon.constexpr_function
+def _split_of_py(u, splits):
+    """Split of a request's attention task ``u``: the tasks take blocks of
+    ``splits // KV_HEADS`` consecutive splits of one head, the heads in
+    turn, so each quarter of the tasks (of the CTAs) holds a quarter of
+    every head's splits."""
+    b = splits // int(KV_HEADS)
+    return u // (b * int(KV_HEADS)) * b + u % b
+
+
+@gluon.constexpr_function
+def _late_splits(plan, SPLITS):
+    """How many of a request's last splits run on CTAs that first run a
+    ``LATE_STAGES`` stage (task ``u`` of a request runs split
+    ``_split_of(u)``); 0 when the attention tasks take more than one round
+    of the grid."""
+    p = plan.plan
+    names = [st.name for st in p.stages]
+    attn = p.stages[names.index("attn")]
+    if attn.tasks > p.grid:
+        return 0
+    late = set()
+    for st in p.stages[: names.index("attn")]:
+        if st.name in LATE_STAGES:
+            late.update((st.base + t) % p.grid for t in range(st.tasks))
+    kv = int(KV_HEADS)
+    first = int(SPLITS)
+    for t in range(attn.tasks):
+        if (attn.base + t) % p.grid in late:
+            first = min(first, _split_of_py(t % (kv * int(SPLITS)), int(SPLITS)))
+    return int(SPLITS) - first
+
+
 @gluon.constexpr_function
 def _log2(n):
     n = int(n)
@@ -180,6 +245,37 @@ def _pair_layout(rank, nw, parts):
     if rank == 2:
         return gl.BlockedLayout([1, 2 * parts], [32, 1], [nw, 1], [1, 0])
     return gl.BlockedLayout([1, 1, 2 * parts], [1, 32, 1], [nw, 1, 1], [2, 1, 0])
+
+
+@gluon.constexpr_function
+def _tree(mask):
+    """Whether ``mask`` is a tree verify's ancestor-mask tensor, not the
+    chain's ``None`` (plain or constexpr)."""
+    return not (mask is None or (isinstance(mask, gl.constexpr) and mask.value is None))
+
+
+@gluon.jit
+def _depth(seq_len, base, tok, L0, TREE: gl.constexpr):
+    """Token offsets past ``L0`` of the request rows ``tok`` (rows from
+    ``base``): the rows themselves for a chain, their depths for a tree
+    (``seq_len`` of a tree row is its position plus one)."""
+    if TREE:
+        return gl.load(seq_len + base + tok) - 1 - L0
+    else:
+        return tok
+
+
+@gluon.jit
+def _sees(tree_mask, base, qi_tok, kj, TREE: gl.constexpr):
+    """Which of the launch's tokens ``kj`` the WMMA rows of tokens ``qi_tok``
+    attend: ``u <= t`` for a chain; for a tree, the tokens of the row's
+    ancestor-or-self mask (int64; a request has at most 16 rows, so the low
+    32 bits hold it, and tokens past 31 are past C, masked by the caller)."""
+    if TREE:
+        anc = gl.load(tree_mask + base + qi_tok).to(gl.int32)
+        return ((anc[:, None] >> gl.minimum(kj, 31)[None, :]) & 1) != 0
+    else:
+        return kj[None, :] <= qi_tok[:, None]
 
 
 @gluon.jit
@@ -373,6 +469,51 @@ def _softmax_step(q, keys, values, valid, m, l, acc):
 
 
 @gluon.jit
+def _half_step(
+    q, keys, values, valid, lp, acc, qk_mma: gl.constexpr, MASK: gl.constexpr
+):
+    """:func:`_fixed_step` over half a page (``keys [64, 32]``, ``values
+    [32, 64]``), in a ``qk_mma`` whose waves hold all of their rows' keys,
+    so the weights reach p.v's operand inside the wave."""
+    pv_mma: gl.constexpr = acc.type.layout
+    scores = cdna5.wmma(
+        q, keys, gl.zeros([q.shape[0], keys.shape[1]], gl.float32, qk_mma)
+    )
+    p = gl.exp2(scores * QK_SCALE)
+    if MASK:
+        p = gl.where(valid, p, 0.0)
+    if len(lp.shape) == 2:
+        lp = lp + p
+    else:
+        lp = lp + gl.sum(p, axis=1)
+    p_op: gl.constexpr = gl.DotOperandLayout(0, pv_mma, 8)
+    acc = cdna5.wmma(gl.convert_layout(p.to(gl.bfloat16), p_op), values, acc)
+    return lp, acc
+
+
+@gluon.jit
+def _fixed_step(
+    q, keys, values, valid, lp, acc, qk_mma: gl.constexpr, MASK: gl.constexpr
+):
+    """One page of the fixed-reference softmax of ``attn_stage``:
+    weights ``exp2(scores)`` (0 where not ``valid``, with ``MASK``; else
+    every key is valid), their sum kept per element in ``lp`` (a
+    ``[QP, PAGE]`` tile in ``qk_mma``) or per row (``[QP]``)."""
+    pv_mma: gl.constexpr = acc.type.layout
+    scores = cdna5.wmma(q, keys, gl.zeros([q.shape[0], PAGE], gl.float32, qk_mma))
+    p = gl.exp2(scores * QK_SCALE)
+    if MASK:
+        p = gl.where(valid, p, 0.0)
+    if len(lp.shape) == 2:
+        lp = lp + p
+    else:
+        lp = lp + gl.sum(p, axis=1)
+    p_op: gl.constexpr = gl.DotOperandLayout(0, pv_mma, 8)
+    acc = cdna5.wmma(gl.convert_layout(p.to(gl.bfloat16), p_op), values, acc)
+    return lp, acc
+
+
+@gluon.jit
 def _q_rows(qb, C: gl.constexpr, layout: gl.constexpr):
     """WMMA rows of q block ``qb`` (16 rows, a (row, head) each) and their
     tokens (rows past the launch's repeat its last)."""
@@ -392,15 +533,70 @@ def _q_index(qb, base, g, qp, eq, C: gl.constexpr):
 
 
 @gluon.jit
-def _store_q(q_smem, got, qb, rope, qp, eq, C: gl.constexpr, ROPE: gl.constexpr):
+def _store_q(
+    q_smem,
+    got,
+    qb,
+    rope,
+    qp,
+    eq,
+    C: gl.constexpr,
+    ROPE: gl.constexpr,
+    seq_len,
+    base,
+    L0,
+    TREE: gl.constexpr,
+):
     """Normed, rotated q block ``qb`` from its polled pairs into ``q_smem``
-    (rows past the launch's q rows zero)."""
+    (rows past the launch's q rows zero). A tree's rows rotate by their
+    depth (:func:`_depth`)."""
     _, q_tok = _q_rows(qb, C, gl.SliceLayout(1, qp.type.layout))
-    q_lo, q_hi = _norm_rope_rows(got, eq, Q_GAIN, rope, q_tok, qp, ROPE)
+    q_pos = _depth(seq_len, base, q_tok, L0, TREE)
+    q_lo, q_hi = _norm_rope_rows(got, eq, Q_GAIN, rope, q_pos, qp, ROPE)
     q = gl.reshape(gl.join(q_lo, q_hi), [16, HEAD])
     rows = qb * 16 + gl.arange(0, 16, gl.SliceLayout(1, q.type.layout))
     q = gl.where(rows[:, None] < C * GROUP, q, 0.0)
     q_smem.slice(qb * 16, 16).store(q.to(gl.bfloat16))
+
+
+
+@gluon.jit
+def _store_pass(mb, acc, l, m, R0: gl.constexpr, base, s, g, C: gl.constexpr):
+    """Publish one pass's WMMA rows ``R0 ..`` (a (row, head) each) of an attn
+    task: FP32 ``acc / l`` to ``part`` and the LSE to ``lse``, as plain
+    words (row r's copy starts at word ``2 row_offset(r)``)."""
+    QP: gl.constexpr = acc.shape[0]
+    pv_mma: gl.constexpr = acc.type.layout
+    nw: gl.constexpr = gl.num_warps()
+    l_acc = gl.convert_layout(l, gl.SliceLayout(1, pv_mma))
+    out = acc / gl.where(l_acc > 0, l_acc, 1.0)[:, None]
+    lse = gl.where(l > 0, m + gl.log2(gl.where(l > 0, l, 1.0)), float("-inf"))
+    # The stores go out from a blocked layout: the WMMA layouts repeat
+    # values over waves.
+    ol: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
+    out = gl.convert_layout(out, ol)
+    r = R0 + gl.arange(0, QP, gl.SliceLayout(1, ol))[:, None]
+    c = gl.arange(0, HEAD, gl.SliceLayout(0, ol))[None, :]
+    part = ((s * KV_HEADS + g) * GROUP + r % GROUP) * HEAD + c
+    mb.store_words(
+        "part",
+        2 * mb.row_offset(base + gl.minimum(r // GROUP, C - 1)) + part,
+        out,
+        # (c >= 0) is always true: it broadcasts the row mask to the tile.
+        mask=(r < C * GROUP) & (c >= 0),
+    )
+    ll: gl.constexpr = gl.BlockedLayout([1], [32], [nw], [0])
+    lse = gl.convert_layout(lse, ll)
+    li = R0 + gl.arange(0, QP, ll)
+    mb.store_words(
+        "lse",
+        2 * mb.row_offset(base + gl.minimum(li // GROUP, C - 1))
+        + s * Q_HEADS
+        + g * GROUP
+        + li % GROUP,
+        lse,
+        mask=li < C * GROUP,
+    )
 
 
 @gluon.jit
@@ -419,6 +615,7 @@ def attn_stage(
     SPLITS: gl.constexpr,
     LAYER_WINDOW: gl.constexpr,
     STAGE: gl.constexpr,
+    tree_mask=None,
 ):
     """Attn task ``task`` = (request ``task // (4 SPLITS)``, KV head, split)
     of every row of the request.
@@ -431,22 +628,40 @@ def attn_stage(
         cos_sin, ROPE, proj_in, PROJ: As head_stage takes them.
         LAYER_WINDOW: Attended positions of a sliding layer (``WINDOW``), 0 on
             a full layer.
+        tree_mask: None (the request's rows are a chain), or int64
+            ``[rows]``: each row's ancestor-or-self bitmask over its
+            request's rows (a tree verify; ``seq_len`` then holds each row's
+            position plus one, the root's first).
     """
+    TREE: gl.constexpr = _tree(tree_mask)
     C: gl.constexpr = schedule.chain(mb.plan)
     gl.static_assert(C <= 16, "a request's rows are one WMMA tile of 128 rows")
     # One WMMA row per (row, q head): rows past C * GROUP are zero.
     QM: gl.constexpr = max(16, triton.next_power_of_2(C * GROUP))
+    # Past 64 WMMA rows (a request of more than 8 tokens) the softmax runs in
+    # passes of 64 rows over each page: a [128, 64] tile spreads the waves
+    # over rows only, so each wave would hold the whole page's K and V
+    # operands (128 VGPRs), which spilled. A pass of 64 rows is the 8-token
+    # tile, and every pass reuses one load of the page's operands.
+    QP: gl.constexpr = min(QM, 64)
+    PASSES: gl.constexpr = QM // QP
+    gl.static_assert(PASSES <= 2, "at most two passes of 64 rows")
     nw: gl.constexpr = gl.num_warps()
-    qk_mma: gl.constexpr = _mma(QM, PAGE, nw)
-    pv_mma: gl.constexpr = _mma(QM, HEAD, nw)
+    qk_mma: gl.constexpr = _mma(QP, PAGE, nw)
+    pv_mma: gl.constexpr = _mma(QP, HEAD, nw)
     q_op: gl.constexpr = gl.DotOperandLayout(0, qk_mma, 8)
     k_op: gl.constexpr = gl.DotOperandLayout(1, qk_mma, 8)
     v_op: gl.constexpr = gl.DotOperandLayout(1, pv_mma, 8)
     kv_dtype: gl.constexpr = k_cache.dtype.element_ty
     mb.stamp(STAGE, trace.START)
+    # A request's tasks interleave its KV heads in blocks (_split_of_py), so
+    # CTAs that start late (_late_splits) hold the same few splits of every
+    # head rather than all of one head's.
+    BLOCK: gl.constexpr = SPLITS // KV_HEADS
     req = task // (KV_HEADS * SPLITS)
-    g = task % (KV_HEADS * SPLITS) // SPLITS
-    s = task % SPLITS
+    u = task % (KV_HEADS * SPLITS)
+    g = u // BLOCK % KV_HEADS
+    s = u // (BLOCK * KV_HEADS) * BLOCK + u % BLOCK
     base = req * C
     table = table + req.to(gl.int64) * table_stride
 
@@ -459,9 +674,22 @@ def attn_stage(
         first = gl.maximum(L0 - LAYER_WINDOW + 1, 0)
     page_lo = first // PAGE
     page_hi = (L0 + PAGE - 1) // PAGE
-    per = (page_hi - page_lo + SPLITS - 1) // SPLITS
-    p0 = page_lo + s * per
-    p1 = gl.minimum(p0 + per, page_hi)
+    LATE: gl.constexpr = _late_splits(mb.plan, SPLITS) if LAYER_WINDOW == 0 else 0
+    if LATE == 0:
+        per = (page_hi - page_lo + SPLITS - 1) // SPLITS
+        p0 = page_lo + s * per
+        p1 = gl.minimum(p0 + per, page_hi)
+    else:
+        # The last LATE splits start late (a weight stream before them on
+        # their CTAs) and take SHED pages fewer than the others: early
+        # splits E pages each, late ones E - SHED (at least 0), which still
+        # cover every page.
+        SHED: gl.constexpr = LATE_PAGES_TWO_PASSES if PASSES == 2 else LATE_PAGES_ONE_PASS
+        EARLY: gl.constexpr = SPLITS - LATE
+        E = (page_hi - page_lo + LATE * SHED + SPLITS - 1) // SPLITS
+        Lt = gl.maximum(E - SHED, 0)
+        p0 = page_lo + gl.where(s < EARLY, s * E, EARLY * E + (s - EARLY) * Lt)
+        p1 = gl.minimum(p0 + gl.where(s < EARLY, E, Lt), page_hi)
     last = gl.maximum(page_hi - 1, 0)
 
     # The first pages load before the poll: they do not depend on this
@@ -494,18 +722,43 @@ def attn_stage(
     # power of two) trapped a full-layer FP8 launch of 8 rows.
     KT: gl.constexpr = 16
     k_tok = gl.minimum(gl.arange(0, KT, gl.SliceLayout(1, ql))[:, None], C - 1)
+    # A tree's rows rotate by their depth; they load before the poll.
+    k_pos = _depth(seq_len, base, k_tok, L0, TREE)
     k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD)
     v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD)
     k_row = (base + k_tok)[:, :, None]
     plain: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     q_smem = gl.allocate_shared_memory(gl.bfloat16, [QM, HEAD], plain)
     NQ: gl.constexpr = QM // 16
+    # The launch's k and v as the cache holds them: rounded once to its
+    # dtype, in the first KT rows of a page-sized tile whose other rows are
+    # zero (their scores are masked; zero values keep 0 * NaN out). The
+    # zero rows are stored before the poll; no wave stores them again.
+    cur_k = gl.allocate_shared_memory(gl.bfloat16, [PAGE, HEAD], plain)
+    cur_v = gl.allocate_shared_memory(gl.bfloat16, [PAGE, HEAD], plain)
+    zl: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [nw, 1], [1, 0])
+    # Rows KT .. PAGE - 1 in two power-of-two slices.
+    gl.static_assert(PAGE == 4 * KT, "zero rows: one KT slice, then two")
+    cur_k.slice(KT, KT).store(gl.zeros([KT, HEAD], gl.bfloat16, zl))
+    cur_v.slice(KT, KT).store(gl.zeros([KT, HEAD], gl.bfloat16, zl))
+    cur_k.slice(2 * KT, 2 * KT).store(gl.zeros([2 * KT, HEAD], gl.bfloat16, zl))
+    cur_v.slice(2 * KT, 2 * KT).store(gl.zeros([2 * KT, HEAD], gl.bfloat16, zl))
     got_k, got_v = _fetch(mb, proj_in, PROJ, (k_row, k_row), (k_at, v_at))
     mb.stamp(STAGE, trace.READY)
+    # k and v go to LDS before q is polled, so their polled pairs are dead
+    # while q's are live (holding both spilled at 16 rows).
+    k_lo, k_hi = _norm_rope_rows(got_k, eq, 1.0, rope, k_pos, qp, ROPE)
+    v_lo, v_hi = _pair_values(got_v, eq, 2)
+    cur_k.slice(0, KT).store(
+        gl.reshape(gl.join(k_lo, k_hi), [KT, HEAD]).to(kv_dtype).to(gl.bfloat16)
+    )
+    cur_v.slice(0, KT).store(
+        gl.reshape(gl.join(v_lo, v_hi), [KT, HEAD]).to(kv_dtype).to(gl.bfloat16)
+    )
     if NQ == 1:
         q_rows0, q_at0 = _q_index(0, base, g, qp, eq, C)
         (got_q0,) = _fetch(mb, proj_in, PROJ, (q_rows0,), (q_at0,))
-        _store_q(q_smem, got_q0, 0, rope, qp, eq, C, ROPE)
+        _store_q(q_smem, got_q0, 0, rope, qp, eq, C, ROPE, seq_len, base, L0, TREE)
     else:
         for qb in gl.static_range(0, NQ, 2):
             q_rows_a, q_at_a = _q_index(qb, base, g, qp, eq, C)
@@ -513,113 +766,472 @@ def attn_stage(
             got_qa, got_qb = _fetch(
                 mb, proj_in, PROJ, (q_rows_a, q_rows_b), (q_at_a, q_at_b)
             )
-            _store_q(q_smem, got_qa, qb, rope, qp, eq, C, ROPE)
-            _store_q(q_smem, got_qb, qb + 1, rope, qp, eq, C, ROPE)
-    k_lo, k_hi = _norm_rope_rows(got_k, eq, 1.0, rope, k_tok, qp, ROPE)
-    v_lo, v_hi = _pair_values(got_v, eq, 2)
-    # The launch's k and v as the cache holds them: rounded once to its
-    # dtype, in the first KT rows of a page-sized tile whose other rows are
-    # zero (their scores are masked; zero values keep 0 * NaN out).
-    cur_k = gl.allocate_shared_memory(gl.bfloat16, [PAGE, HEAD], plain)
-    cur_v = gl.allocate_shared_memory(gl.bfloat16, [PAGE, HEAD], plain)
-    zl: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [nw, 1], [1, 0])
-    cur_k.store(gl.zeros([PAGE, HEAD], gl.bfloat16, zl))
-    cur_v.store(gl.zeros([PAGE, HEAD], gl.bfloat16, zl))
-    gl.barrier()
-    cur_k.slice(0, KT).store(
-        gl.reshape(gl.join(k_lo, k_hi), [KT, HEAD]).to(kv_dtype).to(gl.bfloat16)
-    )
-    cur_v.slice(0, KT).store(
-        gl.reshape(gl.join(v_lo, v_hi), [KT, HEAD]).to(kv_dtype).to(gl.bfloat16)
-    )
+            _store_q(
+                q_smem, got_qa, qb, rope, qp, eq, C, ROPE, seq_len, base, L0, TREE
+            )
+            _store_q(
+                q_smem, got_qb, qb + 1, rope, qp, eq, C, ROPE, seq_len, base, L0, TREE
+            )
 
     gl.barrier()
-    q = q_smem.load(q_op)
+    q = q_smem.slice(0, QP).load(q_op)
     # Row t's first attended key (a sliding layer's window).
-    qi = gl.arange(0, QM, gl.SliceLayout(1, qk_mma))
+    qi = gl.arange(0, QP, gl.SliceLayout(1, qk_mma))
     qi_tok = gl.minimum(qi // GROUP, C - 1)
     if LAYER_WINDOW == 0:
         row_first = gl.zeros_like(qi_tok)
     else:
-        row_first = L0 + qi_tok - LAYER_WINDOW + 1
-    m = gl.full([QM], float("-inf"), gl.float32, gl.SliceLayout(1, qk_mma))
-    l = gl.zeros([QM], gl.float32, gl.SliceLayout(1, qk_mma))
-    acc = gl.zeros([QM, HEAD], gl.float32, pv_mma)
+        row_first = L0 + _depth(seq_len, base, qi_tok, L0, TREE) - LAYER_WINDOW + 1
+    acc = gl.zeros([QP, HEAD], gl.float32, pv_mma)
+    if PASSES == 2:
+        q1 = q_smem.slice(QP, QP).load(q_op)
+        qi_tok1 = gl.minimum((QP + qi) // GROUP, C - 1)
+        if LAYER_WINDOW == 0:
+            row_first1 = gl.zeros_like(qi_tok1)
+        else:
+            row_first1 = (
+                L0 + _depth(seq_len, base, qi_tok1, L0, TREE) - LAYER_WINDOW + 1
+            )
+        acc1 = gl.zeros([QP, HEAD], gl.float32, pv_mma)
     kj = gl.arange(0, PAGE, gl.SliceLayout(0, qk_mma))
     vj = gl.arange(0, PAGE, gl.SliceLayout(1, v_op))
-    for page in range(p0, p1):
-        b = (page - p0) % NBUF
-        # Every wave is done with the slot the next load refills (the page
-        # before this one's).
-        gl.barrier()
-        ahead = (b + NBUF - 1) % NBUF
-        _issue_page(
-            k_cache,
-            v_cache,
-            table,
-            page + NBUF - 1,
-            last,
-            g,
-            k_ring.index(ahead),
-            v_ring.index(ahead),
-        )
-        # This page's tiles are in once the later pages' loads are the only
-        # ones in flight; another wave loaded part of each tile.
-        tdm.async_wait(2 * (NBUF - 1))
-        gl.barrier()
-        js = page * PAGE + kj
-        valid = (js[None, :] < L0) & (js[None, :] >= row_first[:, None])
-        keys = k_ring.index(b).permute([1, 0]).load(k_op).to(gl.bfloat16)
-        values = v_ring.index(b).load(v_op).to(gl.bfloat16)
-        # Slots past L0 may hold anything, NaN included: their weights are
-        # 0, and 0 * NaN would poison the sum.
-        values = gl.where((page * PAGE + vj < L0)[:, None], values, 0.0)
-        m, l, acc = _softmax_step(q, keys, values, valid, m, l, acc)
-    # No load may still write LDS when the launch moves on.
+    # The first key every row of the request sees: a row's window starts at
+    # most C - 1 positions past row 0's (a tree row's depth is below C).
+    if LAYER_WINDOW == 0:
+        seen_by_all = 0
+    else:
+        seen_by_all = L0 + C - LAYER_WINDOW
+    # Fixed-reference softmax (no running maximum): the weights are exp2 of
+    # the scores themselves, and a row's weight sum stays a tile (lp) until
+    # the loop ends, so a page has no cross-wave reduction (the running
+    # maximum and sum were 4 of a page's ~7 exchanges through LDS, each
+    # behind a barrier). Safe by the norms: q is RMS-normed with gain Q_GAIN
+    # and k RMS-normed (gain 1), so |q.k| <= Q_GAIN * HEAD (times ~1.07 for
+    # k's FP8 rounding), and a score (times QK_SCALE) lies within +-68 in
+    # base 2: weights within 2^+-68, sums over 2^20 keys of values below 2^9
+    # within 2^97, all normal FP32 (and BF16, which has FP32's exponent
+    # range). Not bit-exact against the online softmax: a weight rounds to
+    # BF16 relative to 1 rather than to the row's maximum.
+    # Two passes (a 16-token request) keep row sums instead: two tiles
+    # spilled.
+    # A full layer's two passes (9 to 16 rows) take half-page steps whose
+    # weights stay in the wave (see below). One pass keeps the full page with
+    # the keys split over waves: its waves past the 4 row tiles would repeat
+    # q.k. A sliding layer's window is too short to gain, and the half-page
+    # code there grew the whole layer's high-VGPR switches.
+    if (PASSES == 2) & (LAYER_WINDOW == 0):
+        # Splits of many pages (a long context) run each pass as dq8's
+        # one-pass loop does: the page's two 32-key halves on two wave
+        # groups, weights in the wave, and the groups' sums added once after
+        # the loop; one load of each half serves both passes.
+        # Not for a BF16 cache: its two passes spilled (16 rows, 512 VGPRs).
+        if (
+            (nw == 2 * (QP // 16))
+            & (kv_dtype.primitive_bitwidth == 8)
+            & (p1 - p0 >= BATCH_MIN_PAGES)
+        ):
+            HK2: gl.constexpr = PAGE // 2
+            b2: gl.constexpr = [[0, 1, 0], [0, 2, 0], [1, 0, 0]]
+            qk3b: gl.constexpr = gl.amd.AMDWMMALayout(
+                3, transposed=True, warp_bases=b2, instr_shape=[16, 16, 32], rank=3
+            )
+            pv3b: gl.constexpr = gl.amd.AMDWMMALayout(
+                3, transposed=True, warp_bases=b2, instr_shape=[16, 16, 32], rank=3
+            )
+            q_op3b: gl.constexpr = gl.DotOperandLayout(0, qk3b, 8)
+            k_op3b: gl.constexpr = gl.DotOperandLayout(1, qk3b, 8)
+            p_op3b: gl.constexpr = gl.DotOperandLayout(0, pv3b, 8)
+            v_op3b: gl.constexpr = gl.DotOperandLayout(1, pv3b, 8)
+            q_ha = gl.convert_layout(gl.join(q, q).permute([2, 0, 1]), q_op3b)
+            q_hb = gl.convert_layout(gl.join(q1, q1).permute([2, 0, 1]), q_op3b)
+            hb2 = gl.arange(0, 2, gl.SliceLayout(1, gl.SliceLayout(2, qk3b)))
+            kb2 = gl.arange(0, HK2, gl.SliceLayout(0, gl.SliceLayout(1, qk3b)))
+            keyb = hb2[:, None, None] * HK2 + kb2[None, None, :]
+            hv2 = gl.arange(0, 2, gl.SliceLayout(1, gl.SliceLayout(2, v_op3b)))
+            jv2 = gl.arange(0, HK2, gl.SliceLayout(0, gl.SliceLayout(2, v_op3b)))
+            vkeyb = hv2[:, None, None] * HK2 + jv2[None, :, None]
+            # Row sums, not weight tiles: two passes' tiles spilled.
+            lpa = gl.zeros([2, QP], gl.float32, gl.SliceLayout(2, qk3b))
+            lpb = gl.zeros([2, QP], gl.float32, gl.SliceLayout(2, qk3b))
+            acca = gl.zeros([2, QP, HEAD], gl.float32, pv3b)
+            accb = gl.zeros([2, QP, HEAD], gl.float32, pv3b)
+            for page in range(p0, p1):
+                b = (page - p0) % NBUF
+                # Every wave is done with the slot the next load refills (the
+                # page before this one's).
+                gl.barrier()
+                ahead = (b + NBUF - 1) % NBUF
+                _issue_page(
+                    k_cache,
+                    v_cache,
+                    table,
+                    page + NBUF - 1,
+                    last,
+                    g,
+                    k_ring.index(ahead),
+                    v_ring.index(ahead),
+                )
+                tdm.async_wait(2 * (NBUF - 1))
+                gl.barrier()
+                kh = (
+                    k_ring.index(b).reshape([2, HK2, HEAD]).permute([0, 2, 1]).load(k_op3b)
+                ).to(gl.bfloat16)
+                vh = v_ring.index(b).reshape([2, HK2, HEAD]).load(v_op3b).to(gl.bfloat16)
+                pa = gl.exp2(cdna5.wmma(q_ha, kh, gl.zeros([2, QP, HK2], gl.float32, qk3b)) * QK_SCALE)
+                pb = gl.exp2(cdna5.wmma(q_hb, kh, gl.zeros([2, QP, HK2], gl.float32, qk3b)) * QK_SCALE)
+                if page * PAGE + PAGE > L0:
+                    # Slots past L0 may hold anything, NaN included: their
+                    # weights are 0, and 0 * NaN would poison the sum.
+                    inb = page * PAGE + keyb < L0
+                    pa = gl.where(inb, pa, 0.0)
+                    pb = gl.where(inb, pb, 0.0)
+                    vh = gl.where(page * PAGE + vkeyb < L0, vh, 0.0)
+                lpa = lpa + gl.sum(pa, axis=2)
+                lpb = lpb + gl.sum(pb, axis=2)
+                acca = cdna5.wmma(gl.convert_layout(pa.to(gl.bfloat16), p_op3b), vh, acca)
+                accb = cdna5.wmma(gl.convert_layout(pb.to(gl.bfloat16), p_op3b), vh, accb)
+            tdm.async_wait(0)
+            gl.barrier()
+            lp = gl.convert_layout(
+                gl.sum(lpa, axis=0), gl.SliceLayout(1, _mma(QP, 16, nw))
+            )
+            lp1 = gl.convert_layout(
+                gl.sum(lpb, axis=0), gl.SliceLayout(1, _mma(QP, 16, nw))
+            )
+            redb: gl.constexpr = gl.amd.AMDWMMALayout(
+                3,
+                transposed=True,
+                warp_bases=[[0, 1, 0], [0, 2, 0], [0, 0, 1]],
+                reg_bases=[[1, 0, 0]],
+                instr_shape=[16, 16, 32],
+                rank=3,
+            )
+            accs = gl.allocate_shared_memory(
+                gl.float32,
+                [2, QP, HEAD],
+                gl.PaddedSharedLayout.with_identity_for(
+                    [[HEAD, 1]], [2, QP, HEAD], [2, 1, 0]
+                ),
+            )
+            accs.store(acca)
+            gl.barrier()
+            acc = gl.convert_layout(gl.sum(accs.load(redb), axis=0), pv_mma)
+            gl.barrier()
+            accs.store(accb)
+            gl.barrier()
+            acc1 = gl.convert_layout(gl.sum(accs.load(redb), axis=0), pv_mma)
+            # The launch's own tokens need q again: reloaded, so the loop does
+            # not keep both passes' q live beside their batched copies.
+            q = q_smem.slice(0, QP).load(q_op)
+            q1 = q_smem.slice(QP, QP).load(q_op)
+        else:
+            # A page goes through q.k and p.v in two halves of HK keys, in a q.k
+            # layout whose waves take 16-row tiles only and hold all of a half's
+            # keys: a page's weights then reach p.v's operand inside the wave (with
+            # the keys split over waves, every page's weights crossed the waves
+            # through LDS), and a wave's K operand stays half a page.
+            HK: gl.constexpr = PAGE // 2
+            qkh: gl.constexpr = _mma(QP, 16, nw)
+            k_oph: gl.constexpr = gl.DotOperandLayout(1, qkh, 8)
+            qh = gl.convert_layout(q, gl.DotOperandLayout(0, qkh, 8))
+            row_first_h = gl.convert_layout(row_first, gl.SliceLayout(1, qkh))
+            kjh = gl.arange(0, HK, gl.SliceLayout(0, qkh))
+            vjh = gl.arange(0, HK, gl.SliceLayout(1, v_op))
+            if PASSES == 1:
+                lp = gl.zeros([QP, HK], gl.float32, qkh)
+                q1h = qh
+                row_first1_h = row_first_h
+            else:
+                lp = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qkh))
+                lp1 = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qkh))
+                q1h = gl.convert_layout(q1, gl.DotOperandLayout(0, qkh, 8))
+                row_first1_h = gl.convert_layout(row_first1, gl.SliceLayout(1, qkh))
+            for page in range(p0, p1):
+                b = (page - p0) % NBUF
+                # Every wave is done with the slot the next load refills (the page
+                # before this one's).
+                gl.barrier()
+                ahead = (b + NBUF - 1) % NBUF
+                _issue_page(
+                    k_cache,
+                    v_cache,
+                    table,
+                    page + NBUF - 1,
+                    last,
+                    g,
+                    k_ring.index(ahead),
+                    v_ring.index(ahead),
+                )
+                # This page's tiles are in once the later pages' loads are the only
+                # ones in flight; another wave loaded part of each tile.
+                tdm.async_wait(2 * (NBUF - 1))
+                gl.barrier()
+                for hh in gl.static_range(2):
+                    keys = (
+                        k_ring.index(b).slice(hh * HK, HK).permute([1, 0]).load(k_oph)
+                    ).to(gl.bfloat16)
+                    values = v_ring.index(b).slice(hh * HK, HK).load(v_op).to(gl.bfloat16)
+                    if (page * PAGE + PAGE <= L0) & (page * PAGE >= seen_by_all):
+                        # Every row sees every key of the page: no masks (most pages
+                        # of a long context; the masks were about a third of a
+                        # page's instructions).
+                        lp, acc = _half_step(qh, keys, values, lp, lp, acc, qkh, False)
+                        if PASSES == 2:
+                            lp1, acc1 = _half_step(
+                                q1h, keys, values, lp1, lp1, acc1, qkh, False
+                            )
+                    else:
+                        js = page * PAGE + hh * HK + kjh
+                        valid = (js[None, :] < L0) & (js[None, :] >= row_first_h[:, None])
+                        # Slots past L0 may hold anything, NaN included: their
+                        # weights are 0, and 0 * NaN would poison the sum.
+                        values = gl.where(
+                            (page * PAGE + hh * HK + vjh < L0)[:, None], values, 0.0
+                        )
+                        lp, acc = _half_step(qh, keys, values, valid, lp, acc, qkh, True)
+                        if PASSES == 2:
+                            valid1 = (js[None, :] < L0) & (
+                                js[None, :] >= row_first1_h[:, None]
+                            )
+                            lp1, acc1 = _half_step(
+                                q1h, keys, values, valid1, lp1, acc1, qkh, True
+                            )
+    elif (PASSES == 1) & (LAYER_WINDOW == 0) & (nw == 2 * (QP // 16)):
+        # One pass (up to 8 rows) of a full layer: the row tiles take half
+        # the waves, and the other half took the page's other 32 keys, so
+        # every page's weights crossed the waves through LDS on their way to
+        # p.v. Here the page is a batch of two 32-key halves, one per wave
+        # group: q.k, the weights and p.v of a half stay in its waves (two
+        # independent page chains per CU), and the groups' sums add once
+        # after the loop.
+        # A launch of few pages per split (a short context) keeps the
+        # page-split loop: the halves' final sum costs ~1 us, more than
+        # the batch saves over fewer than BATCH_MIN_PAGES pages.
+        if p1 - p0 >= BATCH_MIN_PAGES:
+            HK: gl.constexpr = PAGE // 2
+            bases3: gl.constexpr = [[0, 1, 0], [0, 2, 0], [1, 0, 0]]
+            qk3: gl.constexpr = gl.amd.AMDWMMALayout(
+                3, transposed=True, warp_bases=bases3, instr_shape=[16, 16, 32], rank=3
+            )
+            pv3: gl.constexpr = gl.amd.AMDWMMALayout(
+                3, transposed=True, warp_bases=bases3, instr_shape=[16, 16, 32], rank=3
+            )
+            q_op3: gl.constexpr = gl.DotOperandLayout(0, qk3, 8)
+            k_op3: gl.constexpr = gl.DotOperandLayout(1, qk3, 8)
+            p_op3: gl.constexpr = gl.DotOperandLayout(0, pv3, 8)
+            v_op3: gl.constexpr = gl.DotOperandLayout(1, pv3, 8)
+            q_halves = gl.convert_layout(gl.join(q, q).permute([2, 0, 1]), q_op3)
+            hb = gl.arange(0, 2, gl.SliceLayout(1, gl.SliceLayout(2, qk3)))
+            kb = gl.arange(0, HK, gl.SliceLayout(0, gl.SliceLayout(1, qk3)))
+            key3 = hb[:, None, None] * HK + kb[None, None, :]
+            hv = gl.arange(0, 2, gl.SliceLayout(1, gl.SliceLayout(2, v_op3)))
+            jv = gl.arange(0, HK, gl.SliceLayout(0, gl.SliceLayout(2, v_op3)))
+            vkey3 = hv[:, None, None] * HK + jv[None, :, None]
+            lp3 = gl.zeros([2, QP, HK], gl.float32, qk3)
+            acc3 = gl.zeros([2, QP, HEAD], gl.float32, pv3)
+            for page in range(p0, p1):
+                b = (page - p0) % NBUF
+                # Every wave is done with the slot the next load refills (the
+                # page before this one's).
+                gl.barrier()
+                ahead = (b + NBUF - 1) % NBUF
+                _issue_page(
+                    k_cache,
+                    v_cache,
+                    table,
+                    page + NBUF - 1,
+                    last,
+                    g,
+                    k_ring.index(ahead),
+                    v_ring.index(ahead),
+                )
+                # This page's tiles are in once the pages after it are the only
+                # loads in flight; another wave loaded part of each tile.
+                tdm.async_wait(2 * (NBUF - 1))
+                gl.barrier()
+                keys3 = (
+                    k_ring.index(b).reshape([2, HK, HEAD]).permute([0, 2, 1]).load(k_op3)
+                ).to(gl.bfloat16)
+                values3 = v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(
+                    gl.bfloat16
+                )
+                scores3 = cdna5.wmma(q_halves, keys3, gl.zeros([2, QP, HK], gl.float32, qk3))
+                p3 = gl.exp2(scores3 * QK_SCALE)
+                if page * PAGE + PAGE > L0:
+                    # Slots past L0 may hold anything, NaN included: their
+                    # weights are 0, and 0 * NaN would poison the sum.
+                    p3 = gl.where(page * PAGE + key3 < L0, p3, 0.0)
+                    values3 = gl.where(page * PAGE + vkey3 < L0, values3, 0.0)
+                lp3 = lp3 + p3
+                acc3 = cdna5.wmma(
+                    gl.convert_layout(p3.to(gl.bfloat16), p_op3), values3, acc3
+                )
+            # The cross-wave sums may use the ring's LDS as scratch.
+            tdm.async_wait(0)
+            gl.barrier()
+            lp = gl.convert_layout(
+                gl.sum(gl.sum(lp3, axis=2), axis=0), gl.SliceLayout(1, qk_mma)
+            )[:, None]
+            # The halves' p.v sums add through LDS in one store and one load
+            # (the generic reduction across the wave groups took ~1.3 us): the
+            # load's layout keeps the half index in registers and is p.v's
+            # layout otherwise, so the add is in-thread.
+            red: gl.constexpr = gl.amd.AMDWMMALayout(
+                3,
+                transposed=True,
+                warp_bases=[[0, 1, 0], [0, 2, 0], [0, 0, 1]],
+                reg_bases=[[1, 0, 0]],
+                instr_shape=[16, 16, 32],
+                rank=3,
+            )
+            acc_smem = gl.allocate_shared_memory(
+                gl.float32,
+                [2, QP, HEAD],
+                gl.PaddedSharedLayout.with_identity_for(
+                    [[HEAD, 1]], [2, QP, HEAD], [2, 1, 0]
+                ),
+            )
+            acc_smem.store(acc3)
+            gl.barrier()
+            acc = gl.convert_layout(gl.sum(acc_smem.load(red), axis=0), pv_mma)
+        else:
+            if PASSES == 1:
+                lp = gl.zeros([QP, PAGE], gl.float32, qk_mma)
+            else:
+                lp = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
+                lp1 = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
+            for page in range(p0, p1):
+                b = (page - p0) % NBUF
+                # Every wave is done with the slot the next load refills (the page
+                # before this one's).
+                gl.barrier()
+                ahead = (b + NBUF - 1) % NBUF
+                _issue_page(
+                    k_cache,
+                    v_cache,
+                    table,
+                    page + NBUF - 1,
+                    last,
+                    g,
+                    k_ring.index(ahead),
+                    v_ring.index(ahead),
+                )
+                # This page's tiles are in once the later pages' loads are the only
+                # ones in flight; another wave loaded part of each tile.
+                tdm.async_wait(2 * (NBUF - 1))
+                gl.barrier()
+                keys = k_ring.index(b).permute([1, 0]).load(k_op).to(gl.bfloat16)
+                values = v_ring.index(b).load(v_op).to(gl.bfloat16)
+                if (page * PAGE + PAGE <= L0) & (page * PAGE >= seen_by_all):
+                    # Every row sees every key of the page: no masks (most pages of
+                    # a long context; the masks were about a third of a page's
+                    # instructions).
+                    lp, acc = _fixed_step(q, keys, values, lp, lp, acc, qk_mma, False)
+                    if PASSES == 2:
+                        lp1, acc1 = _fixed_step(
+                            q1, keys, values, lp1, lp1, acc1, qk_mma, False
+                        )
+                else:
+                    js = page * PAGE + kj
+                    valid = (js[None, :] < L0) & (js[None, :] >= row_first[:, None])
+                    # Slots past L0 may hold anything, NaN included: their weights
+                    # are 0, and 0 * NaN would poison the sum.
+                    values = gl.where((page * PAGE + vj < L0)[:, None], values, 0.0)
+                    lp, acc = _fixed_step(q, keys, values, valid, lp, acc, qk_mma, True)
+                    if PASSES == 2:
+                        valid1 = (js[None, :] < L0) & (js[None, :] >= row_first1[:, None])
+                        lp1, acc1 = _fixed_step(
+                            q1, keys, values, valid1, lp1, acc1, qk_mma, True
+                        )
+            tdm.async_wait(0)
+            gl.barrier()
+            lp = gl.sum(lp, axis=1)[:, None]
+    else:
+        if PASSES == 1:
+            lp = gl.zeros([QP, PAGE], gl.float32, qk_mma)
+        else:
+            lp = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
+            lp1 = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
+        for page in range(p0, p1):
+            b = (page - p0) % NBUF
+            # Every wave is done with the slot the next load refills (the page
+            # before this one's).
+            gl.barrier()
+            ahead = (b + NBUF - 1) % NBUF
+            _issue_page(
+                k_cache,
+                v_cache,
+                table,
+                page + NBUF - 1,
+                last,
+                g,
+                k_ring.index(ahead),
+                v_ring.index(ahead),
+            )
+            # This page's tiles are in once the later pages' loads are the only
+            # ones in flight; another wave loaded part of each tile.
+            tdm.async_wait(2 * (NBUF - 1))
+            gl.barrier()
+            keys = k_ring.index(b).permute([1, 0]).load(k_op).to(gl.bfloat16)
+            values = v_ring.index(b).load(v_op).to(gl.bfloat16)
+            if (page * PAGE + PAGE <= L0) & (page * PAGE >= seen_by_all):
+                # Every row sees every key of the page: no masks (most pages of
+                # a long context; the masks were about a third of a page's
+                # instructions).
+                lp, acc = _fixed_step(q, keys, values, lp, lp, acc, qk_mma, False)
+                if PASSES == 2:
+                    lp1, acc1 = _fixed_step(
+                        q1, keys, values, lp1, lp1, acc1, qk_mma, False
+                    )
+            else:
+                js = page * PAGE + kj
+                valid = (js[None, :] < L0) & (js[None, :] >= row_first[:, None])
+                # Slots past L0 may hold anything, NaN included: their weights
+                # are 0, and 0 * NaN would poison the sum.
+                values = gl.where((page * PAGE + vj < L0)[:, None], values, 0.0)
+                lp, acc = _fixed_step(q, keys, values, valid, lp, acc, qk_mma, True)
+                if PASSES == 2:
+                    valid1 = (js[None, :] < L0) & (js[None, :] >= row_first1[:, None])
+                    lp1, acc1 = _fixed_step(
+                        q1, keys, values, valid1, lp1, acc1, qk_mma, True
+                    )
+    # No load may still write LDS when the launch moves on (nor when the
+    # weight sums reduce across the waves: their scratch may be the ring's,
+    # and another wave loaded part of each tile).
     tdm.async_wait(0)
-    # The launch's tokens: token u is the key at L0 + u; row t attends u <= t.
     gl.barrier()
-    own = (kj[None, :] <= qi_tok[:, None]) & (kj[None, :] < C) & (s == SPLITS - 1)
-    m, l, acc = _softmax_step(
-        q,
-        cur_k.permute([1, 0]).load(k_op),
-        cur_v.load(v_op),
-        own,
-        m,
-        l,
-        acc,
+    # The fixed reference is the running maximum 0 of the online softmax
+    # that the launch's own tokens continue (-inf, no key, in an empty
+    # split).
+    if PASSES == 1:
+        l = gl.sum(lp, axis=1)
+    else:
+        l = gl.convert_layout(lp, gl.SliceLayout(1, qk_mma))
+    m = gl.where(l > 0, 0.0, float("-inf"))
+    if PASSES == 2:
+        l1 = gl.convert_layout(lp1, gl.SliceLayout(1, qk_mma))
+        m1 = gl.where(l1 > 0, 0.0, float("-inf"))
+    # The launch's tokens: token u is the key at L0 + u (L0 + depth(u) for a
+    # tree); row t attends u <= t (a tree row: its ancestors and itself).
+    own = (
+        _sees(tree_mask, base, qi_tok, kj, TREE)
+        & (kj[None, :] < C)
+        & (s == SPLITS - 1)
     )
+    cur_keys = cur_k.permute([1, 0]).load(k_op)
+    cur_values = cur_v.load(v_op)
+    m, l, acc = _softmax_step(q, cur_keys, cur_values, own, m, l, acc)
+    if PASSES == 2:
+        own1 = (
+            _sees(tree_mask, base, qi_tok1, kj, TREE)
+            & (kj[None, :] < C)
+            & (s == SPLITS - 1)
+        )
+        m1, l1, acc1 = _softmax_step(q1, cur_keys, cur_values, own1, m1, l1, acc1)
     mb.stamp(STAGE, trace.COMPUTED)
-    l_acc = gl.convert_layout(l, gl.SliceLayout(1, pv_mma))
-    out = acc / gl.where(l_acc > 0, l_acc, 1.0)[:, None]
-    lse = gl.where(l > 0, m + gl.log2(gl.where(l > 0, l, 1.0)), float("-inf"))
-    # The stores go out from a blocked layout: the WMMA layouts repeat
-    # values over waves.
-    ol: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
-    out = gl.convert_layout(out, ol)
-    r = gl.arange(0, QM, gl.SliceLayout(1, ol))[:, None]
-    c = gl.arange(0, HEAD, gl.SliceLayout(0, ol))[None, :]
-    part = ((s * KV_HEADS + g) * GROUP + r % GROUP) * HEAD + c
-    # Plain words (row r's copy starts at word 2 row_offset(r)), then the flag.
-    mb.store_words(
-        "part",
-        2 * mb.row_offset(base + gl.minimum(r // GROUP, C - 1)) + part,
-        out,
-        # (c >= 0) is always true: it broadcasts the row mask to the tile.
-        mask=(r < C * GROUP) & (c >= 0),
-    )
-    ll: gl.constexpr = gl.BlockedLayout([1], [32], [nw], [0])
-    lse = gl.convert_layout(lse, ll)
-    li = gl.arange(0, QM, ll)
-    mb.store_words(
-        "lse",
-        2 * mb.row_offset(base + gl.minimum(li // GROUP, C - 1))
-        + s * Q_HEADS
-        + g * GROUP
-        + li % GROUP,
-        lse,
-        mask=li < C * GROUP,
-    )
+    _store_pass(mb, acc, l, m, 0, base, s, g, C)
+    if PASSES == 2:
+        _store_pass(mb, acc1, l1, m1, QP, base, s, g, C)
     mb.raise_flag("pflag", mb.row_offset(base) + g * SPLITS + s)
     mb.stamp(STAGE, trace.END)
 

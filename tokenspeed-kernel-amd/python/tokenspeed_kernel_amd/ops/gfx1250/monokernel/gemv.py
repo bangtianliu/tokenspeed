@@ -162,9 +162,12 @@ def store_rows(x_smem, x, rows, stride, k0):
 
 
 @gluon.jit
-def gemv(x_smem, desc, ring, n0, k0):
+def gemv(x_smem, desc, ring, n0, k0, acc=None):
     """FP32 ``[16, BN]`` sums of the task's rows times weight rows ``n0 ..
     n0 + BN - 1`` over its K range; rows past the task's rows are zero.
+    ``acc``: None, or FP32 ``[16, BN]`` sums in :func:`wmma_layout` to
+    continue (a K range split at a tile boundary then sums bit for bit as
+    one range: the WMMAs accumulate in the same order).
 
     ``prefetch(desc, ring, n0, k0, TILES)`` must have run first. On return
     every weight load has landed and the ring is free.
@@ -182,7 +185,8 @@ def gemv(x_smem, desc, ring, n0, k0):
     b_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=layout, k_width=8
     )
-    acc = gl.zeros((ROWS, BN), gl.float32, layout)
+    if acc is None:
+        acc = gl.zeros((ROWS, BN), gl.float32, layout)
     for t in gl.static_range(TILES):
         if t + AHEAD < TILES:
             # This buffer held tile t - 1, which the WMMAs already consumed.

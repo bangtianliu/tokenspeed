@@ -77,7 +77,8 @@ class FusedDecodeLayer:
             ``whole_rows`` (store whole residual rows), ``whole_residual``
             (``h`` and ``h_out`` are always whole rows, so ``whole_rows``
             is always set), ``draft_tap`` (``tap``), ``projection_hand_off``
-            (``proj_in`` / ``proj_out``) and ``warm_next``.
+            (``proj_in`` / ``proj_out``), ``warm_next`` and ``tree_mask``
+            (a tree verify's ancestor masks).
         proj_words: int32 words of a token row of the ``proj_in`` /
             ``proj_out`` buffers the decode kernel takes (its own layout of
             the projection), 0 for a kernel without the hand-off.
@@ -189,6 +190,7 @@ def muse_spark_layer_decode(
     proj_out: torch.Tensor | None,
     stuck_rec: torch.Tensor | None,
     compile_only: bool,
+    tree_mask: torch.Tensor | None = None,
 ) -> None:
     """One step of a packed Muse Spark layer for the rows of one or more
     requests (a decode row each, or a speculative verify's consecutive
@@ -254,7 +256,17 @@ def muse_spark_layer_decode(
             before it traps, so a rank that compiles much longer than its
             peers stalls them: compile on every rank, synchronize the ranks,
             then launch.
+        tree_mask: None, or (a kernel with the ``tree_mask`` feature) int64
+            ``[rows]``: each verify row's ancestor-or-self bitmask over its
+            request's rows, root first (a DFlash2 tree verify). ``seq_len``
+            then holds each row's position plus one (the root's first), and
+            ``slot`` its verify-window slot.
     """
+    if tree_mask is not None and "tree_mask" not in layer.features:
+        raise ValueError(
+            f"{layer.decode.name} takes no tree_mask (no tree_mask feature)"
+        )
+    extra = {} if tree_mask is None else {"tree_mask": tree_mask}
     layer.decode(
         weights=layer.weights,
         h=h,
@@ -280,6 +292,7 @@ def muse_spark_layer_decode(
         proj_out=proj_out,
         stuck_rec=stuck_rec,
         compile_only=compile_only,
+        **extra,
     )
 
 

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import POLL_TIMEOUT_MANTISSA
 
 
 @gluon.constexpr_function
@@ -48,6 +49,12 @@ def rows(plan):
 def poll_check(plan):
     """Retries between tagged-poll clock checks."""
     return plan.plan.poll_check
+
+
+@gluon.constexpr_function
+def poll_timeout_ticks(plan):
+    """The poll timeout in 100 MHz ticks."""
+    return POLL_TIMEOUT_MANTISSA << plan.plan.poll_timeout_shift
 
 
 @gluon.constexpr_function
@@ -79,6 +86,30 @@ def row_pairs(plan):
 def region(plan, name):
     """Pair offset of row 0 of mailbox region ``name``."""
     return plan.plan.offset(name)
+
+
+@gluon.constexpr_function
+def is_sentinel(plan, name):
+    """Whether ``name`` is a sentinel region (``Plan.sentinels``)."""
+    return plan.plan.is_sentinel(name)
+
+
+@gluon.constexpr_function
+def sentinel_word(plan, name):
+    """Word offset of copy 0, row 0 of sentinel region ``name``."""
+    return plan.plan.sentinel_word(name)
+
+
+@gluon.constexpr_function
+def sentinel_row_words(plan, name):
+    """Words between two rows of sentinel region ``name``."""
+    return plan.plan.sentinel_row_words(name)
+
+
+@gluon.constexpr_function
+def sentinel_copy_words(plan, name):
+    """Words between the two copies of sentinel region ``name``."""
+    return plan.plan.sentinel_copy_words(name)
 
 
 @gluon.constexpr_function

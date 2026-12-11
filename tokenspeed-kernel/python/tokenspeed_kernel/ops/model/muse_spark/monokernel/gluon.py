@@ -464,11 +464,11 @@ if _muse_spark_launch_gfx1250 is not None:
         max_arch_version=ArchVersion(12, 5),
         vendors=frozenset({"amd"}),
     )
-    # One request's decode or verify, up to 8 rows. The layer plan holds 16
-    # (two requests' verifies), but those builds spill registers past the
-    # 512-VGPR ceiling, and gfx1250 monokernels that spill miscompile: a step
-    # of more rows keeps the regular path.
-    _MUSE_GFX1250_TRAITS = {"rows": frozenset(range(1, 9))}
+    # Up to 16 rows: one or two requests' decodes or verifies (two DFlash2
+    # verifies of 8 rows at concurrency 2). Every build of up to 16 rows of
+    # requests of up to 8 tokens compiles without spills (gfx1250
+    # monokernels that spill miscompile; the launch refuses them).
+    _MUSE_GFX1250_TRAITS = {"rows": frozenset(range(1, 17))}
 
     @register_kernel(
         "monokernel",
@@ -516,7 +516,7 @@ if _muse_spark_launch_gfx1250 is not None:
         signatures=format_signatures("h", "dense", {torch.bfloat16}),
         priority=Priority.SPECIALIZED,
         traits=_MUSE_GFX1250_TRAITS,
-        features={"whole_rows", "whole_residual", "projection_hand_off"},
+        features={"whole_rows", "whole_residual", "projection_hand_off", "tree_mask"},
     )
     def gluon_muse_spark_layer_gfx1250(
         *,
@@ -612,6 +612,7 @@ if _muse_spark_launch_gfx1250 is not None:
                         chain,
                         rows > 1 and index - 1 in layers,
                         rows > 1 and index + 1 in layers,
+                        index + 1 in layers and layers[index + 1].weights.full,
                     )
                     for rows, chain in launches
                 ]
