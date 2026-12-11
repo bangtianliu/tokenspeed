@@ -47,6 +47,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, stuck
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
@@ -236,9 +237,11 @@ def _unr_out(
     """The CTA's unr and out tasks."""
     task, active = schedule.stage_task(PLAN, "unr")
     if active:
+        icache.ahead()
         moe_tail.unr_stage(mb, task, post_gain, alpha2, beta2, RANK, "unr")
     task, active = schedule.stage_task(PLAN, "out")
     if active:
+        icache.ahead()
         moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, "out")
 
 
@@ -263,9 +266,11 @@ def layer_tail(
     of its own so that a single-GPU bench can run the tail alone."""
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
+        icache.ahead()
         moe_tail.comb_stages(mb, task, pen_gain, RANK)
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
+        icache.ahead()
         moe_tail.unpool_stage(mb, task, w_post, "unpool")
     if schedule.has_stage(PLAN, "qnext"):
         # The next layer's weight slices (a qnext or a gnext task, one LDS
@@ -281,21 +286,27 @@ def layer_tail(
         r_task, r_active = schedule.stage_task(PLAN, "unr")
         desc, ring = qkvg.qnext_ring(w_next)
         if q_active:
+            icache.ahead()
             qkvg.qnext_prefetch(mb, q_task, desc, ring, "qnext")
         if r_active:
+            icache.ahead()
             moe_tail.unr_stage(mb, r_task, post_gain, alpha2, beta2, RANK, "unr")
         if G_ON:
             if g_active:
+                icache.ahead()
                 qkvg.gnext_prefetch(mb, g_task, desc, ring, "gnext")
         task, active = schedule.stage_task(PLAN, "out")
         if active:
+            icache.ahead()
             moe_tail.out_stage(
                 mb, task, post_gain, beta2, in_gain, a_out, h_next, "out"
             )
         if q_active:
+            icache.ahead()
             qkvg.qnext_finish(mb, q_task, desc, ring, proj_out, "qnext")
         if G_ON:
             if g_active:
+                icache.ahead()
                 qkvg.gnext_finish(mb, g_task, desc, ring, proj_out, "gnext")
     else:
         _unr_out(mb, post_gain, alpha2, beta2, in_gain, a_out, h_next, PLAN, RANK)
@@ -360,6 +371,7 @@ def gluon_muse_spark_layer_gfx1250(
     mb = mailbox.Mailbox(
         scratch, mailbox.launch_tag(step, layer), PLAN, table, peers, stuck_rec
     )
+    icache.enable()
     (
         w_qkvg,
         a_in,
@@ -408,18 +420,22 @@ def gluon_muse_spark_layer_gfx1250(
     if not PROJ:
         task, active = schedule.stage_task(PLAN, "qkvg")
         if active:
+            icache.ahead()
             qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
     if schedule.has_stage(PLAN, "gatec"):
         # The previous launch's gnext ran the first half of each task.
         task, active = schedule.stage_task(PLAN, "gatec")
         if active:
+            icache.ahead()
             qkvg.gate_cont_stage(mb, task, w_qkvg, a_in, HIDDEN, proj_in, "gatec")
     else:
         task, active = schedule.stage_task(PLAN, "gate")
         if active:
+            icache.ahead()
             qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN, "gate")
     task, active = schedule.stage_task(PLAN, "head")
     if active:
+        icache.ahead()
         attention.head_stage(
             mb,
             task,
@@ -437,6 +453,7 @@ def gluon_muse_spark_layer_gfx1250(
     G: gl.constexpr = schedule.grid(PLAN)
     attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
     for i in range(attn_rounds):
+        icache.ahead()
         attention.attn_stage(
             mb,
             attn_task + i * G,
@@ -456,38 +473,49 @@ def gluon_muse_spark_layer_gfx1250(
         )
     merge_task, merge_rounds = schedule.stage_rounds(PLAN, "merge")
     for i in range(merge_rounds):
+        icache.ahead()
         attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
+        icache.ahead()
         attn_tail.oproj_stage(mb, task, w_o, RANK, "oproj")
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
+        icache.ahead()
         attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, RANK)
     task, active = schedule.stage_task(PLAN, "router")
     if active:
+        icache.ahead()
         moe_route.router_stage(
             mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK, "router"
         )
     task, active = schedule.stage_task(PLAN, "topk")
     if active:
+        icache.ahead()
         moe_route.topk_stage(mb, task, router_bias, "topk")
     task, active = schedule.stage_task(PLAN, "pool")
     if active:
+        icache.ahead()
         moe_pool.pool_stage(mb, task, w_pool, "pool")
     task, active = schedule.stage_task(PLAN, "pred")
     if active:
+        icache.ahead()
         moe_pool.pred_stage(mb, task, RANK, "pred")
     task, active = schedule.stage_task(PLAN, "slt")
     if active:
+        icache.ahead()
         moe_experts.slot_table_stage(mb, "slt")
     task, active = schedule.stage_task(PLAN, "xq")
     if active:
+        icache.ahead()
         moe_experts.xq_stage(mb, task, pre_exp_gain, "xq")
     task, active = schedule.stage_task(PLAN, "ex1")
     if active:
+        icache.ahead()
         moe_experts.ex1_stage(mb, task, w13, s13, s13_we, s13_wn, s13_se, s13_sn, "ex1")
     task, active = schedule.stage_task(PLAN, "ex2")
     if active:
+        icache.ahead()
         moe_experts.ex2_stage(mb, task, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2")
     layer_tail(
         mb,
@@ -505,3 +533,5 @@ def gluon_muse_spark_layer_gfx1250(
         RANK,
     )
     trace.flush(table, trace_buf)
+    # Last in the code: the stages' prefetches stay inside it (icache).
+    icache.pad()

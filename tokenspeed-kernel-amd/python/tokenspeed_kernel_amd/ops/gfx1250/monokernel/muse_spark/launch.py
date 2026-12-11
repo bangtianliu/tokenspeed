@@ -31,6 +31,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     dims,
@@ -125,6 +126,45 @@ def check_asm_registers(amdgcn: str) -> None:
         raise RuntimeError(
             f"the Muse Spark gfx1250 layer passes VGPRs past v255 to inline asm "
             f"(amdgcn lines {high[:8]}); such an asm reads the wrong registers"
+        )
+
+
+def check_instruction_prefetch(amdgcn: str) -> None:
+    """Raise if the compiled layer does not prefetch its code, or could
+    prefetch past it. A CTA's stages span more code than the 64 KiB
+    instruction cache of its WGP, and the stage-entry prefetches
+    (``icache``) are NOPs unless the kernel set MODE.SCALAR_PREFETCH_EN
+    first: a build that lost either would serve correctly but refill its
+    code line by line, a slowdown no output check sees. A prefetch placed
+    after the end padding (``icache.pad``) could reach past the code
+    object, and such a prefetch faults the launch."""
+    lines = amdgcn.splitlines()
+    # icache.enable writes MODE back whole: a setreg of MODE loads the
+    # VGPR-MSB bits from the value's bits 19:12, so bit 24 alone clears them.
+    clobber = [n for n, line in enumerate(lines) if "hwreg(HW_REG_WAVE_MODE, 24," in line]
+    if clobber:
+        raise RuntimeError(
+            "the Muse Spark gfx1250 layer writes MODE bit 24 alone, which clears "
+            f"the VGPR-MSB bits (amdgcn lines {clobber[:4]})"
+        )
+    enable = [n for n, line in enumerate(lines) if "s_setreg_b32 hwreg(HW_REG_WAVE_MODE), " in line]
+    prefetch = [n for n, line in enumerate(lines) if "s_prefetch_inst_pc_rel" in line]
+    nops, pad = 0, []
+    for n, line in enumerate(lines):
+        nops = nops + 1 if line.strip() == "s_nop 0" else 0
+        if nops == icache.SPAN.value // 4:
+            pad.append(n)
+    if not enable or not prefetch or min(prefetch) < min(enable):
+        raise RuntimeError(
+            "the Muse Spark gfx1250 layer does not prefetch its code: "
+            f"{len(enable)} MODE.SCALAR_PREFETCH_EN sets, {len(prefetch)} "
+            "instruction prefetches"
+            + (", the first before the set" if enable and prefetch else "")
+        )
+    if not pad or max(prefetch) > max(pad):
+        raise RuntimeError(
+            "the Muse Spark gfx1250 layer may prefetch past its code: "
+            + ("no end padding" if not pad else "a prefetch after the end padding")
         )
 
 
@@ -355,6 +395,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
         )
         check_no_spills(kernel.asm["amdgcn"])
         check_asm_registers(kernel.asm["amdgcn"])
+        check_instruction_prefetch(kernel.asm["amdgcn"])
         return
     layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
         *args, num_warps=dims.NUM_WARPS, **extra, **extern_compile_options()
@@ -364,6 +405,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
 __all__ = [
     "MAX_ROWS",
     "check_asm_registers",
+    "check_instruction_prefetch",
     "launch_gluon_muse_spark_layer_gfx1250",
     "PROJ_WORDS",
     "hand_offs",

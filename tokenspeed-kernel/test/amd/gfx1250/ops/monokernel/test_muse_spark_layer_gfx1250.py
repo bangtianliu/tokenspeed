@@ -56,6 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa:
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
     _swizzle_mxfp4,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
     attention,
     dims,
@@ -64,6 +65,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
     PROJ_WORDS,
     check_asm_registers,
+    check_instruction_prefetch,
     check_no_spills,
 )
 
@@ -325,6 +327,7 @@ def _worker(
             try:
                 check_no_spills(kernel.asm["amdgcn"])
                 check_asm_registers(kernel.asm["amdgcn"])
+                check_instruction_prefetch(kernel.asm["amdgcn"])
                 refused = ""
             except RuntimeError as e:
                 refused = f"launch {launch} of {launches}: {e}"
@@ -497,3 +500,35 @@ def test_check_no_spills_refuses_scratch():
         check_no_spills(clean + "; ScratchSize: 20\n")
     with pytest.raises(RuntimeError, match="spills"):
         check_no_spills("; NumVgprs: 338\n")
+
+
+def test_check_instruction_prefetch_refuses_a_build_without_it():
+    enable = (
+        "s_getreg_b32 s5, hwreg(HW_REG_WAVE_MODE)\ns_bitset1_b32 s5, 24\n"
+        "s_setreg_b32 hwreg(HW_REG_WAVE_MODE), s5\n"
+    )
+    prefetch = "s_prefetch_inst_pc_rel 0x18, null, 31\n"
+    pad = "s_branch .LBB0_9\n" + "s_nop 0\n" * (icache.SPAN.value // 4 + 256)
+    check_instruction_prefetch(enable + prefetch + prefetch + pad)
+    # Without the MODE bit the prefetches are NOPs.
+    with pytest.raises(RuntimeError, match="does not prefetch"):
+        check_instruction_prefetch(prefetch + pad)
+    with pytest.raises(RuntimeError, match="does not prefetch"):
+        check_instruction_prefetch(enable + pad)
+    # A prefetch issued before the bit is set is dropped.
+    with pytest.raises(RuntimeError, match="before the set"):
+        check_instruction_prefetch(prefetch + enable + prefetch + pad)
+    # Without the end padding, or past it, a prefetch can leave the code
+    # object, and that faults the launch.
+    with pytest.raises(RuntimeError, match="no end padding"):
+        check_instruction_prefetch(enable + prefetch)
+    with pytest.raises(RuntimeError, match="after the end padding"):
+        check_instruction_prefetch(enable + prefetch + pad + prefetch)
+    # A write of bit 24 alone clears the live VGPR-MSB bits.
+    with pytest.raises(RuntimeError, match="bit 24 alone"):
+        check_instruction_prefetch(
+            "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 24, 1), 1\n" + prefetch + pad
+        )
+    # A shorter run of s_nop is not the padding.
+    with pytest.raises(RuntimeError, match="no end padding"):
+        check_instruction_prefetch(enable + prefetch + "s_nop 0\n" * 64)
