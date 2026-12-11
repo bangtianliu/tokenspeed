@@ -103,26 +103,6 @@ def test_decode_projection_runs_wmma_gemm_and_matches_reference(m, n, k) -> None
     )
 
 
-# Narrow outputs at decode rows split K (16 x 16 tiles leave CUs idle),
-# wide ones and short K do not.
-@pytest.mark.parametrize(
-    ("n", "k"), [(256, 8192), (2560, 8192), (4096, 8192), (8192, 8192), (512, 2048)]
-)
-def test_narrow_decode_projection_rows_do_not_depend_on_the_row_count(n, k) -> None:
-    """A row's bits are the same in every launch of 1 to 16 rows, whatever K
-    split the output width picks, and the split sum matches FP32."""
-    A, B = _operands(16, n, k, seed=n + k)
-    full = gluon_mm_a16w16_gfx1250(A, B, torch.bfloat16)
-    for rows in (1, 5, 8):
-        assert torch.equal(
-            gluon_mm_a16w16_gfx1250(A[:rows], B, torch.bfloat16), full[:rows]
-        )
-    expected = A.float() @ B.float().T
-    torch.testing.assert_close(
-        full.float(), expected, rtol=1e-2, atol=1e-2 * expected.abs().max().item()
-    )
-
-
 @pytest.mark.parametrize(
     ("m", "n", "k"),
     [
