@@ -210,3 +210,40 @@ def test_gate_split_runs_only_into_a_full_attention_layer():
     # Past GATE_SPLIT_ROWS the launch keeps the whole gate (measured slower).
     got = names(16, full=True, proj_in=True, proj_out=True, next_full=True)
     assert "gate" in got and "gatec" not in got and "gnext" not in got
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 12, 16])
+def test_head_tasks_share_no_cta_with_an_earlier_stage(rows):
+    """Attention polls head_stage's q, k and v, so a head task queued behind
+    another stage's task on its CTA (a gate task streams ~9 us of weights)
+    holds the attention of its KV head: no stage before head runs on a head
+    CTA, in any launch kind."""
+    from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import layer
+
+    G = layer.GRID
+    for full in (False, True):
+        for proj_in, proj_out, next_full in (
+            (False, False, False),
+            (False, True, False),
+            (False, True, True),
+            (True, False, False),
+            (True, True, False),
+            (True, True, True),
+        ):
+            if rows == 1 and (proj_in or proj_out):
+                continue
+            plan = layer.layer_plan(
+                full=full,
+                rows=rows,
+                chain=rows,
+                proj_in=proj_in,
+                proj_out=proj_out,
+                next_full=next_full,
+            )
+            names = [s.name for s in plan.stages]
+            head = plan.stage("head")
+            ctas = {(head.base + t) % G for t in range(head.tasks)}
+            for s in plan.stages[: names.index("head")]:
+                shared = ctas & {(s.base + t) % G for t in range(s.tasks)}
+                assert not shared, (full, proj_in, proj_out, s.name, sorted(shared))
+

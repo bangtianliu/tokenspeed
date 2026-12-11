@@ -118,7 +118,18 @@ VERIFY_BASES = {**BASES, "tail": 128, "router": 0, "slt": 136, "xq": 144}
 # only: at 16 rows the attention, not the gate, ends last on those CTAs, and
 # the split launch measured ~0.8 us slower (single GPU).
 GATE_SPLIT_ROWS = 8
-HAND_OFF_BASES = {**VERIFY_BASES, "gate": 192, "qnext": 96, "gnext": 0}
+# The head tasks (4 a row) end before the gate's CTAs: attention polls
+# head's q, k and v, so a head task queued behind a gate task (~9 us of
+# weights) held every KV head's attention (at 16 rows under base 144,
+# CTAs 192 .. 207 ran their gate task first).
+HAND_OFF_GATE = 192
+HAND_OFF_BASES = {
+    **VERIFY_BASES,
+    "gate": HAND_OFF_GATE,
+    "head": HAND_OFF_GATE - int(attention.HEAD_TASKS) * MAX_ROWS,
+    "qnext": 96,
+    "gnext": 0,
+}
 
 
 def layer_plan(
