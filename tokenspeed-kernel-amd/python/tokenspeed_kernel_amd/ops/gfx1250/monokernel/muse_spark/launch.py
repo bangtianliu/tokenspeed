@@ -290,13 +290,21 @@ def launch_gluon_muse_spark_layer_gfx1250(
         and proj_in.data_ptr() == proj_out.data_ptr()
     ):
         raise ValueError("proj_in and proj_out: two buffers (the launch reads one)")
+    # Every sliding launch that hands off runs the next layer's gnext tasks,
+    # also before a sliding layer (whose gate stage ignores their sums), so
+    # all sliding launches run one binary. Alternating binaries costs each
+    # launch a refill of the instruction path that grows with how long ago
+    # its binary last ran (pattern bench, 8 rows, 131k: the sliding launch
+    # before a full one ran 101-105 us with a binary of its own and 86.7 us
+    # with the shared one, the same as the other sliding launches; gnext's
+    # own work costs ~1 us).
     plan = layer_plan(
         weights.full,
         rows,
         chain,
         proj_in is not None,
         proj_out is not None,
-        warm_next is not None and warm_next.full,
+        warm_next is not None and (warm_next.full or not weights.full),
     )
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(
