@@ -39,7 +39,9 @@ token at position ``L0 + t``.
   ``L0`` (from row 0's first key), a whole number of pages each; a page's
   K and V tiles come through a ring of ``NBUF`` pages, so two pages load
   while one is computed, and the first two load before the projection's
-  poll. The keys and values widen to BF16 (exactly, from FP8) for BF16
+  poll. A full layer's one pass at 5-8 rows pipelines its pages by one
+  (the next page's q.k after this page's p.v) through a ring of
+  ``NBUF + 1``. The keys and values widen to BF16 (exactly, from FP8) for BF16
   WMMAs. The cached keys take a base-2 softmax of fixed reference 0 (no
   running maximum: the norms bound a score, see attn_stage), with no masks
   on a page every row sees in full. The last split also takes the
@@ -463,7 +465,19 @@ def _issue_page(k_cache, v_cache, table, page, last, g, k_slot, v_slot):
     """Start loading logical page ``page``'s K and V tiles of KV head ``g``.
     A page past ``last`` loads ``last`` again, so that every step issues the
     same two loads and waits for the same count (its keys are masked)."""
-    physical = gl.load(table + gl.minimum(page, last)).to(gl.int64)
+    _issue_physical(k_cache, v_cache, _physical(table, page, last), g, k_slot, v_slot)
+
+
+@gluon.jit
+def _physical(table, page, last):
+    """Physical page of logical page ``page`` (``last``'s past it)."""
+    return gl.load(table + gl.minimum(page, last)).to(gl.int64)
+
+
+@gluon.jit
+def _issue_physical(k_cache, v_cache, physical, g, k_slot, v_slot):
+    """Start loading physical page ``physical``'s K and V tiles of KV head
+    ``g``."""
     at = physical * (PAGE * KV_STRIDE) + g * HEAD
     _issue_tile(k_cache + at, k_slot)
     _issue_tile(v_cache + at, v_slot)
@@ -635,6 +649,12 @@ def attn_stage(
     PASSES: gl.constexpr = QM // QP
     gl.static_assert(PASSES <= 2, "at most two passes of 64 rows")
     nw: gl.constexpr = gl.num_warps()
+    # A full layer's one pass at 5-8 rows (the row tiles on half the
+    # waves, the page's two 32-key halves on the other half) pipelines its
+    # pages by one (see below) and keeps one page more in the ring, so as
+    # many loads stay in flight past the page it computes on.
+    PIPELINED: gl.constexpr = (PASSES == 1) & (LAYER_WINDOW == 0) & (nw == 2 * (QP // 16))
+    RING: gl.constexpr = NBUF + 1 if PIPELINED else NBUF
     qk_mma: gl.constexpr = _mma(QP, PAGE, nw)
     pv_mma: gl.constexpr = _mma(QP, HEAD, nw)
     q_op: gl.constexpr = gl.DotOperandLayout(0, qk_mma, 8)
@@ -683,10 +703,10 @@ def attn_stage(
     # The first pages load before the poll: they do not depend on this
     # launch, and they arrive while the projections run.
     k_ring = gl.allocate_shared_memory(
-        kv_dtype, [NBUF, PAGE, HEAD], _k_smem(kv_dtype.primitive_bitwidth)
+        kv_dtype, [RING, PAGE, HEAD], _k_smem(kv_dtype.primitive_bitwidth)
     )
-    v_ring = gl.allocate_shared_memory(kv_dtype, [NBUF, PAGE, HEAD], _v_smem())
-    for i in gl.static_range(NBUF - 1):
+    v_ring = gl.allocate_shared_memory(kv_dtype, [RING, PAGE, HEAD], _v_smem())
+    for i in gl.static_range(RING - 1):
         _issue_page(
             k_cache, v_cache, table, p0 + i, last, g, k_ring.index(i), v_ring.index(i)
         )
@@ -811,22 +831,22 @@ def attn_stage(
             acca = gl.zeros([2, QP, HEAD], gl.float32, pv3b)
             accb = gl.zeros([2, QP, HEAD], gl.float32, pv3b)
             for page in range(p0, p1):
-                b = (page - p0) % NBUF
+                b = (page - p0) % RING
                 # Every wave is done with the slot the next load refills (the
                 # page before this one's).
                 gl.barrier()
-                ahead = (b + NBUF - 1) % NBUF
+                ahead = (b + RING - 1) % RING
                 _issue_page(
                     k_cache,
                     v_cache,
                     table,
-                    page + NBUF - 1,
+                    page + RING - 1,
                     last,
                     g,
                     k_ring.index(ahead),
                     v_ring.index(ahead),
                 )
-                tdm.async_wait(2 * (NBUF - 1))
+                tdm.async_wait(2 * (RING - 1))
                 gl.barrier()
                 kh = (
                     k_ring.index(b).reshape([2, HK2, HEAD]).permute([0, 2, 1]).load(k_op3b)
@@ -902,16 +922,16 @@ def attn_stage(
                 q1h = gl.convert_layout(q1, gl.DotOperandLayout(0, qkh, 8))
                 row_first1_h = gl.convert_layout(row_first1, gl.SliceLayout(1, qkh))
             for page in range(p0, p1):
-                b = (page - p0) % NBUF
+                b = (page - p0) % RING
                 # Every wave is done with the slot the next load refills (the page
                 # before this one's).
                 gl.barrier()
-                ahead = (b + NBUF - 1) % NBUF
+                ahead = (b + RING - 1) % RING
                 _issue_page(
                     k_cache,
                     v_cache,
                     table,
-                    page + NBUF - 1,
+                    page + RING - 1,
                     last,
                     g,
                     k_ring.index(ahead),
@@ -919,7 +939,7 @@ def attn_stage(
                 )
                 # This page's tiles are in once the later pages' loads are the only
                 # ones in flight; another wave loaded part of each tile.
-                tdm.async_wait(2 * (NBUF - 1))
+                tdm.async_wait(2 * (RING - 1))
                 gl.barrier()
                 for hh in gl.static_range(2):
                     keys = (
@@ -951,7 +971,7 @@ def attn_stage(
                             lp1, acc1 = _half_step(
                                 q1h, keys, values, valid1, lp1, acc1, qkh, True
                             )
-    elif (PASSES == 1) & (LAYER_WINDOW == 0) & (nw == 2 * (QP // 16)):
+    elif PIPELINED:
         # One pass (up to 8 rows) of a full layer: the row tiles take half
         # the waves, and the other half took the page's other 32 keys, so
         # every page's weights crossed the waves through LDS on their way to
@@ -984,33 +1004,52 @@ def attn_stage(
             vkey3 = hv[:, None, None] * HK + jv[None, :, None]
             lp3 = gl.zeros([2, QP, HK], gl.float32, qk3)
             acc3 = gl.zeros([2, QP, HEAD], gl.float32, pv3)
+            # Software-pipelined by one page: a step's q.k is the next
+            # page's, so its WMMAs overlap this page's exp2 and p.v (with
+            # two waves a SIMD, one page's dependent chain left it idle).
+            # The ring holds this page's V, the next page's K and V, and
+            # the page loading after them.
+            tdm.async_wait(2 * (RING - 2))
+            gl.barrier()
+            scores3 = cdna5.wmma(
+                q_halves,
+                k_ring.index(0)
+                .reshape([2, HK, HEAD])
+                .permute([0, 2, 1])
+                .load(k_op3)
+                .to(gl.bfloat16),
+                gl.zeros([2, QP, HK], gl.float32, qk3),
+            )
+            physical = _physical(table, p0 + RING - 1, last)
             for page in range(p0, p1):
-                b = (page - p0) % NBUF
+                b = (page - p0) % RING
                 # Every wave is done with the slot the next load refills (the
                 # page before this one's).
                 gl.barrier()
-                ahead = (b + NBUF - 1) % NBUF
-                _issue_page(
+                ahead = (b + RING - 1) % RING
+                _issue_physical(
                     k_cache,
                     v_cache,
-                    table,
-                    page + NBUF - 1,
-                    last,
+                    physical,
                     g,
                     k_ring.index(ahead),
                     v_ring.index(ahead),
                 )
-                # This page's tiles are in once the pages after it are the only
-                # loads in flight; another wave loaded part of each tile.
-                tdm.async_wait(2 * (NBUF - 1))
+                # The page table entry for the next step's load, read a step
+                # ahead, off the step's chain (393k, 8 rows: -2 us; the other
+                # loops measured no gain).
+                physical = _physical(table, page + RING, last)
+                # The next page's tiles are in once the pages after it are the
+                # only loads in flight; another wave loaded part of each tile.
+                # Past the split it is a repeat of the last page, whose scores
+                # go unused.
+                tdm.async_wait(2 * (RING - 2))
                 gl.barrier()
-                keys3 = (
-                    k_ring.index(b).reshape([2, HK, HEAD]).permute([0, 2, 1]).load(k_op3)
-                ).to(gl.bfloat16)
+                # This page's p.v first, then the next page's q.k: the V and K
+                # operands are not live at once.
                 values3 = v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(
                     gl.bfloat16
                 )
-                scores3 = cdna5.wmma(q_halves, keys3, gl.zeros([2, QP, HK], gl.float32, qk3))
                 p3 = gl.exp2(scores3 * QK_SCALE)
                 if page * PAGE + PAGE > L0:
                     # Slots past L0 may hold anything, NaN included: their
@@ -1020,6 +1059,15 @@ def attn_stage(
                 lp3 = lp3 + p3
                 acc3 = cdna5.wmma(
                     gl.convert_layout(p3.to(gl.bfloat16), p_op3), values3, acc3
+                )
+                keys3 = (
+                    k_ring.index((b + 1) % RING)
+                    .reshape([2, HK, HEAD])
+                    .permute([0, 2, 1])
+                    .load(k_op3)
+                ).to(gl.bfloat16)
+                scores3 = cdna5.wmma(
+                    q_halves, keys3, gl.zeros([2, QP, HK], gl.float32, qk3)
                 )
             # The cross-wave sums may use the ring's LDS as scratch.
             tdm.async_wait(0)
@@ -1056,16 +1104,16 @@ def attn_stage(
                 lp = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
                 lp1 = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
             for page in range(p0, p1):
-                b = (page - p0) % NBUF
+                b = (page - p0) % RING
                 # Every wave is done with the slot the next load refills (the page
                 # before this one's).
                 gl.barrier()
-                ahead = (b + NBUF - 1) % NBUF
+                ahead = (b + RING - 1) % RING
                 _issue_page(
                     k_cache,
                     v_cache,
                     table,
-                    page + NBUF - 1,
+                    page + RING - 1,
                     last,
                     g,
                     k_ring.index(ahead),
@@ -1073,7 +1121,7 @@ def attn_stage(
                 )
                 # This page's tiles are in once the later pages' loads are the only
                 # ones in flight; another wave loaded part of each tile.
-                tdm.async_wait(2 * (NBUF - 1))
+                tdm.async_wait(2 * (RING - 1))
                 gl.barrier()
                 keys = k_ring.index(b).permute([1, 0]).load(k_op).to(gl.bfloat16)
                 values = v_ring.index(b).load(v_op).to(gl.bfloat16)
@@ -1108,16 +1156,16 @@ def attn_stage(
             lp = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
             lp1 = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
         for page in range(p0, p1):
-            b = (page - p0) % NBUF
+            b = (page - p0) % RING
             # Every wave is done with the slot the next load refills (the page
             # before this one's).
             gl.barrier()
-            ahead = (b + NBUF - 1) % NBUF
+            ahead = (b + RING - 1) % RING
             _issue_page(
                 k_cache,
                 v_cache,
                 table,
-                page + NBUF - 1,
+                page + RING - 1,
                 last,
                 g,
                 k_ring.index(ahead),
@@ -1125,7 +1173,7 @@ def attn_stage(
             )
             # This page's tiles are in once the later pages' loads are the only
             # ones in flight; another wave loaded part of each tile.
-            tdm.async_wait(2 * (NBUF - 1))
+            tdm.async_wait(2 * (RING - 1))
             gl.barrier()
             keys = k_ring.index(b).permute([1, 0]).load(k_op).to(gl.bfloat16)
             values = v_ring.index(b).load(v_op).to(gl.bfloat16)
