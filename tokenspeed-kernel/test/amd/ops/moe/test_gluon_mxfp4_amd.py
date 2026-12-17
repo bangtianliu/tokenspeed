@@ -1813,6 +1813,26 @@ def test_gfx1250_mxfp4_decode_down_n_tiles_keep_four_programs_per_cu(
     )
 
 
+@pytest.mark.parametrize(
+    "num_tokens,n_tiles", [(8, 2), (16, 4), (32, 8), (64, 2), (128, 2), (256, 2)]
+)
+def test_gfx1250_mxfp4_decode_down_n_tiles_at_muse_spark_shapes(
+    num_tokens: int, n_tiles: int
+) -> None:
+    """Muse Spark TP4 down projection (256 experts, top 8, N 4096): sparse
+    grids pair up to four programs per CU; once the routes outnumber the
+    experts the grid keeps sixteen."""
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE decode kernel")
+    device = torch.device("cuda")
+    if torch.cuda.get_device_properties(device).multi_processor_count != 256:
+        pytest.skip("the expected tiles are for a 256-CU gfx1250")
+    assert (
+        gfx1250_fused._decode_mxfp4_down_n_tiles(num_tokens * 8, 256, 4096, 128, device)
+        == n_tiles
+    )
+
+
 @pytest.mark.parametrize("num_tokens", [8, 16])
 def test_gfx1250_mxfp4_decode_paired_down_tiles_match_single(
     monkeypatch: pytest.MonkeyPatch, num_tokens: int
@@ -1838,9 +1858,11 @@ def test_gfx1250_mxfp4_decode_paired_down_tiles_match_single(
     topk_ids = topk_ids.to(torch.int32)
 
     def run(programs_per_cu: int, n_tiles: int) -> torch.Tensor:
-        monkeypatch.setattr(
-            gfx1250_fused, "_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU", programs_per_cu
-        )
+        for target in (
+            "_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU",
+            "_DECODE_MXFP4_DOWN_DENSE_PROGRAMS_PER_CU",
+        ):
+            monkeypatch.setattr(gfx1250_fused, target, programs_per_cu)
         assert (
             gfx1250_fused._decode_mxfp4_down_n_tiles(
                 num_tokens * top_k, num_experts, hidden_size, 128, hidden_states.device

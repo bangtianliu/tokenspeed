@@ -313,7 +313,6 @@ def _worker(
                 w_next,
                 plan.key,
                 me,
-                attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
                 window,
                 not full,
             )
@@ -481,6 +480,46 @@ def test_one_row_refuses_the_hand_off():
         layer.layer_plan(
             full=False, rows=1, chain=1, proj_in=True, proj_out=False, next_full=False
         )
+
+
+@pytest.mark.parametrize("rows, chain", [(4, 2), (8, 4), (8, 8), (16, 8), (16, 16)])
+def test_sliding_attention_of_two_requests_stays_off_the_gate_ctas(rows, chain):
+    # A hand-off launch places the gate's weight stream before attention on
+    # its CTAs: up to two requests, a sliding layer's attention tasks keep
+    # off them, so its merge does not wait on splits started late.
+    plan = layer.layer_plan(
+        full=False, rows=rows, chain=chain, proj_in=True, proj_out=True, next_full=False
+    )
+    stages = {st.name: st for st in plan.stages}
+    gate = {(stages["gate"].base + t) % plan.grid for t in range(stages["gate"].tasks)}
+    attn = stages["attn"]
+    assert attn.tasks == rows // chain * KV_HEADS * attention.sliding_splits(
+        rows, chain
+    )
+    assert not gate & {(attn.base + t) % plan.grid for t in range(attn.tasks)}
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rows, chain", [(1, 1), (8, 4), (16, 8), (16, 16)])
+def test_kernel_takes_its_split_count_from_the_plan(full, rows, chain):
+    # The kernel has no split-count argument: a launcher cannot pass one the
+    # plan's attn tasks were not laid out for (the merge would poll splits
+    # no task writes).
+    plan = layer.layer_plan(
+        full=full,
+        rows=rows,
+        chain=chain,
+        proj_in=rows > 1,
+        proj_out=rows > 1,
+        next_full=False,
+    )
+    want = attention.FULL_SPLITS if full else attention.sliding_splits(rows, chain)
+    assert attention.plan_splits(plan.key) == want
+
+
+def test_sliding_splits_refuses_a_partial_request():
+    with pytest.raises(ValueError, match="whole requests"):
+        attention.sliding_splits(12, 8)
 
 
 def test_check_asm_registers_refuses_high_vgprs_in_asm():

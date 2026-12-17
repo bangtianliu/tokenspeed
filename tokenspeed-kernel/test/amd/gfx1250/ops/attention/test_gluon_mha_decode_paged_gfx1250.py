@@ -227,6 +227,53 @@ def test_work_groups_sharing_pages_match_reference(
         assert torch.equal(out, again)
 
 
+RAGGED_FULL_CASES = [
+    # (seq_lens, max_seqlen_k): request counts that are and are not multiples
+    # of the XCDs, one long request among short ones, and the context limit
+    # as the bound, which sizes the most splits.
+    pytest.param([300, 9000, 65, 1500, 40, 7000, 2000, 640], 9000, id="r8"),
+    pytest.param([20000, 100, 3000], 1 << 20, id="r3-limit"),
+    pytest.param([5000] * 3 + [12000] + [70] * 12, 12000, id="r16"),
+]
+
+
+@pytest.mark.parametrize("seq_lens,max_seqlen_k", RAGGED_FULL_CASES)
+def test_full_layer_ragged_batches_match_reference(monkeypatch, seq_lens, max_seqlen_k):
+    """Full layers order each request's splits along the program ids; every
+    (request, row block, split) still runs once, over its own keys."""
+    monkeypatch.setattr(paged_decode, "_SHARED_PAGE_MIN_PAGES", 0)
+    q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, 8, 32, 4, 64, torch.bfloat16, seed=len(seq_lens)
+    )
+    out = _decode(q, k_cache, v_cache, page_table, lens, max_seqlen_k, 8, -1, None)
+    expected = _reference(q, k_cache, v_cache, page_table, lens, 8, -1)
+    torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
+    for _ in range(5):
+        again = _decode(
+            q, k_cache, v_cache, page_table, lens, max_seqlen_k, 8, -1, None
+        )
+        assert torch.equal(out, again)
+
+
+def test_full_layers_split_deeper_than_sliding_layers():
+    # Muse Spark TP4 verify on 256 CUs: four KV heads of one four-wave row
+    # block a request, a 1M-key bound.
+    pages = (1 << 20) // PAGE + 1
+    full = [
+        paged_decode.select_kv_splits(r, 4, pages, 256, 4, full_layer=True)
+        for r in (1, 2, 3, 4, 16)
+    ]
+    sliding = [
+        paged_decode.select_kv_splits(r, 4, pages, 256, 4, full_layer=False)
+        for r in (1, 2, 3, 4, 16)
+    ]
+    # Full layers round down to a power of two: 3 requests take 64, not 86.
+    assert full == [128, 128, 64, 64, 16]
+    assert sliding == [128, 64, 43, 32, 8]
+    # One-wave work-groups keep their depth.
+    assert paged_decode.select_kv_splits(4, 4, pages, 256, 1, full_layer=True) == 64
+
+
 def test_merge_moves_into_the_decode_launch_with_few_splits_per_work_group():
     # Muse Spark TP4 verify, 16 work-groups a request: one request merges in
     # the decode launch at 2 splits, not 3; four requests up to 8 splits.
@@ -250,7 +297,11 @@ def test_lengths_and_table_widths_do_not_recompile():
         [3000, 100], 8, 32, 4, 64, torch.bfloat16, seed=5
     )
     for max_seqlen_k in (3000, 3001):
-        _decode(q, k_cache, v_cache, page_table, lens, max_seqlen_k, 8, 2047, None)
+        out = _decode(
+            q, k_cache, v_cache, page_table, lens, max_seqlen_k, 8, 2047, None
+        )
+    # The split count follows the cached keys; startup warms every reduce.
+    paged_decode.warm_gluon_mha_decode_paged_reduce_gfx1250(out, None, None)
     with assert_no_triton_compile(
         paged_decode.gluon_mha_decode_paged_gfx1250,
         paged_decode.gluon_mha_decode_paged_reduce_gfx1250,
@@ -446,3 +497,55 @@ def test_malformed_output_gate_is_rejected():
         _decode(*args, _gate(1, 32, 64, seed=2), None)
     with pytest.raises(ValueError, match="output_gate must be BF16"):
         _decode(*args, _gate(1, 32, 64, seed=2).float(), 1e-5)
+
+
+def _partials(rows, num_splits, seed):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    mid_o = torch.randn(rows, 32, num_splits, 64, device="cuda", generator=g)
+    mid_lse = torch.randn(rows, 32, num_splits, device="cuda", generator=g) * 4
+    mid_lse[0, 0] = float("-inf")  # a row that sees no key
+    mid_lse[1, 1, 1:] = float("-inf")  # a row only the first split sees
+    return mid_o, mid_lse
+
+
+def _reduce(mid_o, mid_lse, gate, block_s=None):
+    output = torch.empty(mid_o.shape[0], 32, 64, device="cuda").bfloat16()
+
+    def launch(kernel, grid, *args, **kwargs):
+        if block_s is not None:
+            kwargs["BLOCK_S"] = block_s
+        kernel[grid](*args, **kwargs)
+
+    paged_decode.run_gluon_mha_decode_paged_reduce_gfx1250(
+        mid_o, mid_lse, output, gate, 1e-6 if gate is not None else None, launch=launch
+    )
+    return output
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("num_splits", [2, 4, 5, 16, 17, 33, 65, 128, 200, 512])
+def test_reduce_width_keeps_the_merge_bitwise(num_splits, gated):
+    """The reduce pads the splits to the narrowest block that holds them; its
+    merge is bitwise the one of the widest block."""
+    # Enough rows that a rounding difference shows: at a 16-split block, 2 of
+    # 128 x 32 x 64 values were 1 ULP off.
+    mid_o, mid_lse = _partials(256, num_splits, seed=num_splits)
+    gate = _gate(256, 32, 64, seed=3) if gated else None
+    narrow = _reduce(mid_o, mid_lse, gate)
+    wide = _reduce(mid_o, mid_lse, gate, block_s=paged_decode._REDUCE_BLOCK_S)
+    assert torch.equal(narrow.view(torch.int16), wide.view(torch.int16))
+    if not gated:
+        # A row no split sees merges to 0.
+        assert torch.equal(narrow[0, 0].float(), torch.zeros(64, device="cuda"))
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_warmed_reduce_compiles_for_no_split_count(gated):
+    gate = _gate(4, 32, 64, seed=4) if gated else None
+    out = torch.empty(4, 32, 64, device="cuda").bfloat16()
+    paged_decode.warm_gluon_mha_decode_paged_reduce_gfx1250(
+        out, gate, 1e-6 if gated else None
+    )
+    with assert_no_triton_compile(paged_decode.gluon_mha_decode_paged_reduce_gfx1250):
+        for num_splits in (2, 3, 5, 15, 16, 17, 31, 32, 48, 64, 65, 100, 128, 129, 512):
+            _reduce(*_partials(4, num_splits, seed=num_splits), gate)

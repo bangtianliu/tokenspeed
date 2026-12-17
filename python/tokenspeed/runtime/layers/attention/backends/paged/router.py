@@ -45,7 +45,6 @@ router with one leaf; there is no single-table special case.
 from __future__ import annotations
 
 import logging
-
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -60,7 +59,6 @@ from tokenspeed.runtime.layers.attention.backends.base import (
     PrefillRequestLayout,
     reject_bounded_replay,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.tree_verify_attention import dflash_tree_enabled
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
 )
@@ -72,6 +70,9 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GROUP_WRITE_SLOT_DTYPE,
     GroupTableSpec,
     GroupTableStacks,
+)
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify_attention import (
+    dflash_tree_enabled,
 )
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 

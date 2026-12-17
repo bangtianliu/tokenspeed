@@ -84,7 +84,12 @@ def test_fused_builder_tie_order_matches_heapq():
     """Quantized scores make many exact ties, in the pops and in the top-k."""
     g = torch.Generator(device="cuda").manual_seed(5)
     bs, steps, k = 128, 7, 16
-    cand = torch.arange(steps * k, device="cuda").view(1, steps, k).expand(bs, -1, -1).contiguous()
+    cand = (
+        torch.arange(steps * k, device="cuda")
+        .view(1, steps, k)
+        .expand(bs, -1, -1)
+        .contiguous()
+    )
     scores = torch.randint(0, 3, (bs, steps, k, k), device="cuda", generator=g).float()
     logq = torch.log_softmax(scores, -1)
     toks = torch.zeros((bs, 8), dtype=torch.int64, device="cuda")

@@ -740,7 +740,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         """Prepare the fused reduce + norm of the draft's layer boundaries.
 
         Collective: every rank prepares or declines alike, before cache
-        sizing and graph capture. Taken on gfx950 at TP4/TP8 for a BF16 draft
+        sizing and graph capture. Taken on gfx950 and gfx1250 at TP4/TP8 for a BF16 draft
         when the attention and dense groups are one group whose performance
         route is Iris and whose all-reduce is already prepared (the
         target's): the mailboxes come out of the headroom of the heap that
@@ -758,11 +758,12 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         if self.fused_reduce_norm is not None:
             return True
         # Iris needs Gluon at import time, before its support check can run.
-        if not current_platform().is_cdna4:
+        platform = current_platform()
+        if not (platform.is_cdna4 or platform.is_cdna5):
             return False
 
         from tokenspeed_kernel.ops.communication.iris import (
-            iris_lamport_residual_rmsnorm_supported,
+            iris_lamport_residual_rmsnorm_supported_for_draft,
             prepare_iris_lamport_residual_rmsnorm,
         )
 
@@ -774,7 +775,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         hidden_size = int(self.config.hidden_size)
         # The kernel's predicate decides the device, group size and width.
         if (
-            not iris_lamport_residual_rmsnorm_supported(
+            not iris_lamport_residual_rmsnorm_supported_for_draft(
                 mapping.attn.tp_size, hidden_size, torch.bfloat16
             )
             or mapping.dense.tp_group != group

@@ -28,8 +28,13 @@ fetch-bound code). ``S_PREFETCH_INST_PC_REL`` requests up to 32 lines
 (4 KiB) at once, so a stage that prefetches its code at its entry pays
 one round trip instead of one per line. The prefetches are NOPs unless
 the wave's ``MODE.SCALAR_PREFETCH_EN`` is set (``enable``, once at kernel
-entry). The code is laid out in stage order, so a fixed span from the
-stage's entry covers its body and the start of the next one.
+entry). Do not rely on that to keep a prefetch harmless elsewhere: a test
+kernel that never ran ``enable`` faulted (SQC instruction fetch) when a
+stage it shares with the layer prefetched past its code. A stage that other
+kernels also run prefetches only under an explicit ``PREFETCH`` constexpr,
+which only the layer kernel sets. The code is laid out in stage order, so a
+fixed span from the stage's entry covers its body and the start of the next
+one.
 
 A prefetch must stay inside the code object: one that reaches an
 unmapped address faults the launch (an aperture violation at TP4, a hung
@@ -99,7 +104,11 @@ def _pad_asm(span):
     # One line per 4-byte s_nop, not a .fill: the compiler sizes inline asm
     # by its lines, and branch relaxation must not underestimate this block.
     # 1 KiB beyond SPAN covers the 128-byte rounding of prefetch addresses.
-    return "s_branch 1f\n" + "s_nop 0\n" * ((int(span) + 1024) // 4) + "1:\ns_mov_b32 $0, 0"
+    return (
+        "s_branch 1f\n"
+        + "s_nop 0\n" * ((int(span) + 1024) // 4)
+        + "1:\ns_mov_b32 $0, 0"
+    )
 
 
 @gluon.jit

@@ -30,8 +30,7 @@ import re
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache, mailbox
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     dims,
@@ -141,13 +140,19 @@ def check_instruction_prefetch(amdgcn: str) -> None:
     lines = amdgcn.splitlines()
     # icache.enable writes MODE back whole: a setreg of MODE loads the
     # VGPR-MSB bits from the value's bits 19:12, so bit 24 alone clears them.
-    clobber = [n for n, line in enumerate(lines) if "hwreg(HW_REG_WAVE_MODE, 24," in line]
+    clobber = [
+        n for n, line in enumerate(lines) if "hwreg(HW_REG_WAVE_MODE, 24," in line
+    ]
     if clobber:
         raise RuntimeError(
             "the Muse Spark gfx1250 layer writes MODE bit 24 alone, which clears "
             f"the VGPR-MSB bits (amdgcn lines {clobber[:4]})"
         )
-    enable = [n for n, line in enumerate(lines) if "s_setreg_b32 hwreg(HW_REG_WAVE_MODE), " in line]
+    enable = [
+        n
+        for n, line in enumerate(lines)
+        if "s_setreg_b32 hwreg(HW_REG_WAVE_MODE), " in line
+    ]
     prefetch = [n for n, line in enumerate(lines) if "s_prefetch_inst_pc_rel" in line]
     nops, pad = 0, []
     for n, line in enumerate(lines):
@@ -377,7 +382,6 @@ def launch_gluon_muse_spark_layer_gfx1250(
         None if warm_next is None else warm_next.qkvg,
         plan.key,
         weights.rank,
-        attention.FULL_SPLITS if weights.full else attention.SLIDING_SPLITS,
         0 if weights.full else layer.WINDOW,
         # The sliding layers rotate q and k; the full-attention ones are NoPE.
         not weights.full,

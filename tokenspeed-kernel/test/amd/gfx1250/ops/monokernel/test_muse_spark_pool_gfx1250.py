@@ -62,8 +62,10 @@ def pool_kernel(scratch, step, bases, w, PLAN: gl.constexpr, RANK: gl.constexpr)
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "pool")
+    desc, ring = moe_pool.pool_ring(w)
     if active:
-        moe_pool.pool_stage(mb, task, w, "pool")
+        moe_pool.pool_prefetch(task, desc, ring)
+        moe_pool.pool_stage(mb, task, desc, ring, "pool")
     task, active = schedule.stage_task(PLAN, "pred")
     if active:
         moe_pool.pred_stage(mb, task, RANK, "pred")

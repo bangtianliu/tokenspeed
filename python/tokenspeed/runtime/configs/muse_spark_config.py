@@ -46,6 +46,7 @@ class MuseSparkConfig(PretrainedConfig):
         projector_hidden_size: int,
         projector_hidden_act: str,
         decode_monokernel: bool = False,
+        decode_monokernel_max_rows: int | None = None,
         **kwargs,
     ) -> None:
         text = dict(text_config)
@@ -53,6 +54,10 @@ class MuseSparkConfig(PretrainedConfig):
         # monokernel class. ModelConfig sets it from --decode-monokernel;
         # checkpoints do not hold it.
         self.decode_monokernel = bool(decode_monokernel)
+        # The most rows a decode monokernel launch serves
+        # (--decode-monokernel-max-rows; None without the switch). ModelConfig
+        # sets it with the switch.
+        self.decode_monokernel_max_rows = decode_monokernel_max_rows
         self.vision_config = dict(vision_config)
         self.audio_config = dict(audio_config)
         self.image_token_id = image_token_id

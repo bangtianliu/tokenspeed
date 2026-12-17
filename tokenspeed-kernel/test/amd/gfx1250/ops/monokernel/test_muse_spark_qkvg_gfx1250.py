@@ -163,12 +163,21 @@ def test_gate_split_across_launches_matches_the_whole_gate_bit_for_bit(rows):
     scratch = torch.zeros(gnext_plan.scratch_pairs, dtype=torch.int64, device="cuda")
     for r in range(rows):
         fill(scratch, gnext_plan, "anx", a[r].view(torch.int32).cuda(), tag, row=r)
-    proj = torch.full((rows, int(qkvg.PROJ_WORDS)), -1, dtype=torch.int32, device="cuda")
+    proj = torch.full(
+        (rows, int(qkvg.PROJ_WORDS)), -1, dtype=torch.int32, device="cuda"
+    )
     w_dev = w.cuda()
     step_t = torch.full((1,), step, dtype=torch.int32, device="cuda")
     gate_split_kernel[(256,)](
-        scratch, step_t, w_dev, a.cuda(), HIDDEN, proj, gnext_plan.key,
-        num_warps=dims.NUM_WARPS, **extern_compile_options(),
+        scratch,
+        step_t,
+        w_dev,
+        a.cuda(),
+        HIDDEN,
+        proj,
+        gnext_plan.key,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
     )
     cont_plan = Plan(
         grid=256,
@@ -179,8 +188,15 @@ def test_gate_split_across_launches_matches_the_whole_gate_bit_for_bit(rows):
     )
     scratch = torch.zeros(cont_plan.scratch_pairs, dtype=torch.int64, device="cuda")
     gate_split_kernel[(256,)](
-        scratch, step_t, w_dev, a.cuda(), HIDDEN, proj, cont_plan.key,
-        num_warps=dims.NUM_WARPS, **extern_compile_options(),
+        scratch,
+        step_t,
+        w_dev,
+        a.cuda(),
+        HIDDEN,
+        proj,
+        cont_plan.key,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
     )
     torch.cuda.synchronize()
     n = KSPLIT * (QKVG - GATE_ROW)
@@ -201,7 +217,9 @@ def test_gate_split_runs_only_into_a_full_attention_layer():
 
     out = names(full=False, proj_in=False, proj_out=True, next_full=True)
     assert out[-2:] == ["qnext", "gnext"]
-    assert "gnext" not in names(full=False, proj_in=False, proj_out=True, next_full=False)
+    assert "gnext" not in names(
+        full=False, proj_in=False, proj_out=True, next_full=False
+    )
     got = names(full=True, proj_in=True, proj_out=False, next_full=False)
     assert "gatec" in got and "gate" not in got
     for full, proj_in in ((False, True), (True, False), (False, False)):
@@ -246,4 +264,3 @@ def test_head_tasks_share_no_cta_with_an_earlier_stage(rows):
             for s in plan.stages[: names.index("head")]:
                 shared = ctas & {(s.base + t) % G for t in range(s.tasks)}
                 assert not shared, (full, proj_in, proj_out, s.name, sorted(shared))
-

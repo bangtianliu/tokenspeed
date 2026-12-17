@@ -691,11 +691,14 @@ def _decode_attention_cpu(
     block_draft,
     **kwargs
 ):
-    """CPU stand-in for single-token decode attention, using its public ABI."""
-    assert not block_draft and kwargs["max_seqlen_q"] == 1
+    """CPU stand-in for decode attention, using its public ABI: one token or a
+    causal verify chain of ``max_seqlen_q`` rows a request."""
+    assert not block_draft
+    rows = kwargs["max_seqlen_q"]
+    assert q.shape[0] == rows * cache_seqlens.shape[0]
     return _cached_attention_cpu(
         q=q,
-        cu_seqlens_q=torch.arange(q.shape[0] + 1),
+        cu_seqlens_q=torch.arange(0, q.shape[0] + 1, rows),
         k_cache=k_cache,
         v_cache=v_cache,
         page_table=page_table,
@@ -707,7 +710,8 @@ def _decode_attention_cpu(
 @pytest.mark.parametrize("window", [-1, 2])
 @pytest.mark.parametrize("width", [1, 16])
 @pytest.mark.parametrize("heads", [(12, 2, 1), (48, 8, 8)])
-# A plan may send a mixed batch's single-token decode rows to decode attention.
+# A plan may send a mixed batch's decode rows, one token or a verify chain of
+# ``width`` rows, to decode attention.
 @pytest.mark.parametrize("mixed_decode", [False, True])
 def test_mixed_forward_keeps_decode_history_and_drops_only_padding(
     monkeypatch, window, width, heads, mixed_decode

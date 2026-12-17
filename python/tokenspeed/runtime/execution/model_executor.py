@@ -101,9 +101,6 @@ from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
-from tokenspeed.runtime.layers.attention.backends.paged.tree_verify_attention import (
-    dflash_tree_enabled,
-)
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
     ForwardLogprobs,
@@ -126,6 +123,9 @@ from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
 )
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeVerifyInputs,
+)
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify_attention import (
+    dflash_tree_enabled,
 )
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter

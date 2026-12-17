@@ -45,6 +45,7 @@ def gemv_kernel(
     BK: gl.constexpr,
     TILES: gl.constexpr,
     BUFFERS: gl.constexpr,
+    SPREAD: gl.constexpr,
 ):
     """One task a CTA: rows ``BN`` at axis 0, K range ``TILES * BK`` at axis
     1. The weight prefetch issues before the activation rows are stored, as
@@ -56,7 +57,7 @@ def gemv_kernel(
     ring = gemv.weight_ring(desc, BUFFERS)
     gemv.prefetch(desc, ring, n0, k0, TILES)
     xs = gemv.row_buffer(BK, TILES)
-    gemv.store_rows(xs, x, rows, K, k0)
+    gemv.store_rows(xs, x, rows, K, k0, SPREAD)
     gl.barrier()
     acc = gemv.gemv(xs, desc, ring, n0, k0)
     r, c = gemv.result_indices(acc)
@@ -64,12 +65,12 @@ def gemv_kernel(
     gl.store(out + offsets, acc, mask=(r < rows)[:, None])
 
 
-def _run(x, w, rows, bn, bk, tiles, buffers):
+def _run(x, w, rows, bn, bk, tiles, buffers, spread):
     n, k = w.shape
     splits = k // (tiles * bk)
     out = torch.zeros(splits, 16, n, device="cuda")
     gemv_kernel[(n // bn, splits)](
-        x, w, out, rows, n, k, bn, bk, tiles, buffers, num_warps=bn // 16
+        x, w, out, rows, n, k, bn, bk, tiles, buffers, spread, num_warps=bn // 16
     )
     return out[:, :rows]
 
@@ -79,25 +80,29 @@ def _run(x, w, rows, bn, bk, tiles, buffers):
     [(64, 256, 2, 4), (64, 128, 8, 4), (128, 128, 4, 6), (32, 256, 1, 2)],
 )
 @pytest.mark.parametrize("rows", [1, 3, 8, 16])
-def test_gemv_matches_fp32_reference(rows, bn, bk, tiles, buffers):
+@pytest.mark.parametrize("spread", [False, True])
+def test_gemv_matches_fp32_reference(rows, bn, bk, tiles, buffers, spread):
     g = torch.Generator(device="cuda").manual_seed(rows * 1000 + bn + bk + tiles)
     n, k = 256, 2048
     w = (torch.randn(n, k, device="cuda", generator=g) * 0.05).bfloat16()
     x = torch.randn(rows, k, device="cuda", generator=g).bfloat16()
-    parts = _run(x, w, rows, bn, bk, tiles, buffers)
+    parts = _run(x, w, rows, bn, bk, tiles, buffers, spread)
     want = x.float() @ w.float().T
     # Each split is one FP32 chain over its K range; the reference sums in
     # another order.
     torch.testing.assert_close(parts.sum(0), want, rtol=1e-5, atol=2e-5)
     # A row's result does not depend on the other rows.
-    alone = _run(x[-1:].contiguous(), w, 1, bn, bk, tiles, buffers)
+    alone = _run(x[-1:].contiguous(), w, 1, bn, bk, tiles, buffers, spread)
     assert torch.equal(alone[:, 0], parts[:, -1])
+    # Either load layout stores the same rows: the same sums, bit for bit.
+    other = _run(x, w, rows, bn, bk, tiles, buffers, not spread)
+    assert torch.equal(other, parts)
 
 
 def test_rows_do_not_recompile():
     w = torch.randn(256, 2048, device="cuda").bfloat16()
     x = torch.randn(16, 2048, device="cuda").bfloat16()
-    _run(x, w, 1, 64, 256, 2, 4)
+    _run(x, w, 1, 64, 256, 2, 4, False)
     with assert_no_triton_compile(gemv_kernel):
         for rows in (2, 5, 16):
-            _run(x, w, rows, 64, 256, 2, 4)
+            _run(x, w, rows, 64, 256, 2, 4, False)

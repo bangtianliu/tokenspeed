@@ -139,10 +139,14 @@ def _tree_verify_attn_kernel(
         in_window = (pos >= prefix) & in_range
         bit = tl.where(in_window, pos - prefix, 0)
         visible = in_prefix | (in_window & (((mask >> bit) & 1) != 0))
-        page = tl.load(page_table_ptr + b * s_pt + pos // PAGE, mask=in_range, other=0).to(tl.int64)
+        page = tl.load(
+            page_table_ptr + b * s_pt + pos // PAGE, mask=in_range, other=0
+        ).to(tl.int64)
         slot = pos % PAGE
         k_off = page * s_k_page + slot * s_k_slot + kv_head * s_k_head
-        k = tl.load(k_ptr + k_off[:, None] + d[None, :], mask=visible[:, None], other=0.0).to(tl.float32)
+        k = tl.load(
+            k_ptr + k_off[:, None] + d[None, :], mask=visible[:, None], other=0.0
+        ).to(tl.float32)
         s = tl.sum(k * q[None, :], axis=1) * k_scale
         s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=0))
@@ -151,12 +155,17 @@ def _tree_verify_attn_kernel(
         alpha = tl.exp(m_i - m_safe)
         p = tl.exp(s - m_safe)
         v_off = page * s_v_page + slot * s_v_slot + kv_head * s_v_head
-        v = tl.load(v_ptr + v_off[:, None] + d[None, :], mask=visible[:, None], other=0.0).to(tl.float32)
+        v = tl.load(
+            v_ptr + v_off[:, None] + d[None, :], mask=visible[:, None], other=0.0
+        ).to(tl.float32)
         acc = acc * alpha + tl.sum(p[:, None] * v, axis=0) * v_scale
         l_i = l_i * alpha + tl.sum(p, axis=0)
         m_i = m_new
     out = acc / tl.where(l_i > 0, l_i, 1.0)
-    tl.store(out_ptr + row.to(tl.int64) * s_o_row + head * s_o_head + d, out.to(out_ptr.dtype.element_ty))
+    tl.store(
+        out_ptr + row.to(tl.int64) * s_o_row + head * s_o_head + d,
+        out.to(out_ptr.dtype.element_ty),
+    )
 
 
 def tree_verify_paged_attention(
@@ -231,8 +240,17 @@ def tree_verify_paged_attention(
 
 
 def tree_verify_reference(
-    q, k_cache, v_cache, page_table, seq_lens, mask, num_nodes, sm_scale, window_left=-1,
-    k_scale=1.0, v_scale=1.0,
+    q,
+    k_cache,
+    v_cache,
+    page_table,
+    seq_lens,
+    mask,
+    num_nodes,
+    sm_scale,
+    window_left=-1,
+    k_scale=1.0,
+    v_scale=1.0,
 ) -> torch.Tensor:
     """FP32 torch reference of :func:`tree_verify_paged_attention`."""
     rows, hq, dim = q.shape
@@ -248,7 +266,9 @@ def tree_verify_reference(
         depth = bin(m & ((1 << num_nodes) - 1)).count("1") - 1
         qpos = prefix + depth
         lo = 0 if window_left < 0 else max(0, qpos - window_left)
-        keys = list(range(lo, prefix)) + [prefix + j for j in range(num_nodes) if (m >> j) & 1]
+        keys = list(range(lo, prefix)) + [
+            prefix + j for j in range(num_nodes) if (m >> j) & 1
+        ]
         pos = torch.tensor(keys, dtype=torch.long, device=q.device)
         pages = page_table[b, pos // page].long()
         slots = pos % page

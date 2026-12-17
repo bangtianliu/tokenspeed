@@ -469,12 +469,15 @@ if is_cdna5():
         print("the poll returned")
         """)
 
-    def test_a_flag_that_is_never_raised_stops_and_records(tmp_path):
+    # Payload 0: a pair a producer has tagged but not raised; 0xBEEF: a
+    # pair of the current tag with a garbage payload.
+    @pytest.mark.parametrize("payload", [0, 0xBEEF])
+    def test_a_flag_that_is_never_raised_stops_and_records(tmp_path, payload):
         """A missing flag traps and records its pair, even if its tag matches."""
         script = tmp_path / "stuck_flag.py"
         script.write_text(_STUCK_FLAG)
         path = tmp_path / "stuck_flag.bin"
-        observed = launch_tag(5, 3) << 32
+        observed = (launch_tag(5, 3) << 32) | payload
         result = subprocess.run(
             [sys.executable, str(script), str(path), str(observed)],
             capture_output=True,
@@ -500,12 +503,13 @@ if is_cdna5():
         assert rec["cta"] == 1
         assert rec["expected"] == launch_tag(5, 3)
         assert rec["observed"] == observed >> 32
-        assert rec["payload"] == 0
+        assert rec["payload"] == payload
         pair = (rec["address"] - head["scratch_ptr"]) // 8
         assert stuck.locate(plan, pair) == ("flag", 1, 37, 0)
-        # The current tag with another payload is no flag that a producer
-        # writes: the poll stops at once instead of waiting out its bound.
-        assert rec["trap"] >= rec["start"]
+        # The current tag with another payload is no flag: wave 0 waits for
+        # the whole pair (tag << 32) | 1 and traps past its bound.
+        assert rec["wave"] == 0
+        assert rec["trap"] > rec["start"]
 
     # Mailbox.check_parity: a launch fails stop when its peer-region parity
     # repeats the last launch's (the copies must alternate, see Peers).

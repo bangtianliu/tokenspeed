@@ -257,7 +257,9 @@ def _spawn(row_counts: tuple[int, ...], present) -> None:
     )
 
 
-@pytest.mark.parametrize("rows", [1, 3, 8, 16])
+# 9 and 12: 4 rows a router task (moe_route.router_rows), 9 with a task's
+# second pair past the last row.
+@pytest.mark.parametrize("rows", [1, 3, 8, 9, 12, 16])
 def test_routing_sums_the_ranks_partial_logits_and_picks_the_top_8(rows: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")

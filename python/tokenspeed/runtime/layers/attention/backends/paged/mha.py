@@ -567,15 +567,8 @@ class MHAAttnBackend(PagedAttentionBackend):
                 pdl_enabled(),
             )
 
-        scale_kwargs = {}
-        if self.is_mxfp8:
-            q, q_sf = self._quantize_mxfp8_tokens(q)
-            k_sf, v_sf = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
-            scale_kwargs = dict(q_scale=q_sf, k_scale=k_sf, v_scale=v_sf)
-        elif self.is_fp8:
-            # A no-op on the prologue's decode query (see query_dtype).
-            q = q.to(self.kv_cache_dtype)
-            scale_kwargs = _fp8_scale_kwargs(layer)
+        # A no-op cast on the prologue's FP8 decode query (see query_dtype).
+        q, scale_kwargs = self._cache_format_query(q, layer, token_to_kv_pool)
 
         k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
         sinks = kwargs.get("sinks")
@@ -807,11 +800,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             sinks=sinks,
         )
         extend_mode = plan.get("extend_mode", "prewrite")
-        if (
-            metadata.is_mixed
-            and plan.get("mixed_decode", False)
-            and self.spec_num_tokens == 1
-        ):
+        if metadata.is_mixed and plan.get("mixed_decode", False):
             return self._forward_mixed(q, layer, token_to_kv_pool, metadata, sinks)
         if (
             not metadata.is_mixed
@@ -836,7 +825,10 @@ class MHAAttnBackend(PagedAttentionBackend):
         sinks: torch.Tensor | None,
     ) -> torch.Tensor:
         """Prefill attention for the leading extends, decode attention for the
-        trailing single-token rows."""
+        trailing decode requests: one token or a verify chain of
+        ``spec_num_tokens`` rows each. Decode attention splits each request's
+        keys by the decode batch alone; inside the extend, a prefill chunk's
+        row blocks would leave a long decode request one work-group a head."""
         n = metadata.num_extends
         (q,) = _slice_extend_inputs(metadata, q)
         prefill_tokens = metadata.cu_extend_seq_lens_cpu[n]
@@ -856,9 +848,12 @@ class MHAAttnBackend(PagedAttentionBackend):
         prefill_output = self._forward_extend(
             q[:prefill_tokens], layer, token_to_kv_pool, prefill_metadata, sinks
         )
+        decode_q, scale_kwargs = self._cache_format_query(
+            q[prefill_tokens:], layer, token_to_kv_pool
+        )
         k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
         decode_output = mha_decode_with_kvcache(
-            q=q[prefill_tokens:],
+            q=decode_q,
             k_cache=k_cache,
             v_cache=v_cache,
             page_table=metadata.page_table[n:],
@@ -867,9 +862,10 @@ class MHAAttnBackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             sinks=sinks,
             max_seqlen_k=self.max_context_len,
-            max_seqlen_q=1,
+            max_seqlen_q=self.spec_num_tokens,
             block_draft=False,
             solution=self.kernel_solution,
+            **scale_kwargs,
         )
         decode_output = decode_output.reshape(
             -1, layer.tp_q_head_num * layer.v_head_dim
@@ -911,14 +907,7 @@ class MHAAttnBackend(PagedAttentionBackend):
     ) -> torch.Tensor:
         (q,) = _slice_extend_inputs(metadata, q)
 
-        scale_kwargs = {}
-        if self.is_mxfp8:
-            q, q_sf = self._quantize_mxfp8_tokens(q)
-            k_sf, v_sf = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
-            scale_kwargs = dict(q_scale=q_sf, k_scale=k_sf, v_scale=v_sf)
-        elif self.is_fp8:
-            q = q.to(self.kv_cache_dtype)
-            scale_kwargs = _fp8_scale_kwargs(layer)
+        q, scale_kwargs = self._cache_format_query(q, layer, token_to_kv_pool)
 
         k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
         output = mha_extend_with_kvcache(
@@ -939,6 +928,19 @@ class MHAAttnBackend(PagedAttentionBackend):
             **scale_kwargs,
         )
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def _cache_format_query(
+        self, q: torch.Tensor, layer: PagedAttention, token_to_kv_pool
+    ) -> tuple[torch.Tensor, dict]:
+        """The query in the cache's format, and the scale arguments the
+        attention kernel reads the cache with."""
+        if self.is_mxfp8:
+            q, q_sf = self._quantize_mxfp8_tokens(q)
+            k_sf, v_sf = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+            return q, dict(q_scale=q_sf, k_scale=k_sf, v_scale=v_sf)
+        if self.is_fp8:
+            return q.to(self.kv_cache_dtype), _fp8_scale_kwargs(layer)
+        return q, {}
 
     # ------------------------------------------------------------------
     # MXFP8 helpers

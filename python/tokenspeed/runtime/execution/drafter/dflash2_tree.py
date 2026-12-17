@@ -156,7 +156,9 @@ def chain_parents(out_parents: torch.Tensor) -> None:
     """Write the chain ``parent[i] = i - 1`` into ``[bs, N]`` parents."""
     n = out_parents.shape[1]
     out_parents.copy_(
-        torch.arange(-1, n - 1, dtype=out_parents.dtype, device=out_parents.device).expand_as(out_parents)
+        torch.arange(
+            -1, n - 1, dtype=out_parents.dtype, device=out_parents.device
+        ).expand_as(out_parents)
     )
 
 
@@ -230,7 +232,9 @@ def _lattice_tree_kernel(
 
     tl.store(par_ptr + b * s_pb, -1)
     for n in tl.static_range(N - 1):
-        logp = tl.where(f_live, tl.where(f_logp != f_logp, -1e30, f_logp), float("-inf"))
+        logp = tl.where(
+            f_live, tl.where(f_logp != f_logp, -1e30, f_logp), float("-inf")
+        )
         best = tl.max(logp, axis=0)
         tie = f_live & (logp == best)
         code = f_step * (K * N) + f_lane * N + (f_par + 1)
@@ -263,7 +267,9 @@ def _lattice_tree_kernel(
                 cpick = tl.min(tl.where(avail & (rank == cbest), lanes, KP), axis=0)
                 cv = tl.sum(tl.where(lanes == cpick, lq, 0.0), axis=0)
                 at = slot == C * (n + 1) + c
-                f_logp = tl.where(at, tl.where(has_next, picked + cv, float("-inf")), f_logp)
+                f_logp = tl.where(
+                    at, tl.where(has_next, picked + cv, float("-inf")), f_logp
+                )
                 f_step = tl.where(at, nxt, f_step)
                 f_lane = tl.where(at, cpick, f_lane)
                 f_par = tl.where(at, n, f_par)

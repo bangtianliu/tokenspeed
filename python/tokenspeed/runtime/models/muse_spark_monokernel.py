@@ -110,11 +110,27 @@ CHAIN_ROWS = 8  # a request's rows at most
 MAX_ROWS = MAX_REQUESTS * CHAIN_ROWS
 
 
-def launch_rows() -> int:
-    """The most rows a launch serves here: ``MAX_ROWS`` (two requests'
-    verifies) where the layer kernel takes that many, else one request's
-    ``CHAIN_ROWS``. A step of more rows keeps the regular path."""
-    return MAX_ROWS if muse_spark_layer_rows_supported(MAX_ROWS) else CHAIN_ROWS
+def launch_rows(max_rows: int) -> int:
+    """The most rows a launch serves: ``max_rows`` (the model config's
+    ``decode_monokernel_max_rows``, from --decode-monokernel-max-rows), one
+    request's ``CHAIN_ROWS`` or two requests' ``MAX_ROWS``. Every layer packs
+    for it, and a step of more rows keeps the regular path
+    (:func:`takes_monokernels`).
+
+    Raises:
+        ValueError: ``max_rows`` is neither, or the layer kernel here does
+            not serve that many rows.
+    """
+    if max_rows not in (CHAIN_ROWS, MAX_ROWS):
+        raise ValueError(
+            f"--decode-monokernel-max-rows {max_rows}: {CHAIN_ROWS} or {MAX_ROWS}"
+        )
+    if not muse_spark_layer_rows_supported(max_rows):
+        raise ValueError(
+            f"--decode-monokernel-max-rows {max_rows}: the Muse Spark layer "
+            "kernel here does not serve launches of that many rows"
+        )
+    return max_rows
 
 
 # CTAs of a layer launch (layer.layer_plan) and waves of each (its num_warps):
@@ -282,9 +298,10 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     # The fused projection may hold every rank's rows (rank major, for large
     # batches); the kernel reads this rank's q | k | v | gate rows.
     qkvg = attn.qkv_proj._local_weight()
+    max_rows = launch_rows(model.config.decode_monokernel_max_rows)
     try:
         fused = _pack(
-            model, index, window, qkvg, o, pool, post, gains, experts, launch_rows()
+            model, index, window, qkvg, o, pool, post, gains, experts, max_rows
         )
     except ValueError as error:
         # The packer names every tensor (or expert layout) the kernel does
@@ -719,7 +736,10 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             # A kernel without the tree's ancestor masks would verify a tree's
             # rows as a chain: the regular code serves them.
             leaf = ctx.attn_backend.leaves[self.self_attn.attn.group_id]
-            if tree_verify_mask(getattr(leaf, "tree_verify", None), chain, rows) is not None:
+            if (
+                tree_verify_mask(getattr(leaf, "tree_verify", None), chain, rows)
+                is not None
+            ):
                 return None
         return chain
 

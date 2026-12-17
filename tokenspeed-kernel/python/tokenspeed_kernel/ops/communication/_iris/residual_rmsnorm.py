@@ -27,6 +27,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_group_heap_base,
     _iris_sanitize_lamport_bf16x2,
     _iris_subgroup_any,
+    _iris_subgroup_any_wave32,
     iris_arch_policy,
 )
 from tokenspeed_kernel.ops.communication.iris import check_fp8_group_outputs
@@ -55,8 +56,13 @@ class LamportResidualRMSNorm:
     # Owners' chunk workgroups spin until every peer's partial lands, so a
     # launch relies on all of them being resident at once: at 128 rows that
     # is up to 32 owned rows x 8 chunks per rank (TP4), about one 16-wave
-    # workgroup per CU on gfx950.
+    # workgroup per CU on gfx950 (the gfx1250 tests launch 128 rows too).
     MAX_ROWS = 128
+
+    @staticmethod
+    def wave_size() -> int:
+        """Lanes per wave: 64 on gfx950 (CDNA4), 32 on gfx1250 (CDNA5)."""
+        return 32 if current_platform().is_cdna5 else 64
 
     @staticmethod
     def supported(world_size: int, width: int) -> bool:
@@ -64,12 +70,14 @@ class LamportResidualRMSNorm:
 
         A row is split into whole BF16 pairs per chunk, one 32-bit word per
         lane at most; the normalizing workgroup pads the row to a power of
-        two that holds whole pairs in every lane.
+        two that holds whole pairs in every lane. gfx950 covers 2048 to
+        16384 columns, gfx1250's wave32 1024 to 8192.
         """
-        threads = 64 * LamportResidualRMSNorm.NUM_WARPS
+        platform = current_platform()
+        threads = LamportResidualRMSNorm.wave_size() * LamportResidualRMSNorm.NUM_WARPS
         chunks = LamportResidualRMSNorm.CHUNKS
         return (
-            current_platform().is_cdna4
+            (platform.is_cdna4 or platform.is_cdna5)
             and world_size in (4, 8)
             and width % (2 * chunks) == 0
             and 2 * threads <= width <= 2 * threads * chunks
@@ -282,9 +290,10 @@ class LamportResidualRMSNorm:
             EPS=eps,
             CHUNKS=self.CHUNKS,
             ELEMENTS_PER_THREAD=triton.next_power_of_2(
-                triton.cdiv(width, 64 * self.NUM_WARPS)
+                triton.cdiv(width, self.wave_size() * self.NUM_WARPS)
             ),
             NUM_WARPS=self.NUM_WARPS,
+            WAVE=self.wave_size(),
             PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
             WAIT_STORES=policy.wait_stores,
             MOE_COMBINE=moe_combine,
@@ -389,6 +398,15 @@ def _iris_moe_combine_pairs(
 
 
 @gluon.jit
+def _wave_any(flags, WAVE: gl.constexpr):
+    """Whether any lane of this wave holds a nonzero int32 flag."""
+    if WAVE == 32:
+        return _iris_subgroup_any_wave32(flags)
+    else:
+        return _iris_subgroup_any(flags)
+
+
+@gluon.jit
 def _iris_residual_rmsnorm_chunk(
     input_ptr,
     route_weights_ptr,
@@ -404,6 +422,7 @@ def _iris_residual_rmsnorm_chunk(
     MAX_LOCAL_ROWS: gl.constexpr,
     CHUNKS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WAVE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
     MOE_COMBINE: gl.constexpr,
@@ -421,11 +440,11 @@ def _iris_residual_rmsnorm_chunk(
     WORLD_SIZE: gl.constexpr = len(heaps)
     PAIRS: gl.constexpr = WIDTH // 2
     CHUNK: gl.constexpr = PAIRS // CHUNKS
-    THREADS: gl.constexpr = 64 * NUM_WARPS
+    THREADS: gl.constexpr = WAVE * NUM_WARPS
     PEER_STRIDE: gl.constexpr = MAX_LOCAL_ROWS * PAIRS
     # One word per lane; chunks smaller than the workgroup leave lanes idle.
     gl.static_assert(CHUNK <= THREADS and CHUNK * CHUNKS == PAIRS)
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    layout: gl.constexpr = gl.BlockedLayout([1], [WAVE], [NUM_WARPS], [0])
     index = gl.arange(0, THREADS, layout=layout)
     valid = index < CHUNK
     pair = chunk * CHUNK + index
@@ -484,7 +503,7 @@ def _iris_residual_rmsnorm_chunk(
                 # Payload words never carry negative zero in the high half.
                 missing |= ((arrived >> 16) == 0x8000).to(gl.int32)
             received = loaded
-            waiting = _iris_subgroup_any(missing)
+            waiting = _wave_any(missing, WAVE)
         # Widening BF16 to FP32 places its bits in the high half of the word.
         for peer in gl.static_range(0, WORLD_SIZE):
             if peer == RANK:
@@ -580,6 +599,7 @@ def _iris_residual_rmsnorm_finish(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WAVE: gl.constexpr,
     FP8_OUT: gl.constexpr,
 ):
     """Wait for a reduced row, then add the residual and normalize it.
@@ -590,15 +610,15 @@ def _iris_residual_rmsnorm_finish(
     128-column group (``_iris_fp8_group_quantize``).
     """
     PAIRS: gl.constexpr = WIDTH // 2
-    THREADS: gl.constexpr = 64 * NUM_WARPS
+    THREADS: gl.constexpr = WAVE * NUM_WARPS
     BLOCK: gl.constexpr = THREADS * ELEMENTS_PER_THREAD
     WORDS: gl.constexpr = ELEMENTS_PER_THREAD // 2
     gl.static_assert(WIDTH <= BLOCK)
     layout: gl.constexpr = gl.BlockedLayout(
-        [ELEMENTS_PER_THREAD], [64], [NUM_WARPS], [0]
+        [ELEMENTS_PER_THREAD], [WAVE], [NUM_WARPS], [0]
     )
     word_layout: gl.constexpr = gl.BlockedLayout(
-        [1, WORDS], [64, 1], [NUM_WARPS, 1], [1, 0]
+        [1, WORDS], [WAVE, 1], [NUM_WARPS, 1], [1, 0]
     )
     # Overlap the residual and weight reads with the wait.
     columns = gl.arange(0, BLOCK, layout=layout)
@@ -620,7 +640,7 @@ def _iris_residual_rmsnorm_finish(
         mailbox, word_offsets, mask=pair_in_row, other=0, cache=".cv"
     )
     missing = gl.max(((words >> 16) == 0x8000).to(gl.int32), 1)
-    while _iris_subgroup_any(missing):
+    while _wave_any(missing, WAVE):
         words = gl.amd.cdna4.buffer_load(
             mailbox, word_offsets, mask=pair_in_row, other=0, cache=".cv"
         )
@@ -670,6 +690,7 @@ def iris_lamport_residual_rmsnorm(
     CHUNKS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WAVE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
     MOE_COMBINE: gl.constexpr,
@@ -710,6 +731,7 @@ def iris_lamport_residual_rmsnorm(
             EPS,
             ELEMENTS_PER_THREAD,
             NUM_WARPS,
+            WAVE,
             FP8_OUT,
         )
     else:
@@ -728,6 +750,7 @@ def iris_lamport_residual_rmsnorm(
             MAX_LOCAL_ROWS,
             CHUNKS,
             NUM_WARPS,
+            WAVE,
             PEER_SIGNAL_STORE_CACHE,
             WAIT_STORES,
             MOE_COMBINE,

@@ -102,8 +102,11 @@ monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
 Spark target, the MTP draft of a Qwen3.8 target) and follows the same rule:
 when a piece of it cannot be packed, startup fails and names each piece and
-why. Every other draft keeps the regular path. The model's layer loop is the
-same with and without the switch.
+why. Every other draft keeps the regular path. A model may bound its launches'
+rows by an explicit, required server arg, measured per hardware
+(`--decode-monokernel-max-rows` for Muse Spark): its layers pack for that bound,
+and a forward of more rows keeps the regular path for every layer. The model's
+layer loop is the same with and without the switch.
 
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.
@@ -178,10 +181,11 @@ the producers' stores. A poll issues all its loads, waits once, and retries
 after a short sleep. A retry loads only the pairs whose tag differs, so a wide
 poll sees its last pairs one round trip after they land.
 
-Flag polls wait in one atomic poll instruction, with the same time bound and
-fail-stop. They wait for the whole pair, `(tag << 32) | 1`, not the tag alone,
-so the plan names its peer flag regions, and a host that stands in for absent
-ranks (in a single-GPU bench) writes those pairs as raised flags. A stage that
+Flag polls wait in one poll by one wave, with the same time bound and
+fail-stop, while the CTA's other waves wait at a barrier. They wait for the
+whole pair, `(tag << 32) | 1`, not the tag alone, so the plan names its peer
+flag regions, and a host that stands in for absent ranks (in a single-GPU
+bench) writes those pairs as raised flags. A stage that
 waits for a flag together with data pairs keeps one tagged poll for both: two
 polls in a row cost a round trip on its critical path.
 

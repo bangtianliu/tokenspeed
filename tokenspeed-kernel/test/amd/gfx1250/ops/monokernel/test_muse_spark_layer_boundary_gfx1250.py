@@ -218,7 +218,6 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
             scratch, step, 1, group.bases, attn_ops, table_stride, moe_ops,
             expert_ops, None, None, None, plan.key, me,
-            attention.FULL_SPLITS if full else attention.SLIDING_SPLITS,
             0 if full else layer.WINDOW, not full,
             num_warps=dims.NUM_WARPS, **extern_compile_options(),
         )  # fmt: skip

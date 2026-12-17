@@ -156,14 +156,20 @@ class DFlash2(DFlash):
         self._tree_children = dflash_tree_children()
         self._tree_chain = dflash_tree_chain_control()
         self._tree_build = (
-            build_lattice_tree_fused if dflash_tree_fused_build() else build_lattice_tree
+            build_lattice_tree_fused
+            if dflash_tree_fused_build()
+            else build_lattice_tree
         )
         import logging
 
         logging.getLogger(__name__).info(
             f"DFlash2 lattice tree verify: {tree_spec.num_nodes} nodes, "
             f"top-{self._tree_children} children per node"
-            + (" (chain control: the walk's path as a chain tree)" if self._tree_chain else "")
+            + (
+                " (chain control: the walk's path as a chain tree)"
+                if self._tree_chain
+                else ""
+            )
             + f", build {self._tree_build.__name__}"
         )
 

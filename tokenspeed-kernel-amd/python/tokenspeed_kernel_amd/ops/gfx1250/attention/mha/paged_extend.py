@@ -22,8 +22,9 @@
 The extend rows of a request are the last ``q_len`` positions of its
 ``seq_len`` keys, so row ``t`` sees keys up to ``seq_len - q_len + t``, the
 last ``window_left + 1`` of them under a sliding window. Rows fold as in the
-paged decode, ``(query position, head of the KV group)``, 16 a wave, and a
-work-group's waves share each TDM-loaded page in LDS. Pages every row of a
+paged decode, ``(query position, head of the KV group)``, into 16-row WMMA
+tiles; a wave holds one or two tiles, and a work-group's waves share each
+TDM-loaded page in LDS. Pages every row of a
 block sees in full skip the mask; only the block's diagonal and window edge
 pages pay for it. A grid too small for the CUs splits the keys, and the
 decode's reduce merges the partials; otherwise each work-group writes its
@@ -38,35 +39,65 @@ import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
     _LOG2E,
-    _REDUCE_BLOCK_S,
-    _REDUCE_WARPS,
     MAX_KV_SPLITS,
     _issue_page,
     _k_smem_layout,
     _mma_layout,
     _operand_layout,
     _v_smem_layout,
-    gluon_mha_decode_paged_reduce_gfx1250,
+    run_gluon_mha_decode_paged_reduce_gfx1250,
+    warm_gluon_mha_decode_paged_reduce_gfx1250,
 )
 
 cdna5 = gl.amd.cdna5
 tdm = cdna5.tdm
 
-# Waves of a work-group, 16 folded rows each, and pages it keeps in LDS.
-WAVES = 4
+# 16-row WMMA tiles of a work-group (64 folded rows), and pages it keeps in
+# LDS.
+ROW_TILES = 4
 NUM_STAGES = 3
 # Every work-group streams the whole visible prefix of its KV head, so once
 # the prefix outgrows the caches, KV traffic scales with the work-groups.
-# Sixteen waves (256 folded rows) read it a quarter as often. MI455X, FP8,
-# 8192 rows, 32 query and 4 KV heads, head dim 64: 4 and 16 waves tie at
-# 393k keys (~192 MiB of K and V), 16 win from 524k (20.1 -> 18.5 ms) and at
-# 1M keys 59 -> 37 ms; at 131k keys 16 lose 2%.
-WIDE_WAVES = 16
+# Sixteen tiles (256 folded rows) read it a quarter as often. MI455X, FP8,
+# 8192 rows, 32 query and 4 KV heads, head dim 64, one tile a wave: 4 and 16
+# tiles tie at 393k keys (~192 MiB of K and V), 16 win from 524k
+# (20.1 -> 18.5 ms) and at 1M keys 59 -> 37 ms; at 131k keys 16 lose 2%.
+WIDE_ROW_TILES = 16
 _WIDE_MIN_KV_BYTES = 192 << 20
+# Tiles a wave holds, by the work-group's tiles. Each wave reads every page's
+# K and V from LDS into its operand registers, so two tiles a wave read LDS
+# half as often per row; the work-group keeps its rows, so the result and
+# the key splits are unchanged. MI455X, 32 query and 4 KV heads, 512-8192
+# rows over 8k-400k keys: the wide work-group as 8 waves of two tiles beats
+# 16 of one in every case, FP8 head dim 64 by 1-13% (8192 rows over 400k
+# keys 14283 -> 12370 us), BF16 head dim 64 by 24-36% and 128 by 8-21%. The
+# narrow one as 2 waves of two tiles is mixed (-10% to +22%), so it keeps one.
+# A narrow batch whose rows fill at least four 128-row work-groups a CU
+# runs those, four waves of two tiles each, instead of 64-row ones. It is
+# taken only where neither size splits the keys, so each row streams its
+# pages in one work-group either way and gets the same bits. MI455X, 32
+# query and 4 KV heads, 4096-16384 rows over 0-32k cached keys: FP8 head
+# dim 64 under a 2047-key window 10-22% faster (8192 rows 90 -> 75 us),
+# BF16 head dim 128 6-19%, full attention FP8 8-23% past a fresh prompt.
+# At exactly four a CU (4096 rows) a fresh FP8 full prompt loses 9% and
+# BF16 head dim 64 under a 511-key window up to 14%; at two a CU it is
+# mixed and at one it loses, so smaller batches keep 64 rows.
+MEDIUM_ROW_TILES = 8
+_MEDIUM_MIN_PROGRAMS_PER_CU = 4
+_WAVE_ROW_TILES = {ROW_TILES: 1, MEDIUM_ROW_TILES: 2, WIDE_ROW_TILES: 2}
 # Work-groups a CU holds before the keys split.
 _PROGRAMS_PER_CU = 2
 # Fewest pages a split streams.
 _MIN_PAGES_PER_SPLIT = 8
+# A split's price and gain, MI455X, 8-row verify at Muse Spark TP4 shapes:
+# a work-group spends about _PAGE_US on each page of its chain (unsplit,
+# one request: 13.8 us at 34 pages, 16.5 at 48, 137 at 513), and the reduce
+# launch _MERGE_US plus _MERGE_US_PER_ROW per (row, head) it merges (3.7 us
+# at 256, 9.1 at 8192). Sliding layers at 32 requests: 19.7 us split four
+# ways, 15.0 unsplit.
+_PAGE_US = 0.2
+_MERGE_US = 3.5
+_MERGE_US_PER_ROW = 0.68e-3
 
 
 @gluon.jit(
@@ -113,17 +144,23 @@ def gluon_mha_extend_paged_gfx1250(
     BLOCK_N: gl.constexpr,
     IS_FP8: gl.constexpr,
     WAVES: gl.constexpr,
+    WAVE_ROW_TILES: gl.constexpr,
     NUM_STAGES: gl.constexpr,
     SPLIT: gl.constexpr,
 ):
     """One block of folded rows of one request and KV head, over one split
     of the keys they see.
 
-    Program ``(request, kv_head * row_blocks + row_block, split)``. Without
+    Grid ``(requests, kv_heads * row_blocks, splits)``; each work-group
+    takes ``(request, kv_head * row_blocks + row_block, split)`` from its
+    linear id, the block fastest. Without
     ``SPLIT`` it stores the normalized output; with it, the partial and
     base-2 LSE per row, ``-inf`` where a row sees no key of the split.
     """
-    BLOCK_M: gl.constexpr = 16 * WAVES
+    # Waves stack along the rows; with two tiles a wave, wave ``w`` holds
+    # rows ``16 w`` and ``16 (w + WAVES)`` onward, one K and V operand load
+    # serving both.
+    BLOCK_M: gl.constexpr = 16 * WAVE_ROW_TILES * WAVES
     MMA: gl.constexpr = _mma_layout(IS_FP8, WAVES)
     K_SMEM: gl.constexpr = _k_smem_layout(HEAD_DIM, BLOCK_N, IS_FP8)
     V_SMEM: gl.constexpr = _v_smem_layout(HEAD_DIM, BLOCK_N)
@@ -134,11 +171,23 @@ def gluon_mha_extend_paged_gfx1250(
     row_layout: gl.constexpr = gl.SliceLayout(1, MMA)
     col_layout: gl.constexpr = gl.SliceLayout(0, MMA)
 
-    request = gl.program_id(0)
-    kv_head = gl.program_id(1) // row_blocks
-    row_block = gl.program_id(1) % row_blocks
-    split = gl.program_id(2)
+    # Work-groups go to the XCDs round-robin by linear program id, so the
+    # row blocks, not the requests, are the fastest: with requests fastest,
+    # a batch of 2 or 4 requests put each request's blocks on 4 or 2 of the
+    # 8 XCDs, and a Mix step's chunk shares its sliding-layer launch with
+    # the verify requests' few rows (8192 rows over a 2047-key window beside
+    # 3 verify requests, MI455X FP8: 305 -> 106 us; 2048 rows 81 -> 39 us).
+    num_requests = gl.num_programs(0)
+    num_blocks = gl.num_programs(1)
     num_splits = gl.num_programs(2)
+    program = gl.program_id(0) + num_requests * (
+        gl.program_id(1) + num_blocks * gl.program_id(2)
+    )
+    block = program % num_blocks
+    request = program // num_blocks % num_requests
+    split = program // (num_blocks * num_requests)
+    kv_head = block // row_blocks
+    row_block = block % row_blocks
 
     q_begin = gl.load(cu_seqlens_q_ptr + request)
     q_len = gl.load(cu_seqlens_q_ptr + request + 1) - q_begin
@@ -274,15 +323,23 @@ def gluon_mha_extend_paged_gfx1250(
             )
 
 
-def select_extend_splits(programs: int, max_pages: int, cu_count: int) -> int:
+def select_extend_splits(
+    programs: int, max_pages: int, cu_count: int, merged_rows: int
+) -> int:
     """Key splits of the extend: one while ``programs`` work-groups fill the
-    CUs, else enough to, at least ``_MIN_PAGES_PER_SPLIT`` pages each."""
+    CUs, else enough to, at least ``_MIN_PAGES_PER_SPLIT`` pages each. A split
+    must save its work-groups more time than the merge of ``merged_rows``
+    (query row, head) pairs costs, else one: short prefixes in large batches
+    stream their pages faster than the reduce merges them."""
     target = _PROGRAMS_PER_CU * cu_count
     if programs >= target:
         return 1
     splits = math.ceil(target / max(programs, 1))
     splits = min(splits, math.ceil(max_pages / _MIN_PAGES_PER_SPLIT))
-    return max(1, min(splits, MAX_KV_SPLITS))
+    splits = max(1, min(splits, MAX_KV_SPLITS))
+    saved_us = _PAGE_US * (max_pages - math.ceil(max_pages / splits))
+    merge_us = _MERGE_US + _MERGE_US_PER_ROW * merged_rows
+    return splits if saved_us > merge_us else 1
 
 
 def launch_gluon_mha_extend_paged_gfx1250(
@@ -355,19 +412,32 @@ def launch_gluon_mha_extend_paged_gfx1250(
     seen = max_seqlen_k if window_left < 0 else window_left + max_seqlen_q
     max_pages = math.ceil(min(seen, max_seqlen_k) / page_size) + 1
     # Bytes of K and V a request's rows see, over all its KV heads. Two
-    # values at most, so serving compiles at most two variants.
+    # values at most, so serving compiles at most two wide/narrow variants.
     seen_kv_bytes = (
         2 * min(seen, max_seqlen_k) * num_kv_heads * head_dim * k_cache.element_size()
     )
-    waves = (
-        WIDE_WAVES
+    row_tiles = (
+        WIDE_ROW_TILES
         if seen_kv_bytes >= _WIDE_MIN_KV_BYTES
-        and max_seqlen_q * group_size >= 16 * WIDE_WAVES
-        else WAVES
+        and max_seqlen_q * group_size >= 16 * WIDE_ROW_TILES
+        else ROW_TILES
     )
-    row_blocks = math.ceil(max_seqlen_q * group_size / (16 * waves))
+    row_blocks = math.ceil(max_seqlen_q * group_size / (16 * row_tiles))
     cu_count = torch.cuda.get_device_properties(q.device).multi_processor_count
     programs = num_requests * num_kv_heads * row_blocks
+    merged_rows = total_q * num_q_heads
+    num_splits = select_extend_splits(programs, max_pages, cu_count, merged_rows)
+    if row_tiles == ROW_TILES and num_splits == 1:
+        medium_blocks = math.ceil(max_seqlen_q * group_size / (16 * MEDIUM_ROW_TILES))
+        # Work-groups that hold rows, counted over the batch's rows.
+        busy = num_kv_heads * math.ceil(total_q * group_size / (16 * MEDIUM_ROW_TILES))
+        medium_programs = num_requests * num_kv_heads * medium_blocks
+        if (
+            busy >= _MEDIUM_MIN_PROGRAMS_PER_CU * cu_count
+            and select_extend_splits(medium_programs, max_pages, cu_count, merged_rows)
+            == 1
+        ):
+            row_tiles = MEDIUM_ROW_TILES
     return _run_extend(
         q,
         cu_seqlens_q,
@@ -378,8 +448,9 @@ def launch_gluon_mha_extend_paged_gfx1250(
         max_seqlen_q,
         window_left,
         softmax_scale,
-        waves=waves,
-        num_splits=select_extend_splits(programs, max_pages, cu_count),
+        row_tiles=row_tiles,
+        wave_row_tiles=_WAVE_ROW_TILES[row_tiles],
+        num_splits=num_splits,
         launch=lambda kernel, grid, *args, **kwargs: kernel[grid](*args, **kwargs),
     )
 
@@ -397,7 +468,7 @@ def warm_gluon_mha_extend_paged_gfx1250(
 ) -> None:
     """Compile, without launching, the extend of every batch shape.
 
-    The wave count and whether the keys split follow the batch's rows and
+    The work-group's rows and whether the keys split follow the batch's rows and
     cached keys (``launch_gluon_mha_extend_paged_gfx1250``). Startup warmup
     calls this beside one extend with the arguments of that launcher, so a
     later batch of the same heads, dtype and window compiles nothing,
@@ -405,24 +476,34 @@ def warm_gluon_mha_extend_paged_gfx1250(
     """
     if q.shape[0] == 0 or max_seqlen_q == 0:
         return
-    for waves in (WAVES, WIDE_WAVES):
-        for num_splits in (1, 2):
-            _run_extend(
-                q,
-                cu_seqlens_q,
-                k_cache,
-                v_cache,
-                page_table,
-                cache_seqlens,
-                max_seqlen_q,
-                window_left,
-                softmax_scale,
-                waves=waves,
-                num_splits=num_splits,
-                launch=lambda kernel, grid, *args, **kwargs: compile_ahead(
-                    kernel, *args, **kwargs
-                ),
-            )
+    # The medium work-group never splits.
+    for row_tiles, num_splits in (
+        (ROW_TILES, 1), (ROW_TILES, 2), (MEDIUM_ROW_TILES, 1),
+        (WIDE_ROW_TILES, 1), (WIDE_ROW_TILES, 2),
+    ):  # fmt: skip
+        _run_extend(
+            q,
+            cu_seqlens_q,
+            k_cache,
+            v_cache,
+            page_table,
+            cache_seqlens,
+            max_seqlen_q,
+            window_left,
+            softmax_scale,
+            row_tiles=row_tiles,
+            wave_row_tiles=_WAVE_ROW_TILES[row_tiles],
+            num_splits=num_splits,
+            launch=lambda kernel, grid, *args, **kwargs: compile_ahead(
+                kernel, *args, **kwargs
+            ),
+        )
+
+    is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    output = torch.empty(
+        q.shape, dtype=torch.bfloat16 if is_fp8 else q.dtype, device=q.device
+    )
+    warm_gluon_mha_decode_paged_reduce_gfx1250(output, None, None)
 
 
 def _run_extend(
@@ -436,16 +517,20 @@ def _run_extend(
     window_left: int,
     softmax_scale: float | None,
     *,
-    waves: int,
+    row_tiles: int,
+    wave_row_tiles: int,
     num_splits: int,
     launch,
 ) -> torch.Tensor:
-    """Launch, through ``launch``, the extend with ``waves`` and ``num_splits``."""
+    """Launch, through ``launch``, the extend with ``num_splits`` and
+    ``row_tiles`` 16-row tiles a work-group, ``wave_row_tiles`` of them a
+    wave."""
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads, page_size = k_cache.shape[2], k_cache.shape[1]
     num_requests = cache_seqlens.shape[0]
     group_size = num_q_heads // num_kv_heads
-    row_blocks = math.ceil(max_seqlen_q * group_size / (16 * waves))
+    row_blocks = math.ceil(max_seqlen_q * group_size / (16 * row_tiles))
+    waves = row_tiles // wave_row_tiles
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     out_dtype = torch.bfloat16 if is_fp8 else q.dtype
     output = torch.empty(q.shape, dtype=out_dtype, device=q.device)
@@ -502,6 +587,7 @@ def _run_extend(
         BLOCK_N=page_size,
         IS_FP8=is_fp8,
         WAVES=waves,
+        WAVE_ROW_TILES=wave_row_tiles,
         NUM_STAGES=NUM_STAGES,
         SPLIT=split,
         num_warps=waves,
@@ -509,27 +595,7 @@ def _run_extend(
     if split:
         # The decode merge without its output gate: extend leaves the gate
         # to its caller.
-        launch(
-            gluon_mha_decode_paged_reduce_gfx1250,
-            (total_q, num_q_heads),
-            mid_o,
-            mid_lse,
-            output,
-            output,
-            num_splits,
-            mid_o.stride(0),
-            mid_o.stride(1),
-            mid_o.stride(2),
-            mid_lse.stride(0),
-            mid_lse.stride(1),
-            output.stride(0),
-            output.stride(1),
-            0,
-            HEAD_DIM=head_dim,
-            BLOCK_S=_REDUCE_BLOCK_S,
-            GATED=False,
-            NUM_Q_HEADS=0,
-            GATE_EPS=0.0,
-            num_warps=_REDUCE_WARPS,
+        run_gluon_mha_decode_paged_reduce_gfx1250(
+            mid_o, mid_lse, output, None, None, launch=launch
         )
     return output

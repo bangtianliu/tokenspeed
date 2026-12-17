@@ -112,6 +112,10 @@ pays a poll, a barrier and its puts besides its weights. ex2 therefore runs
 slots in series a lane (26 distinct experts at 8 rows: 2 slots a lane, not
 4). This took the 8-row bench (all experts routable) from about 100 to 95
 us on the sliding-window layer and from 106 to 103 us on the full one.
+An ex2 step is half a task's columns over all of K: 128 whole rows of w2
+(512 bytes each), so each step loads one contiguous 64 KiB tile and one
+contiguous 4 KiB scale row, as ex1's steps are shaped, instead of half of
+each of 256 rows.
 
 ## Tests
 

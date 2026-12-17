@@ -513,7 +513,37 @@ def iris_lamport_residual_rmsnorm_supported(
         Whether this device has the kernel for this group size, width and dtype.
     """
     # Iris is installed only on ROCm, so check the device before importing it.
+    # gfx950 only: on gfx1250 the generic fusion (IrisAllReduceResidualRMSNorm)
+    # keeps its sentinel and staged paths until moving it to this kernel's
+    # numerics is decided; the draft's own call site takes
+    # iris_lamport_residual_rmsnorm_supported_for_draft.
     if dtype != torch.bfloat16 or not _platform.is_cdna4:
+        return False
+    from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+        LamportResidualRMSNorm,
+    )
+
+    return LamportResidualRMSNorm.supported(world_size, hidden_size)
+
+
+def iris_lamport_residual_rmsnorm_supported_for_draft(
+    world_size: int, hidden_size: int, dtype: torch.dtype
+) -> bool:
+    """Whether the row-owned reduction + residual RMSNorm serves a block
+    draft's layer boundaries (``DFlashDraftModel._prepare_fused_reduce_norm``)
+    over a group: on gfx950 and gfx1250, where the kernel's layouts cover the
+    group size and width.
+
+    Args:
+        world_size: Number of ranks in the group.
+        hidden_size: Row width in elements.
+        dtype: Element type of the reduced rows and the residual.
+
+    Returns:
+        Whether this device has the kernel for this group size, width and dtype.
+    """
+    # Iris is installed only on ROCm, so check the device before importing it.
+    if dtype != torch.bfloat16 or not (_platform.is_cdna4 or _platform.is_cdna5):
         return False
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
@@ -740,7 +770,7 @@ class IrisAllReduceResidualRMSNorm(object):
     """Fused all-reduce, residual add and RMSNorm of one group and width.
 
     Where the row-owned Lamport kernel serves the group and width (gfx950,
-    TP4/TP8, ``LamportResidualRMSNorm.supported``), every call reduces
+    TP4/TP8, ``iris_lamport_residual_rmsnorm_supported``), every call reduces
     through it in one launch per window of up to ``MAX_ROWS`` rows, reading
     the caller's partial in place: no staging copy and no device barrier.
     Otherwise decode-sized rows take the sentinel mailbox below and larger

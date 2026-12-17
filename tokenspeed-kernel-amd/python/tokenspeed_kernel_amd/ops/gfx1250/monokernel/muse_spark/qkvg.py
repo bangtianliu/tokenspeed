@@ -91,9 +91,7 @@ REGIONS = (
 )
 
 
-def stages(
-    bases: dict[str, int], own: bool, cont: bool
-) -> tuple[Stage, ...]:
+def stages(bases: dict[str, int], own: bool, cont: bool) -> tuple[Stage, ...]:
     """QKVG (when the launch projects its own q | k | v: ``own``) and gate,
     placed by ``bases``; with ``cont``, only the gate tasks' second halves
     (gatec, :func:`gate_cont_stage`)."""
@@ -128,7 +126,7 @@ def _block_task(mb, task, w, a, a_stride, FIRST: gl.constexpr, STAGE: gl.constex
     ring = gemv.weight_ring(desc, BUFFERS)
     gemv.prefetch(desc, ring, n0, k0, TILES)
     xs = gemv.row_buffer(BK, TILES)
-    gemv.store_rows(xs, a, R, a_stride, k0)
+    gemv.store_rows(xs, a, R, a_stride, k0, R <= gemv.SPREAD_ROWS)
     gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
     out = gemv.gemv(xs, desc, ring, n0, k0)
@@ -203,7 +201,7 @@ def gate_cont_stage(mb, task, w, a, a_stride, proj, STAGE: gl.constexpr):
     ring = gemv.weight_ring(desc, BUFFERS)
     gemv.prefetch(desc, ring, n0, k0, REST)
     xs = gemv.row_buffer(BK, REST)
-    gemv.store_rows(xs, a, R, a_stride, k0)
+    gemv.store_rows(xs, a, R, a_stride, k0, R <= gemv.SPREAD_ROWS)
     layout: gl.constexpr = gemv.wmma_layout(gl.num_warps())
     r = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, layout))[:, None]
     c = gl.arange(0, GEMV_ROWS, gl.SliceLayout(0, layout))[None, :]

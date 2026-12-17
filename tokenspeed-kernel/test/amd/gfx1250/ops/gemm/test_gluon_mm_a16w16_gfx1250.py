@@ -229,6 +229,111 @@ def test_mm_a16w16_bf16_split_k_rounds_reduced_sum(split_k: int) -> None:
     _assert_bf16_close(outputs[torch.bfloat16], _reference(a, b))
 
 
+# Grids of 3 programs (fewer than the XCDs), 51 (ragged rows and columns, a
+# multiple of no XCD count tried) and 144 (Muse Spark's 256-row QKV), unsplit
+# and split K with the fused reduction. 16-row tiles keep the dispatch order,
+# so every case here has taller ones.
+@pytest.mark.parametrize("xcds", [3, 8, 64])
+@pytest.mark.parametrize(
+    "m,n,k,block_m,block_n,split_k",
+    [
+        (40, 48, 2048, 64, 16, 1),
+        (40, 48, 2048, 64, 16, 4),
+        (150, 1040, 1024, 64, 64, 1),
+        (150, 1040, 1024, 64, 64, 2),
+        (256, 4608, 1024, 64, 128, 1),
+    ],
+)
+def test_xcd_placement_keeps_every_tile_bitwise(
+    monkeypatch: pytest.MonkeyPatch,
+    xcds: int,
+    m: int,
+    n: int,
+    k: int,
+    block_m: int,
+    block_n: int,
+    split_k: int,
+) -> None:
+    a, b = _operands(m, n, k, seed=m + n + split_k)
+    counters = torch.zeros(
+        mm_mod.gluon_wmma_tdm_dense_num_counters_gfx1250(m, n),
+        device="cuda",
+        dtype=torch.int32,
+    )
+
+    def project(num_xcds: int) -> torch.Tensor:
+        monkeypatch.setattr(mm_mod, "dense_num_xcds_gfx1250", lambda _: num_xcds)
+        out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+        mm_mod._launch_wmma_tdm_dense_tiles(
+            a,
+            b,
+            out,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=128,
+            num_buffers=4,
+            warp_bases=mm_mod._WARP_BASES_M4 if block_n == 16 else mm_mod._WARP_BASES_4,
+            counters=counters if split_k > 1 else None,
+            split_k=split_k,
+        )
+        # The last split of every tile rearms its counter.
+        assert not counters.any()
+        return out
+
+    placed = project(xcds)
+    assert torch.equal(placed, project(1))
+    _assert_bf16_close(placed, _reference(a, b))
+
+
+# 64 x 128 tiles over ragged and whole rows and columns, unsplit and split K
+# with the fused and the separate reduction.
+@pytest.mark.parametrize(
+    "m,n,k,split_k,fused",
+    [
+        (150, 1040, 1024, 1, False),
+        (256, 4608, 2048, 1, False),
+        (256, 1024, 2048, 2, True),
+        (96, 1040, 2048, 2, False),
+    ],
+)
+def test_half_k_stages_match_whole_stages_bitwise(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    n: int,
+    k: int,
+    split_k: int,
+    fused: bool,
+) -> None:
+    a, b = _operands(m, n, k, seed=m + n + k + split_k)
+    counters = torch.zeros(
+        mm_mod.gluon_wmma_tdm_dense_num_counters_gfx1250(m, n),
+        device="cuda",
+        dtype=torch.int32,
+    )
+
+    def project(half_stages: bool) -> torch.Tensor:
+        monkeypatch.setattr(mm_mod, "_use_half_stages", lambda *_: half_stages)
+        out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+        mm_mod._launch_wmma_tdm_dense_tiles(
+            a,
+            b,
+            out,
+            block_m=64,
+            block_n=128,
+            block_k=256,
+            num_buffers=4,
+            warp_bases=mm_mod._WARP_BASES_4,
+            counters=counters if fused else None,
+            split_k=split_k,
+        )
+        assert not counters.any()
+        return out
+
+    halves = project(True)
+    assert torch.equal(halves, project(False))
+    _assert_bf16_close(halves, _reference(a, b))
+
+
 def _padded_head_view(tokens: int, seed: int) -> torch.Tensor:
     torch.manual_seed(seed)
     heads = torch.randn(tokens, 16, 512, device="cuda", dtype=torch.bfloat16) / 64
