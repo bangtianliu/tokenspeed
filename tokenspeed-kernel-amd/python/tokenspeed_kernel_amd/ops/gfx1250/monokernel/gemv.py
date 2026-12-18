@@ -202,7 +202,32 @@ def gemv(x_smem, desc, ring, n0, k0):
             a = rows.slice(h * 32, 32, 1).load(layout=a_layout)
             b = w.slice(h * 32, 32, 1).permute([1, 0]).load(layout=b_layout)
             acc = cdna5.wmma(a, b, acc)
-    return acc
+    return settled(acc)
+
+
+@gluon.jit
+def settled(acc):
+    """``acc`` once the WMMA that wrote it has completed.
+
+    Before a DS or VMEM instruction (an LDS store such as a layout
+    conversion's, a global store) reads a WMMA's result, LLVM waits with
+    ``s_wait_alu depctr_va_vdst(N)``, N being the VALU ops issued after the
+    WMMA: it counts them as if they complete in order. A WMMA runs on the
+    matrix (XDL) pipe and can complete after core VALU ops issued later, so
+    the count can reach N while the WMMA is still writing, and the store
+    takes the accumulator from before the last WMMA: a sum missing its last
+    32 K for some lanes, now and then. ``va_vdst(0)`` waits for every VALU
+    op, the WMMA included. VALU readers need no wait: LLVM's hazard
+    recognizer covers them. The Muse Spark launcher refuses a compiled layer
+    with such a read (``muse_spark.launch.check_wmma_results_settled``)."""
+    return gl.inline_asm_elementwise(
+        "s_wait_alu depctr_va_vdst(0)",
+        "=v,0",
+        [acc],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=1,
+    )
 
 
 @gluon.jit
