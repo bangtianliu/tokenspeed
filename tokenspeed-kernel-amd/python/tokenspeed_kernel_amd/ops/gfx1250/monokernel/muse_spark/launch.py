@@ -179,6 +179,42 @@ def check_wmma_results_settled(amdgcn: str) -> None:
         )
 
 
+# gfx1250: a CU has 4 SIMDs, and a CTA's waves spread over them.
+SIMDS_PER_CU = 4
+
+
+def required_waves_per_simd(waves_per_cta: int, ctas: int, cus: int) -> int:
+    """Waves a SIMD must hold so that ``ctas`` CTAs of ``waves_per_cta``
+    waves are all resident on ``cus`` CUs at once."""
+    ctas_per_cu = ctas // cus + (ctas % cus != 0)
+    return (waves_per_cta // SIMDS_PER_CU + (waves_per_cta % SIMDS_PER_CU != 0)) * (
+        ctas_per_cu
+    )
+
+
+def check_occupancy(amdgcn: str, waves_per_cta: int, ctas: int, cus: int) -> None:
+    """Raise if the compiled layer cannot keep its whole grid resident.
+    The layer's CTAs wait on each other through the mailbox, so a CTA that
+    waits for a free CU never starts, and the CTAs polling for its output
+    hang until the poll timeout traps. LLVM reports the waves a SIMD holds
+    for the build (``; Occupancy: N``, from its VGPR, SGPR and LDS use)."""
+    found = re.findall(r"^; Occupancy: (\d+)\s*$", amdgcn, re.M)
+    if len(found) != 1:
+        raise RuntimeError(
+            f"the Muse Spark gfx1250 layer's asm reports {len(found)} Occupancy "
+            "lines, expected 1: its residency cannot be checked"
+        )
+    have = int(found[0])
+    need = required_waves_per_simd(waves_per_cta, ctas, cus)
+    if have < need:
+        raise RuntimeError(
+            f"the Muse Spark gfx1250 layer holds {have} waves a SIMD (LLVM "
+            f"Occupancy), but its grid of {ctas} CTAs of {waves_per_cta} waves "
+            f"on {cus} CUs needs {need}: not every CTA is resident, and the "
+            "launch would hang"
+        )
+
+
 def _check(name: str, t: torch.Tensor, shape: tuple, dtypes: tuple) -> None:
     if tuple(t.shape) != shape or t.dtype not in dtypes or not t.is_contiguous():
         raise ValueError(
@@ -378,6 +414,12 @@ def launch_gluon_muse_spark_layer_gfx1250(
         check_no_spills(kernel.asm["amdgcn"])
         check_asm_registers(kernel.asm["amdgcn"])
         check_wmma_results_settled(kernel.asm["amdgcn"])
+        check_occupancy(
+            kernel.asm["amdgcn"],
+            dims.NUM_WARPS,
+            plan.grid,
+            torch.cuda.get_device_properties(scratch.device).multi_processor_count,
+        )
         return
     layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
         *args, num_warps=dims.NUM_WARPS, **extern_compile_options()
@@ -387,6 +429,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
 __all__ = [
     "MAX_ROWS",
     "check_asm_registers",
+    "check_occupancy",
     "check_wmma_results_settled",
     "launch_gluon_muse_spark_layer_gfx1250",
     "PROJ_WORDS",

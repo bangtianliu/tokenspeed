@@ -65,6 +65,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # 
     PROJ_WORDS,
     check_asm_registers,
     check_no_spills,
+    check_occupancy,
     check_wmma_results_settled,
 )
 
@@ -509,3 +510,20 @@ def test_check_no_spills_refuses_scratch():
         check_no_spills(clean + "; ScratchSize: 20\n")
     with pytest.raises(RuntimeError, match="spills"):
         check_no_spills("; NumVgprs: 338\n")
+
+
+def test_check_occupancy_refuses_a_grid_that_is_not_resident():
+    # 256 CTAs of 8 waves on 256 CUs of 4 SIMDs: 2 waves a SIMD.
+    asm = "s_endpgm\n; Occupancy: {}\n"
+    check_occupancy(asm.format(2), 8, 256, 256)
+    check_occupancy(asm.format(4), 8, 256, 256)
+    with pytest.raises(RuntimeError, match="needs 2"):
+        check_occupancy(asm.format(1), 8, 256, 256)
+    # On fewer CUs two CTAs share one, and need twice the waves.
+    with pytest.raises(RuntimeError, match="needs 4"):
+        check_occupancy(asm.format(2), 8, 256, 128)
+    # Without the line, or with two kernels' lines, residency is unknown.
+    with pytest.raises(RuntimeError, match="0 Occupancy lines"):
+        check_occupancy("s_endpgm\n", 8, 256, 256)
+    with pytest.raises(RuntimeError, match="2 Occupancy lines"):
+        check_occupancy(asm.format(2) + asm.format(2), 8, 256, 256)
