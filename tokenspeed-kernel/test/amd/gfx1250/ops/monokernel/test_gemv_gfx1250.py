@@ -31,6 +31,9 @@ if not is_cdna5():
 
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
+    check_wmma_results_settled,
+)
 
 
 @gluon.jit
@@ -101,3 +104,28 @@ def test_rows_do_not_recompile():
     with assert_no_triton_compile(gemv_kernel):
         for rows in (2, 5, 16):
             _run(x, w, rows, 64, 256, 2, 4)
+
+
+@pytest.mark.parametrize("bn, bk, tiles, buffers", [(64, 128, 8, 4), (128, 128, 4, 6)])
+def test_stored_result_waits_for_the_wmma(bn, bk, tiles, buffers):
+    # The kernel stores gemv's FP32 result straight to memory: the store
+    # must wait for the last WMMA, not for a count of later VALU ops.
+    n, k = 256, 2048
+    w = torch.zeros(n, k, device="cuda").bfloat16()
+    x = torch.zeros(16, k, device="cuda").bfloat16()
+    out = torch.zeros(k // (tiles * bk), 16, n, device="cuda")
+    kernel = gemv_kernel.warmup(
+        x,
+        w,
+        out,
+        16,
+        n,
+        k,
+        bn,
+        bk,
+        tiles,
+        buffers,
+        grid=(n // bn, k // (tiles * bk)),
+        num_warps=bn // 16,
+    )
+    check_wmma_results_settled(kernel.asm["amdgcn"])

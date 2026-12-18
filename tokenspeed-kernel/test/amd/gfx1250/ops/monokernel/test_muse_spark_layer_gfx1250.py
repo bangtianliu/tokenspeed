@@ -65,6 +65,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # 
     PROJ_WORDS,
     check_asm_registers,
     check_no_spills,
+    check_wmma_results_settled,
 )
 
 WORLD, HIDDEN, POOLED, OWNED, INTER = 4, 8192, 4096, 2048, 1024
@@ -322,6 +323,7 @@ def _worker(
             try:
                 check_no_spills(kernel.asm["amdgcn"])
                 check_asm_registers(kernel.asm["amdgcn"])
+                check_wmma_results_settled(kernel.asm["amdgcn"])
                 refused = ""
             except RuntimeError as e:
                 refused = f"launch {launch} of {launches}: {e}"
@@ -480,6 +482,24 @@ def test_check_asm_registers_refuses_high_vgprs_in_asm():
     high = ";;#ASMSTART\nv_cmp_ne_u64 vcc_lo, v[84:85] /*v[340:341]*/, v[6:7]\n"
     with pytest.raises(RuntimeError, match="past v255"):
         check_asm_registers(high + ";;#ASMEND\n")
+
+
+def test_check_wmma_results_settled_refuses_counted_waits():
+    wmma = "v_wmma_f32_16x16x32_bf16 v[2:9], v[10:17], v[18:25], v[2:9]\n"
+    # A later core VALU op can complete before the WMMA: a count of 1 does
+    # not order the store after the WMMA, a count of 0 does.
+    valu = "v_add_nc_u32_e32 v30, 4, v31\n"
+    counted = "s_wait_alu depctr_va_vdst(1)\n"
+    store = "ds_store_b32 v40, v5\n"
+    with pytest.raises(RuntimeError, match="surely completed"):
+        check_wmma_results_settled(wmma + valu + counted + store)
+    check_wmma_results_settled(wmma + valu + "s_wait_alu depctr_va_vdst(0)\n" + store)
+    # With no VALU op after the WMMA the count orders the WMMA itself.
+    check_wmma_results_settled(wmma + counted + store)
+    # A VALU reader is covered by the compiler's hazard recognizer.
+    check_wmma_results_settled(wmma + valu + "v_cvt_pk_bf16_f32 v41, v2, v3\n")
+    # The next WMMA of the chain writes the result: no reader yet.
+    check_wmma_results_settled(wmma + valu + wmma)
 
 
 def test_check_no_spills_refuses_scratch():

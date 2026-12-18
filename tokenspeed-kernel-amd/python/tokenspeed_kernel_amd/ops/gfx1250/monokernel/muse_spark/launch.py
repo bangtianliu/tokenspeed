@@ -116,6 +116,69 @@ def check_asm_registers(amdgcn: str) -> None:
         )
 
 
+def _vgprs(operand: str) -> set[int]:
+    """The VGPRs an operand such as ``v7`` or ``v[2:9]`` names."""
+    if m := re.fullmatch(r"v\[(\d+):(\d+)\]", operand):
+        return set(range(int(m[1]), int(m[2]) + 1))
+    if m := re.fullmatch(r"v(\d+)", operand):
+        return {int(m[1])}
+    return set()
+
+
+# Instructions past which a WMMA's result is not followed: control flow.
+_FLOW = ("s_cbranch", "s_branch", "s_endpgm", "s_setpc")
+# Instructions that read VGPRs outside the VALU: LDS and memory.
+_MEMORY = ("ds_", "global_", "buffer_", "flat_", "scratch_")
+
+
+def check_wmma_results_settled(amdgcn: str) -> None:
+    """Raise if an LDS or memory instruction of the compiled layer reads a
+    WMMA's result while only ``s_wait_alu depctr_va_vdst(N > 0)`` orders it
+    after the WMMA. LLVM picks N as the VALU ops issued after the WMMA, as
+    if they completed in order, but a WMMA can complete after them: the read
+    then takes the accumulator from before the WMMA (a gemv sum missing its
+    last K slice, now and then). ``gemv.settled`` waits for ``va_vdst(0)``.
+    A VALU reader is safe: LLVM's hazard recognizer covers it."""
+    ins = []
+    for line in amdgcn.splitlines():
+        text = re.sub(r"/\*.*?\*/", "", line.split(";")[0]).strip()
+        if text and not text.startswith(".") and not text.endswith(":"):
+            ins.append(text)
+    unsafe = []
+    for i, text in enumerate(ins):
+        if not text.startswith("v_wmma"):
+            continue
+        result = _vgprs(text.split()[1].rstrip(","))
+        valu_after, min_wait = 0, None
+        for later in ins[i + 1 : i + 400]:
+            op = later.split()[0]
+            operands = [
+                a.strip().split()[0] for a in later[len(op) :].split(",") if a.strip()
+            ]
+            if op.startswith("s_wait_alu") and "va_vdst" in later:
+                n = int(re.search(r"va_vdst\((\d+)\)", later)[1])
+                min_wait = n if min_wait is None else min(min_wait, n)
+                continue
+            if op.startswith(_FLOW):
+                break
+            if op.startswith("v_"):
+                if result & set().union(*map(_vgprs, operands)):
+                    break  # the next WMMA of a chain, or a VALU reader
+                if not op.startswith(("v_wmma", "v_nop")):
+                    valu_after += 1
+                continue
+            if op.startswith(_MEMORY) and result & set().union(*map(_vgprs, operands)):
+                if valu_after and min_wait != 0:
+                    unsafe.append(f"{text} -> {later}")
+                break
+    if unsafe:
+        raise RuntimeError(
+            "the Muse Spark gfx1250 layer reads a WMMA's result from LDS or "
+            f"memory before the WMMA surely completed ({len(unsafe)} sites, "
+            f"first: {unsafe[0]}); return such results through gemv.settled"
+        )
+
+
 def _check(name: str, t: torch.Tensor, shape: tuple, dtypes: tuple) -> None:
     if tuple(t.shape) != shape or t.dtype not in dtypes or not t.is_contiguous():
         raise ValueError(
@@ -314,6 +377,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
         )
         check_no_spills(kernel.asm["amdgcn"])
         check_asm_registers(kernel.asm["amdgcn"])
+        check_wmma_results_settled(kernel.asm["amdgcn"])
         return
     layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
         *args, num_warps=dims.NUM_WARPS, **extern_compile_options()
@@ -323,6 +387,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
 __all__ = [
     "MAX_ROWS",
     "check_asm_registers",
+    "check_wmma_results_settled",
     "launch_gluon_muse_spark_layer_gfx1250",
     "PROJ_WORDS",
     "hand_offs",
