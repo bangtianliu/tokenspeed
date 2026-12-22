@@ -43,6 +43,7 @@ from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
 from tokenspeed_kernel.ops.sampling.triton.verify import (
     verify_chain_row_decisions,
     verify_chain_target_sampled,
+    verify_chain_target_sampled_synthetic,
 )
 
 from .common import TOP_K_DISABLED, gather_and_expand_scalars
@@ -96,6 +97,7 @@ __all__ = [
     "selected_token_logprobs",
     "verify_chain_row_decisions",
     "verify_chain_target_sampled",
+    "verify_chain_target_sampled_synthetic",
     "verify_rows_no_filter_from_pools",
     "verify_rows_no_filter_scratch_shape",
     "verify_rows_top_k_top_p_from_candidates",

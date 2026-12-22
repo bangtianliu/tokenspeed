@@ -455,12 +455,16 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
+            include_bonus,
+            synthetic_lengths=None,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
+            assert include_bonus is True
+            assert synthetic_lengths is None
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
-            accept_token_num.fill_(0)
+            accept_token_num.fill_(1)
 
         with (
             patch.object(
@@ -519,12 +523,16 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
+            include_bonus,
+            synthetic_lengths=None,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
+            assert include_bonus is True
+            assert synthetic_lengths is None
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
-            accept_token_num.fill_(0)
+            accept_token_num.fill_(1)
 
         with (
             patch.object(
@@ -599,12 +607,16 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
+            include_bonus,
+            synthetic_lengths=None,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
+            assert include_bonus is True
+            assert synthetic_lengths is None
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
-            accept_token_num.fill_(0)
+            accept_token_num.fill_(1)
 
         with (
             patch.object(
@@ -686,12 +698,16 @@ class TestTritonRouteSelection:
             target_sampled,
             *,
             write_rejected_targets,
+            include_bonus,
+            synthetic_lengths=None,
             enable_pdl=False,
         ):
             assert write_rejected_targets is False
+            assert include_bonus is True
+            assert synthetic_lengths is None
             del accept_index, candidates, target_sampled, enable_pdl
             predicts.fill_(0)
-            accept_token_num.fill_(0)
+            accept_token_num.fill_(1)
 
         with (
             patch.object(

@@ -26,7 +26,11 @@ import sys
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.sampling.triton import verify_chain_target_sampled
+from tokenspeed_kernel.ops.sampling import write_synthetic_verify_outputs
+from tokenspeed_kernel.ops.sampling.triton import (
+    verify_chain_target_sampled,
+    verify_chain_target_sampled_synthetic,
+)
 from tokenspeed_kernel.ops.sampling.triton.verify import (
     _verify_chain_target_sampled_kernel,
 )
@@ -116,7 +120,12 @@ def test_greedy_chain_full_outputs_match_torch(device, bs, width, pattern):
     expected = _reference(candidates, target)
     actual = _outputs(bs, width, device)
     verify_chain_target_sampled(
-        *actual, candidates, target, write_rejected_targets=True, enable_pdl=False
+        *actual,
+        candidates,
+        target,
+        write_rejected_targets=True,
+        include_bonus=False,
+        enable_pdl=False,
     )
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
@@ -128,7 +137,12 @@ def test_sampled_chain_keeps_rejected_tails(device):
     actual = _outputs(8, 6, device)
     actual[1].fill_(-1)
     verify_chain_target_sampled(
-        *actual, candidates, target, write_rejected_targets=False, enable_pdl=False
+        *actual,
+        candidates,
+        target,
+        write_rejected_targets=False,
+        include_bonus=False,
+        enable_pdl=False,
     )
     torch.testing.assert_close(actual[1], full[1], rtol=0, atol=0)
     torch.testing.assert_close(actual[2], full[2], rtol=0, atol=0)
@@ -141,13 +155,23 @@ def test_greedy_chain_graph_replay_refreshes_full_window(device):
     candidates, target = _inputs(8, 6, "all", device)
     actual = _outputs(8, 6, device)
     verify_chain_target_sampled(
-        *actual, candidates, target, write_rejected_targets=True, enable_pdl=False
+        *actual,
+        candidates,
+        target,
+        write_rejected_targets=True,
+        include_bonus=False,
+        enable_pdl=False,
     )
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         verify_chain_target_sampled(
-            *actual, candidates, target, write_rejected_targets=True, enable_pdl=False
+            *actual,
+            candidates,
+            target,
+            write_rejected_targets=True,
+            include_bonus=False,
+            enable_pdl=False,
         )
     for pattern in ("all", "none", "partial", "invalid_tail"):
         new_candidates, new_target = _inputs(8, 6, pattern, device)
@@ -156,13 +180,20 @@ def test_greedy_chain_graph_replay_refreshes_full_window(device):
         graph.replay()
         for got, want in zip(actual, _reference(candidates, target)):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.cuda.synchronize()
+    del graph
 
 
 def test_greedy_chain_no_row_or_stride_specialization(device):
     candidates, target = _inputs(32, 6, "partial", device)
     actual = _outputs(32, 6, device)
     verify_chain_target_sampled(
-        *actual, candidates, target, write_rejected_targets=True, enable_pdl=False
+        *actual,
+        candidates,
+        target,
+        write_rejected_targets=True,
+        include_bonus=False,
+        enable_pdl=False,
     )
     with _kernel_test_utils().assert_no_triton_compile(
         _verify_chain_target_sampled_kernel
@@ -175,6 +206,7 @@ def test_greedy_chain_no_row_or_stride_specialization(device):
                 candidates[:bs],
                 target[:bs],
                 write_rejected_targets=True,
+                include_bonus=False,
                 enable_pdl=False,
             )
         for padding in (1, 7, 31):
@@ -190,7 +222,80 @@ def test_greedy_chain_no_row_or_stride_specialization(device):
                 strided_candidates,
                 target[:8],
                 write_rejected_targets=True,
+                include_bonus=False,
                 enable_pdl=False,
             )
             for got, want in zip(out, _reference(strided_candidates, target[:8])):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [1, 2, 8])
+@pytest.mark.parametrize("pattern", ["none", "all", "partial"])
+def test_greedy_chain_include_bonus_matches_plus_one(device, width, pattern):
+    bs = 8
+    candidates, target = _inputs(bs, width, pattern, device)
+    expected = _reference(candidates, target)
+    expected[2].add_(1)
+    actual = _outputs(bs, width, device)
+    verify_chain_target_sampled(
+        *actual,
+        candidates,
+        target,
+        write_rejected_targets=True,
+        include_bonus=True,
+        enable_pdl=False,
+    )
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [1, 2, 8])
+def test_greedy_chain_synthetic_matches_three_kernel_sequence(device, width):
+    bs = 8
+    candidates, target = _inputs(bs, width, "partial", device)
+    raw_lengths = [1, width, width + 3, max(1, width // 2), 1, width, 2, width + 1]
+    lengths = torch.tensor(raw_lengths[:bs], dtype=torch.int32, device=device)
+
+    ref = _outputs(bs, width, device)
+    verify_chain_target_sampled(
+        *ref,
+        candidates,
+        target,
+        write_rejected_targets=True,
+        include_bonus=False,
+        enable_pdl=False,
+    )
+    write_synthetic_verify_outputs(candidates, target, lengths, *ref)
+    ref[2].add_(1)
+
+    fused = _outputs(bs, width, device)
+    verify_chain_target_sampled_synthetic(
+        *fused,
+        candidates,
+        target,
+        lengths,
+        write_rejected_targets=True,
+        include_bonus=True,
+        enable_pdl=False,
+    )
+    for got, want in zip(fused, ref):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    # Strided synthetic_lengths must not trigger recompilation.
+    strided_lengths = torch.empty(bs * 2, dtype=torch.int32, device=device)[::2]
+    strided_lengths.copy_(lengths)
+    fused_strided = _outputs(bs, width, device)
+    with _kernel_test_utils().assert_no_triton_compile(
+        _verify_chain_target_sampled_kernel
+    ):
+        verify_chain_target_sampled_synthetic(
+            *fused_strided,
+            candidates,
+            target,
+            strided_lengths,
+            write_rejected_targets=True,
+            include_bonus=True,
+            enable_pdl=False,
+        )
+    for got, want in zip(fused_strided, ref):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)

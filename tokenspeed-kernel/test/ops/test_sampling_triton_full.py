@@ -66,6 +66,7 @@ def test_verify_chain_target_sampled_prefix_compare(device: str) -> None:
         candidates,
         target_sampled,
         write_rejected_targets=False,
+        include_bonus=False,
     )
 
     torch.testing.assert_close(
@@ -106,6 +107,7 @@ def test_chain_verifier_reuses_compile_after_one_token_offset(device: str) -> No
             window.view(1, width),
             targets,
             write_rejected_targets=False,
+            include_bonus=False,
         )
 
     kernel = verify._verify_chain_target_sampled_kernel

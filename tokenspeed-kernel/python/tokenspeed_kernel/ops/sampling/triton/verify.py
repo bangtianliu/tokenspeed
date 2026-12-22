@@ -42,6 +42,7 @@ from tokenspeed_kernel.platform import pdl_enabled
         "candidates_col_stride",
         "target_sampled_stride",
         "row_accept_stride",
+        "synthetic_lengths_stride",
     ],
 )
 def _verify_chain_target_sampled_kernel(
@@ -51,6 +52,7 @@ def _verify_chain_target_sampled_kernel(
     candidates_ptr,
     target_sampled_ptr,
     row_accept_ptr,
+    synthetic_lengths_ptr,
     predicts_stride,
     accept_index_row_stride,
     accept_index_col_stride,
@@ -59,9 +61,11 @@ def _verify_chain_target_sampled_kernel(
     candidates_col_stride,
     target_sampled_stride,
     row_accept_stride,
+    synthetic_lengths_stride,
     NUM_DRAFT_TOKENS: tl.constexpr,
     WRITE_REJECTED_TARGETS: tl.constexpr,
     FROM_ROW_DECISIONS: tl.constexpr,
+    INCLUDE_BONUS: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -70,61 +74,100 @@ def _verify_chain_target_sampled_kernel(
     row = tl.program_id(0).to(tl.int64)
     base = row * NUM_DRAFT_TOKENS
 
-    tl.store(accept_index_ptr + row * accept_index_row_stride, base)
-
-    active = tl.full((), 1, tl.int32)
-    num_accepted = tl.full((), 0, tl.int32)
-    for i in tl.range(1, NUM_DRAFT_TOKENS):
-        target_id = tl.load(target_sampled_ptr + (base + i - 1) * target_sampled_stride)
-        if WRITE_REJECTED_TARGETS:
-            # The Torch greedy reference converts target ids before comparing.
-            target_id = target_id.to(tl.int32)
-        draft_id = tl.load(
-            candidates_ptr + row * candidates_row_stride + i * candidates_col_stride
+    if synthetic_lengths_ptr is not None:
+        length = tl.minimum(
+            tl.load(synthetic_lengths_ptr + row * synthetic_lengths_stride).to(
+                tl.int32
+            ),
+            NUM_DRAFT_TOKENS,
         )
-        if FROM_ROW_DECISIONS:
-            # The row decided acceptance itself; an accepted row emits its
-            # draft, a rejected one the token it would stop on.
-            accepted = tl.load(row_accept_ptr + (base + i - 1) * row_accept_stride) != 0
-            match = (active != 0) & accepted
-            target_id = tl.where(accepted, draft_id, target_id)
-        else:
-            match = (active != 0) & (draft_id == target_id)
-
-        if WRITE_REJECTED_TARGETS:
-            tl.store(predicts_ptr + (base + i - 1) * predicts_stride, target_id)
+        synth_target = tl.load(
+            target_sampled_ptr
+            + (base + (length - 1).to(tl.int64)) * target_sampled_stride
+        ).to(tl.int32)
+        for c in tl.range(0, NUM_DRAFT_TOKENS):
+            is_prefix = c < length - 1
+            draft = tl.load(
+                candidates_ptr
+                + row * candidates_row_stride
+                + (c + 1) * candidates_col_stride,
+                mask=is_prefix,
+                other=0,
+            )
+            tok = tl.where(is_prefix, draft, tl.where(c == length - 1, synth_target, 0))
+            tl.store(predicts_ptr + (base + c) * predicts_stride, tok.to(tl.int32))
+            idx = tl.where(c < length, base + c, -1)
             tl.store(
                 accept_index_ptr
                 + row * accept_index_row_stride
-                + i * accept_index_col_stride,
-                tl.where(match, base + i, -1),
+                + c * accept_index_col_stride,
+                idx.to(tl.int32),
             )
-        else:
-            tl.store(
-                predicts_ptr + (base + i - 1) * predicts_stride, target_id, mask=match
-            )
-            tl.store(
-                accept_index_ptr
-                + row * accept_index_row_stride
-                + i * accept_index_col_stride,
-                base + i,
-                mask=match,
-            )
+        out_len = length if INCLUDE_BONUS else length - 1
+        tl.store(accept_token_num_ptr + row * accept_token_num_stride, out_len)
+    else:
+        tl.store(accept_index_ptr + row * accept_index_row_stride, base)
 
-        num_accepted = tl.where(match, i, num_accepted)
-        active = tl.where(match, 1, 0)
+        active = tl.full((), 1, tl.int32)
+        num_accepted = tl.full((), 0, tl.int32)
+        for i in tl.range(1, NUM_DRAFT_TOKENS):
+            target_id = tl.load(
+                target_sampled_ptr + (base + i - 1) * target_sampled_stride
+            )
+            if WRITE_REJECTED_TARGETS:
+                # The Torch greedy reference converts target ids before comparing.
+                target_id = target_id.to(tl.int32)
+            draft_id = tl.load(
+                candidates_ptr + row * candidates_row_stride + i * candidates_col_stride
+            )
+            if FROM_ROW_DECISIONS:
+                # The row decided acceptance itself; an accepted row emits its
+                # draft, a rejected one the token it would stop on.
+                accepted = (
+                    tl.load(row_accept_ptr + (base + i - 1) * row_accept_stride) != 0
+                )
+                match = (active != 0) & accepted
+                target_id = tl.where(accepted, draft_id, target_id)
+            else:
+                match = (active != 0) & (draft_id == target_id)
 
-    if WRITE_REJECTED_TARGETS:
-        last = base + NUM_DRAFT_TOKENS - 1
-        tl.store(
-            predicts_ptr + last * predicts_stride,
-            tl.load(target_sampled_ptr + last * target_sampled_stride),
+            if WRITE_REJECTED_TARGETS:
+                tl.store(predicts_ptr + (base + i - 1) * predicts_stride, target_id)
+                tl.store(
+                    accept_index_ptr
+                    + row * accept_index_row_stride
+                    + i * accept_index_col_stride,
+                    tl.where(match, base + i, -1),
+                )
+            else:
+                tl.store(
+                    predicts_ptr + (base + i - 1) * predicts_stride,
+                    target_id,
+                    mask=match,
+                )
+                tl.store(
+                    accept_index_ptr
+                    + row * accept_index_row_stride
+                    + i * accept_index_col_stride,
+                    base + i,
+                    mask=match,
+                )
+
+            num_accepted = tl.where(match, i, num_accepted)
+            active = tl.where(match, 1, 0)
+
+        if WRITE_REJECTED_TARGETS:
+            last = base + NUM_DRAFT_TOKENS - 1
+            tl.store(
+                predicts_ptr + last * predicts_stride,
+                tl.load(target_sampled_ptr + last * target_sampled_stride),
+            )
+        final_id = tl.load(
+            target_sampled_ptr + (base + num_accepted) * target_sampled_stride
         )
-    final_id = tl.load(
-        target_sampled_ptr + (base + num_accepted) * target_sampled_stride
-    )
-    tl.store(accept_token_num_ptr + row * accept_token_num_stride, num_accepted)
-    tl.store(predicts_ptr + (base + num_accepted) * predicts_stride, final_id)
+        out_len = num_accepted + 1 if INCLUDE_BONUS else num_accepted
+        tl.store(accept_token_num_ptr + row * accept_token_num_stride, out_len)
+        tl.store(predicts_ptr + (base + num_accepted) * predicts_stride, final_id)
 
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -192,6 +235,7 @@ def verify_chain_target_sampled(
     target_sampled: torch.Tensor,
     *,
     write_rejected_targets: bool,
+    include_bonus: bool,
     enable_pdl: bool | None = None,
 ) -> None:
     """Verify a chain against target token ids, with an explicit output policy.
@@ -199,14 +243,17 @@ def verify_chain_target_sampled(
     Args:
         predicts: Writable int32 [>= batch * width] target-token destination.
         accept_index: Writable int32 [batch,width] flattened accepted row ids.
-        accept_token_num: Writable int32 [>= batch] accepted draft counts,
-            excluding the bonus token (callers add one).
+        accept_token_num: Writable int32 [>= batch] accepted token counts
+            (draft count plus bonus when ``include_bonus`` is True, draft
+            count alone when False).
         candidates: Int32 [batch,width] draft chain; column zero is its anchor.
         target_sampled: Int32/int64 target ids with at least batch * width entries.
         write_rejected_targets: True writes every target id as int32, compares
             after the same int32 conversion, and fills rejected indices with -1,
             matching the Torch greedy reference. False preserves rejected token
             and index tails, so accept_index must be -1-filled on entry.
+        include_bonus: True writes accepted draft count + 1 (including the
+            bonus token); False writes accepted draft count alone.
         enable_pdl: Override the platform PDL setting when supplied.
 
     Returns:
@@ -230,15 +277,79 @@ def verify_chain_target_sampled(
         candidates,
         target_sampled,
         None,
+        None,
         predicts.stride(0),
         *accept_index.stride(),
         accept_token_num.stride(0),
         *candidates.stride(),
         target_sampled.stride(0),
         0,
+        0,
         NUM_DRAFT_TOKENS=num_draft_tokens,
         WRITE_REJECTED_TARGETS=write_rejected_targets,
         FROM_ROW_DECISIONS=False,
+        INCLUDE_BONUS=include_bonus,
+        ENABLE_PDL=enable_pdl,
+        num_warps=1,
+        **extra_kwargs,
+    )
+
+
+def verify_chain_target_sampled_synthetic(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    target_sampled: torch.Tensor,
+    synthetic_lengths: torch.Tensor,
+    *,
+    write_rejected_targets: bool,
+    include_bonus: bool,
+    enable_pdl: bool | None = None,
+) -> None:
+    """Write synthetic-acceptance chain verify outputs in a single launch.
+
+    Separate benchmark-mode entry point (no path-selecting default on
+    :func:`verify_chain_target_sampled`). Matches ``write_synthetic_verify_outputs``
+    followed by ``accept_token_num += 1`` when ``include_bonus`` is True.
+    """
+    enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+    _check_chain_inputs(
+        predicts, accept_index, accept_token_num, candidates, target_sampled
+    )
+    bs, num_draft_tokens = candidates.shape
+    if synthetic_lengths.ndim != 1:
+        raise ValueError("synthetic_lengths must be one-dimensional")
+    if synthetic_lengths.shape[0] < bs:
+        raise ValueError(
+            f"synthetic_lengths is too small: {synthetic_lengths.shape[0]} < {bs}"
+        )
+    if synthetic_lengths.device != candidates.device:
+        raise ValueError("Verification inputs and outputs must share a device")
+    if bs == 0:
+        return
+
+    target_sampled = target_sampled.reshape(-1)
+    extra_kwargs = {"launch_pdl": True} if enable_pdl else {}
+    _verify_chain_target_sampled_kernel[(bs,)](
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        target_sampled,
+        None,
+        synthetic_lengths,
+        predicts.stride(0),
+        *accept_index.stride(),
+        accept_token_num.stride(0),
+        *candidates.stride(),
+        target_sampled.stride(0),
+        0,
+        synthetic_lengths.stride(0),
+        NUM_DRAFT_TOKENS=num_draft_tokens,
+        WRITE_REJECTED_TARGETS=write_rejected_targets,
+        FROM_ROW_DECISIONS=False,
+        INCLUDE_BONUS=include_bonus,
         ENABLE_PDL=enable_pdl,
         num_warps=1,
         **extra_kwargs,
@@ -302,15 +413,18 @@ def verify_chain_row_decisions(
         candidates,
         row_token,
         row_accept,
+        None,
         predicts.stride(0),
         *accept_index.stride(),
         accept_token_num.stride(0),
         *candidates.stride(),
         row_token.stride(0),
         row_accept.stride(0),
+        0,
         NUM_DRAFT_TOKENS=num_draft_tokens,
         WRITE_REJECTED_TARGETS=False,
         FROM_ROW_DECISIONS=True,
+        INCLUDE_BONUS=False,
         ENABLE_PDL=enable_pdl,
         num_warps=1,
         **extra_kwargs,

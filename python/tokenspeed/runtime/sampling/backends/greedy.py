@@ -23,12 +23,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
+from tokenspeed_kernel.ops.sampling import (
+    argmax as sampling_argmax,
+    write_synthetic_verify_outputs,
+)
 from tokenspeed_kernel.ops.sampling.cuda import (
     verify_chain_greedy as _verify_chain_greedy_cuda,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
     verify_chain_target_sampled,
+    verify_chain_target_sampled_synthetic,
     verify_tree,
 )
 from tokenspeed_kernel.registry import error_fn
@@ -101,6 +105,8 @@ def _verify_chain_greedy(
     target_predict: torch.Tensor,
     batch_size: int,
     num_draft_tokens: int,
+    *,
+    include_bonus: bool,
 ) -> None:
     # Prefer the CUDA kernel when available AND the tensors are on CUDA.
     if _verify_chain_greedy_cuda is not error_fn and candidates.is_cuda:
@@ -116,6 +122,8 @@ def _verify_chain_greedy(
             batch_size=batch_size,
             num_draft_tokens=num_draft_tokens,
         )
+        if include_bonus:
+            accept_token_num += 1
         return
 
     if candidates.is_cuda:
@@ -135,6 +143,7 @@ def _verify_chain_greedy(
             candidates=candidates,
             target_sampled=target_predict,
             write_rejected_targets=True,
+            include_bonus=include_bonus,
         )
         return
 
@@ -147,6 +156,65 @@ def _verify_chain_greedy(
         batch_size=batch_size,
         num_draft_tokens=num_draft_tokens,
     )
+    if include_bonus:
+        accept_token_num += 1
+
+
+def _verify_chain_greedy_synthetic(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    target_predict: torch.Tensor,
+    batch_size: int,
+    num_draft_tokens: int,
+    synthetic_lengths: torch.Tensor,
+    *,
+    include_bonus: bool,
+) -> None:
+    """Synthetic-acceptance greedy chain verify (separate benchmark entry)."""
+    if _verify_chain_greedy_cuda is error_fn and candidates.is_cuda:
+        if (
+            candidates.shape != (batch_size, num_draft_tokens)
+            or target_predict.shape != candidates.shape
+        ):
+            raise ValueError(
+                f"Greedy verification expects candidates and target_predict shapes "
+                f"{(batch_size, num_draft_tokens)}, got candidates "
+                f"{tuple(candidates.shape)} and target_predict {tuple(target_predict.shape)}"
+            )
+        verify_chain_target_sampled_synthetic(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            target_sampled=target_predict,
+            synthetic_lengths=synthetic_lengths,
+            write_rejected_targets=True,
+            include_bonus=include_bonus,
+        )
+        return
+
+    _verify_chain_greedy(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates,
+        target_predict=target_predict,
+        batch_size=batch_size,
+        num_draft_tokens=num_draft_tokens,
+        include_bonus=False,
+    )
+    write_synthetic_verify_outputs(
+        candidates,
+        target_predict,
+        synthetic_lengths,
+        predicts,
+        accept_index,
+        accept_token_num,
+    )
+    if include_bonus:
+        accept_token_num += 1
 
 
 def verify_packed_chain_greedy(
@@ -213,6 +281,7 @@ def verify_packed_chain_greedy(
         expanded,
         bs,
         width,
+        include_bonus=False,
     )
     accept_length.copy_(torch.minimum(accept_length + 1, lengths))
     unused = columns >= accept_length[:, None]
@@ -496,28 +565,33 @@ class GreedySamplingBackend(SamplingBackend):
         else:
             if self.config.enable_output_logprobs and num_tokens_per_req > 1:
                 predict.copy_(target_predict.reshape(-1))
-            _verify_chain_greedy(
-                predicts=predict,
-                accept_index=accept_index,
-                accept_token_num=accept_length,
-                candidates=candidates.to(torch.int32),
-                target_predict=target_predict,
-                batch_size=bs,
-                num_draft_tokens=num_tokens_per_req,
-            )
-            # Retain normal verification cost before forcing benchmark acceptance.
             if self.config.synthetic_acceptance_length is not None:
                 row_offset = sampling_info.batch_row_offset
-                self.write_synthetic_outputs(
-                    candidates,
-                    target_predict,
-                    self._synthetic_lengths[row_offset : row_offset + bs],
-                    predict,
-                    accept_index,
-                    accept_length,
+                synthetic_lengths = self._synthetic_lengths[
+                    row_offset : row_offset + bs
+                ]
+                _verify_chain_greedy_synthetic(
+                    predicts=predict,
+                    accept_index=accept_index,
+                    accept_token_num=accept_length,
+                    candidates=candidates.to(torch.int32),
+                    target_predict=target_predict,
+                    batch_size=bs,
+                    num_draft_tokens=num_tokens_per_req,
+                    synthetic_lengths=synthetic_lengths,
+                    include_bonus=True,
                 )
-
-            accept_length += 1
+            else:
+                _verify_chain_greedy(
+                    predicts=predict,
+                    accept_index=accept_index,
+                    accept_token_num=accept_length,
+                    candidates=candidates.to(torch.int32),
+                    target_predict=target_predict,
+                    batch_size=bs,
+                    num_draft_tokens=num_tokens_per_req,
+                    include_bonus=True,
+                )
 
         # TP-rank sync on the full verify-output triple, mirrors
         # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length

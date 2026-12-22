@@ -278,22 +278,31 @@ def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
                 range(row * 4, row * 4 + length)
             ) + [-1] * (4 - length)
 
+    from tokenspeed.runtime.sampling.backends.greedy import (
+        _verify_chain_greedy_synthetic,
+    )
+
     prepare()
-    with patch(
-        "tokenspeed.runtime.sampling.backends.greedy._verify_chain_greedy",
-        wraps=_verify_chain_greedy,
-    ) as normal_verify:
-        write_outputs = backend.write_synthetic_outputs
-
-        def override(*args, **kwargs):
-            # The full-width kernel must run before its outputs are replaced.
+    with (
+        patch(
+            "tokenspeed.runtime.sampling.backends.greedy._verify_chain_greedy",
+            wraps=_verify_chain_greedy,
+        ) as normal_verify,
+        patch(
+            "tokenspeed.runtime.sampling.backends.greedy._verify_chain_greedy_synthetic",
+            wraps=_verify_chain_greedy_synthetic,
+        ) as synthetic_verify,
+    ):
+        check(*verify())
+        if al is None:
             normal_verify.assert_called_once()
-            return write_outputs(*args, **kwargs)
-
-        with patch.object(backend, "write_synthetic_outputs", side_effect=override):
-            check(*verify())
-        normal_verify.assert_called_once()
-        assert normal_verify.call_args.kwargs["candidates"].shape == candidates.shape
+            synthetic_verify.assert_not_called()
+            assert (
+                normal_verify.call_args.kwargs["candidates"].shape == candidates.shape
+            )
+        else:
+            synthetic_verify.assert_called_once()
+            normal_verify.assert_not_called()
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
