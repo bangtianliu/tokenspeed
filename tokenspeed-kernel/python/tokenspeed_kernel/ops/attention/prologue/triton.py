@@ -463,6 +463,19 @@ def _block_tokens(num_tokens: int, block: int) -> int:
     return max(4, elements // block)
 
 
+def gqa_prologue_row_lanes(num_tokens: int, head_dim: int) -> int:
+    """Lanes of one warp a head row of :func:`triton_gqa_prologue` spans for
+    ``num_tokens`` rows: Triton's layout gives each thread as many of a
+    block's elements as one 16-byte load holds (at most 8 BF16), so a row's
+    sum of squares adds in the order of ``head_dim // lanes`` elements a
+    thread, then a butterfly over the lanes. A kernel that repeats this
+    prologue's bytes takes the same split (checked against the compiled
+    layouts at head_dim 128: 32 lanes up to 64 tokens, 16 past)."""
+    block = triton.next_power_of_2(head_dim)
+    per_thread = min(8, _block_tokens(num_tokens, block) * block // (32 * 4))
+    return block // per_thread
+
+
 @register_kernel(
     "attention",
     "gqa_prologue",

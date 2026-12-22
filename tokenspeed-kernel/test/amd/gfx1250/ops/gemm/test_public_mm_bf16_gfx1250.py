@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     _gemm_format_signature,
     _mm_traits,
     mm,
+    try_mm_into_columns,
 )
 from tokenspeed_kernel.selection import select_kernel  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
@@ -325,3 +326,24 @@ def test_projection_warmup_rows_compile_every_row_count(n, k) -> None:
     assert binaries
     for binary in binaries:
         _check_dense_wmma_results(binary)
+
+
+@pytest.mark.parametrize("world", [4, 8])
+def test_context_fc_writes_only_local_columns(world) -> None:
+    """Split-K final stores preserve the other ranks' zero columns."""
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import _wmma_tdm_dense_kernel
+
+    width = 8192 // world
+    x, weight = _operands(64, width, 40960, seed=world)
+    workspace = x.new_zeros((64, 8192))
+    for rows in (8, 32, 64):
+        expected = mm(x[:rows], weight)
+        for rank in (0, world // 2, world - 1):
+            workspace.zero_()
+            start = rank * width
+            local = workspace[:rows, start : start + width]
+            with assert_no_triton_compile(_wmma_tdm_dense_kernel):
+                assert try_mm_into_columns(x[:rows], weight, local)
+            assert torch.equal(local.view(torch.int16), expected.view(torch.int16))
+            local.zero_()
+            assert not workspace.view(torch.int16).any()

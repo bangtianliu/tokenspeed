@@ -24,6 +24,7 @@ solutions declare."""
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -363,6 +364,29 @@ class MLAExpandedKV:
 
     k_nope: torch.Tensor
     value: torch.Tensor
+
+
+@dataclass(frozen=True)
+class ProjectedQKV:
+    """A GQA layer's packed QKV projection, for a prologue that also projects.
+
+    Attributes:
+        hidden: Activations ``[num_tokens, hidden_size]``.
+        weight: Packed query, key and value weight ``[(num_q_heads + 2 *
+            num_kv_heads) * head_dim, hidden_size]``.
+        project: The layer's own projection of ``hidden`` to the packed
+            ``[num_tokens, weight.shape[0]]`` rows. The composite runs it, so
+            the layer keeps its kernel choice (a batch-invariant plan, a GEMM
+            override, a large-M kernel).
+        plain_mm: Whether ``project`` is ``gemm.mm(hidden, weight)`` with no
+            bias, no plan and no override, so a solution that runs the
+            product itself, with ``mm``'s kernel, gives its bytes.
+    """
+
+    hidden: torch.Tensor
+    weight: torch.Tensor
+    project: Callable[[torch.Tensor], torch.Tensor]
+    plain_mm: bool
 
 
 @dataclass(frozen=True)

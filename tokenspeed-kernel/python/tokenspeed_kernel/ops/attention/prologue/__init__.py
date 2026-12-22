@@ -65,6 +65,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     MXFP8Scales,
     PackedMXFP8Rows,
     PerTokenHeadPlanes,
+    ProjectedQKV,
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
@@ -94,7 +95,7 @@ def _select(
     """Select the kernel for a request, once per distinct request; an override
     may name only a kernel this platform runs whose traits cover the request,
     since solutions drop inputs their traits exclude."""
-    role = "q" if mode == "gqa_prologue" else "query"
+    role = {"gqa_prologue": "q", "projected_gqa_prologue": "hidden"}.get(mode, "query")
     kernel = select_kernel(
         "attention",
         mode,
@@ -123,6 +124,39 @@ def _kv_conv_trait(norm: HeadNorm | RelativeHeadNorm | None) -> str:
     if not isinstance(norm, RelativeHeadNorm) or norm.kv_conv is None:
         return "none"
     return "extend" if norm.kv_conv.batch.num_extends else "decode"
+
+
+def _gqa_traits(
+    num_tokens: int,
+    num_q_heads: int,
+    dtype: torch.dtype,
+    norm: HeadNorm | RelativeHeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    return_kv: bool,
+) -> tuple[dict[str, object], frozenset[str]]:
+    """The selection traits and required features of a GQA prologue request."""
+    head_dim = cache.k_cache.shape[-1]
+    traits = {
+        "head_dim": head_dim,
+        "token_heads": num_tokens * num_q_heads,
+        "has_norm": isinstance(norm, HeadNorm),
+        "relative_norm": isinstance(norm, RelativeHeadNorm),
+        "kv_conv": _kv_conv_trait(norm),
+        "kv_format": cache.format.value,
+        "kv_convert": cache.format is KVCacheFormat.NATIVE
+        and cache.k_cache.dtype is not dtype,
+        "mrope": rotary is not None and rotary.positions.ndim == 2,
+        "partial_rotary": rotary is not None and rotary.rotary_dim != head_dim,
+        "return_kv": return_kv,
+        "rope_style": "none" if rotary is None else rotary.style.value,
+    }
+    features = (
+        frozenset({"materialized_qk_norm"})
+        if isinstance(norm, HeadNorm) and norm.round_before_rope
+        else frozenset()
+    )
+    return traits, features
 
 
 def gqa_prologue(
@@ -175,25 +209,8 @@ def gqa_prologue(
     num_tokens = q.shape[0]
     num_kv_heads, head_dim = cache.k_cache.shape[-2:]
     num_q_heads = q.shape[1:].numel() // head_dim
-
-    traits = {
-        "head_dim": head_dim,
-        "token_heads": num_tokens * num_q_heads,
-        "has_norm": isinstance(norm, HeadNorm),
-        "relative_norm": isinstance(norm, RelativeHeadNorm),
-        "kv_conv": _kv_conv_trait(norm),
-        "kv_format": cache.format.value,
-        "kv_convert": cache.format is KVCacheFormat.NATIVE
-        and cache.k_cache.dtype is not q.dtype,
-        "mrope": rotary is not None and rotary.positions.ndim == 2,
-        "partial_rotary": rotary is not None and rotary.rotary_dim != head_dim,
-        "return_kv": return_kv,
-        "rope_style": "none" if rotary is None else rotary.style.value,
-    }
-    features = (
-        frozenset({"materialized_qk_norm"})
-        if isinstance(norm, HeadNorm) and norm.round_before_rope
-        else frozenset()
+    traits, features = _gqa_traits(
+        num_tokens, num_q_heads, q.dtype, norm, rotary, cache, return_kv
     )
     kernel = _select(
         "gqa_prologue", q.dtype, tuple(traits.items()), features, solution, override
@@ -221,6 +238,156 @@ def gqa_prologue(
             return_kv=return_kv,
             enable_pdl=pdl_enabled(),
         )
+
+
+def projected_gqa_prologue(
+    projection: ProjectedQKV,
+    *,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    return_kv: bool,
+    solution: str | None,
+    override: str | None,
+) -> GQAPrologueOutput:
+    """Project one GQA layer's packed QKV rows, then run :func:`gqa_prologue` on them.
+
+    The composite runs ``projection.project`` and then :func:`gqa_prologue`;
+    a fused solution, which runs the product itself, serves only a
+    ``plain_mm`` projection, with the GEMM kernel ``gemm.mm`` selects for it,
+    and gives the composite's bytes.
+
+    Args:
+        projection: The activations, the packed weight and the layer's projection.
+        norm: Per-head RMSNorm, or ``None``.
+        rotary: Rotary embedding, or ``None`` for NoPE.
+        cache: KV cache destination; head counts and widths are read from it.
+        query_dtype: As for :func:`gqa_prologue`.
+        return_kv: As for :func:`gqa_prologue`.
+        solution: Optional registered solution to select.
+        override: Optional exact kernel name; it must serve the request.
+
+    Returns:
+        As :func:`gqa_prologue` returns.
+    """
+    kernel = _select_projected(
+        projection, norm, rotary, cache, query_dtype, return_kv, solution, override
+    )
+    hidden, weight = projection.hidden, projection.weight
+    num_kv_heads, head_dim = cache.k_cache.shape[-2:]
+    num_tokens, hidden_size = hidden.shape
+    num_q_rows = weight.shape[0] - 2 * num_kv_heads * head_dim
+    shape_params = {
+        "num_tokens": num_tokens,
+        "hidden_size": hidden_size,
+        "num_q_heads": num_q_rows // head_dim,
+        "num_kv_heads": num_kv_heads,
+        "head_dim": head_dim,
+    }
+    ShapeCapture.get().record(
+        "attention", "projected_gqa_prologue", kernel.name, hidden.dtype, shape_params
+    )
+    with kernel_scope(
+        "attention",
+        "projected_gqa_prologue",
+        hidden.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            projection=projection,
+            norm=norm,
+            rotary=rotary,
+            cache=cache,
+            query_dtype=query_dtype,
+            return_kv=return_kv,
+            enable_pdl=pdl_enabled(),
+        )
+
+
+def _select_projected(
+    projection: ProjectedQKV,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    return_kv: bool,
+    solution: str | None,
+    override: str | None,
+) -> SelectedKernel:
+    hidden, weight = projection.hidden, projection.weight
+    num_kv_heads, head_dim = cache.k_cache.shape[-2:]
+    if hidden.ndim != 2 or weight.ndim != 2 or weight.shape[1] != hidden.shape[1]:
+        raise ValueError(
+            f"hidden {tuple(hidden.shape)} and weight {tuple(weight.shape)} are "
+            "not [num_tokens, K] and [N, K]"
+        )
+    num_q_rows = weight.shape[0] - 2 * num_kv_heads * head_dim
+    if num_q_rows <= 0 or num_q_rows % head_dim:
+        raise ValueError(
+            f"a {weight.shape[0]}-row weight is not query heads plus "
+            f"{num_kv_heads} key and value heads of {head_dim}"
+        )
+    num_tokens, hidden_size = hidden.shape
+    traits, features = _gqa_traits(
+        num_tokens,
+        num_q_rows // head_dim,
+        hidden.dtype,
+        norm,
+        rotary,
+        cache,
+        return_kv,
+    )
+    traits = {
+        "m": num_tokens,
+        "n": weight.shape[0],
+        "k": hidden_size,
+        **traits,
+        "cos_sin_fp32": rotary is not None
+        and rotary.cos_sin_cache.dtype == torch.float32,
+        "norm_offset": None if norm is None else float(norm.weight_offset),
+        "plain_mm_kernel": _plain_mm_kernel(projection),
+        "query_convert": query_dtype != hidden.dtype,
+    }
+    kernel = _select(
+        "projected_gqa_prologue",
+        hidden.dtype,
+        tuple(traits.items()),
+        features,
+        solution,
+        override,
+    )
+    return kernel
+
+
+def projected_gqa_prologue_kernel(
+    projection: ProjectedQKV,
+    *,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    return_kv: bool,
+    solution: str | None,
+    override: str | None,
+) -> str:
+    """Name of the kernel :func:`projected_gqa_prologue` selects for these
+    arguments, which it takes as that function does."""
+    return _select_projected(
+        projection, norm, rotary, cache, query_dtype, return_kv, solution, override
+    ).name
+
+
+def _plain_mm_kernel(projection: ProjectedQKV) -> str:
+    """The kernel ``gemm.mm`` runs a ``plain_mm`` projection on, which a fused
+    solution must match; "none" for any other projection."""
+    from tokenspeed_kernel.ops.gemm import mm_kernel_name
+
+    if not projection.plain_mm:
+        return "none"
+    name = mm_kernel_name(projection.hidden, projection.weight)
+    return "none" if name is None else name
 
 
 def qk_norm_rope(
@@ -479,6 +646,7 @@ __all__ = [
     "PackedMXFP8Rows",
     "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
+    "ProjectedQKV",
     "RelativeHeadNorm",
     "RopeStyle",
     "Rotary",
@@ -486,10 +654,12 @@ __all__ = [
     "latent_store",
     "mla_prologue",
     "mla_prologue_kernel",
+    "projected_gqa_prologue",
     "qk_norm_rope",
 ]
 
 
 # Backend registration (side-effect imports)
 import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.prologue.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.triton  # noqa: E402,F401

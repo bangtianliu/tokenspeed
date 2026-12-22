@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     MLAExpandedKV,
     MLAPrologueOutput,
     MRope,
+    ProjectedQKV,
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
@@ -120,6 +121,60 @@ def _write_kv(
             page_tokens=cache.scales.page_tokens,
             enable_pdl=enable_pdl,
         )
+
+
+@register_kernel(
+    "attention",
+    "projected_gqa_prologue",
+    name="composite_projected_gqa_prologue",
+    solution="composite",
+    features=frozenset({"materialized_qk_norm"}),
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "ascend", "nvidia"})),
+    signatures=format_signatures(("hidden",), "dense", {torch.float16, torch.bfloat16}),
+    priority=Priority.PORTABLE,
+    traits={
+        "has_norm": BOOLS,
+        "relative_norm": frozenset({False}),
+        "kv_conv": frozenset({"none"}),
+        "kv_format": frozenset({"native", "fp8", "fp8_per_tensor", "mxfp8"}),
+        "kv_convert": BOOLS,
+        "mrope": BOOLS,
+        "partial_rotary": BOOLS,
+        "return_kv": BOOLS,
+        "rope_style": ROPE_STYLES,
+    },
+)
+def composite_projected_gqa_prologue(
+    *,
+    projection: ProjectedQKV,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    return_kv: bool,
+    enable_pdl: bool,
+) -> GQAPrologueOutput:
+    """The layer's own projection, then :func:`gqa_prologue` on its rows: the
+    bytes every fused projected prologue gives."""
+    from tokenspeed_kernel.ops.attention.prologue import gqa_prologue
+
+    del enable_pdl  # gqa_prologue reads it from the platform, as this facade did.
+    num_kv_heads, head_dim = cache.k_cache.shape[-2:]
+    kv_size = num_kv_heads * head_dim
+    qkv = projection.project(projection.hidden)
+    q, k, v = qkv.split([qkv.shape[-1] - 2 * kv_size, kv_size, kv_size], dim=-1)
+    return gqa_prologue(
+        q,
+        k,
+        v,
+        norm=norm,
+        rotary=rotary,
+        cache=cache,
+        query_dtype=query_dtype,
+        return_kv=return_kv,
+        solution=None,
+        override=None,
+    )
 
 
 @register_kernel(

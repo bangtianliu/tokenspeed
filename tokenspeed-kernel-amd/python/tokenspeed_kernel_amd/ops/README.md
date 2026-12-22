@@ -1061,6 +1061,34 @@ memory. Up to 32 rows, which otherwise do not split, use 32-column tiles with
 K split in two; other batches whose tiles do not split K project, then
 quantize.
 
+#### GQA prologue epilogue
+
+`gluon_mm_a16w16_gqa_prologue_gfx1250` (registered as
+`gluon_projected_gqa_prologue_gfx1250` under `attention.projected_gqa_prologue`)
+runs a packed QKV projection on the tiles and K splits of the GEMM `gemm.mm`
+runs for the same `[M, N, K]` (`gluon_mm_a16w16_gfx1250`, or the decode
+GEMV's `gluon_wmma_tdm_dense_gfx1250` up to 64 rows) and applies the GQA
+prologue in the epilogue: per-head RMSNorm without rounding before RoPE, NEOX
+RoPE over the whole head, and a native BF16 KV cache write. Every program
+stores its FP32 partial; the last of a head's column tiles and K splits
+(an arrival counter per head and row tile, left zeroed) sums them in split
+order, from zero as the separate reduction of `gluon_mm_a16w16_gfx1250` does or
+from the first split as the GEMV's fused reduction does, rounds each element to
+BF16 as the GEMM's output, and then takes the Triton prologue's layouts (for the
+token count: a row over 32 lanes up to 64 tokens, 16 past, so each row's
+sum of squares adds in its order) for the norm, the rotation and the stores.
+The query and the cache rows are bit-identical to that GEMM followed by
+`triton_gqa_prologue`. It serves the dense tiles whose columns tile
+each 128-wide head, not the large-M kernel; rows past the token or
+the slot count write nothing, as in the Triton prologue.
+
+The registry selects it up to 16 rows. In HIP graphs of five drafter layers
+over cold weights (K 8192, alternating rounds) it took 0.67 and 0.30 us a layer
+less than the GEMM plus `triton_gqa_prologue` at 8 and 16 rows with 8 query and
+1 KV head, and 0.41 and 0.32 us with 16 and 2. From 32 rows one program a head
+runs the whole epilogue after its last K split, and at 64 rows it lost 3.1 to
+4.6 us a layer.
+
 ### gfx1250 dense BF16 large-M projection
 
 `gluon_mm_a16w16_largem_gfx1250` is a compute-bound BF16 GEMM for prefill

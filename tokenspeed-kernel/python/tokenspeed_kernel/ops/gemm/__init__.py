@@ -110,6 +110,8 @@ __all__ = [
     "mv",
     "MV_FP8_WEIGHT_MAX_M",
     "mv_fp8_weight",
+    "try_mm_into_columns",
+    "vocab_shard_logits",
     "mv_rmsnorm",
     "mv_rmsnorm_supported",
     "mv_rmsnorm_gated_sigmoid",
@@ -2287,29 +2289,15 @@ def mm_kernel_name(
         return _mv_kernel_name(A, B, None)
     if shortcut is not None:
         return shortcut
-    M, K = A.shape[0], A.shape[-1]
-    N = B.shape[0]
-    traits = _mm_traits(
+    return _mm_selected_kernel_name(
         A,
         B,
-        None,
-        None,
-        M=M,
-        N=N,
-        K=K,
-        b_layout="row_major",
-        out=None,
-        out_dtype=torch.bfloat16,
-        alpha=None,
+        A_scales=None,
+        B_scales=None,
+        out_dtype=A.dtype,
         quant=None,
-        block_size=None,
-        enable_pdl=False,
+        features=None,
     )
-    signature = _gemm_format_signature(A, B, None, None, torch.bfloat16, None, None)
-    try:
-        return select_kernel("gemm", "mm", signature, traits=traits).name
-    except NoKernelFoundError:
-        return None
 
 
 def _use_mv(
@@ -2444,6 +2432,62 @@ def mv(
     if impl is triton_bf16x3_gemm_fp32:
         return impl(x, weight_split, out)
     return impl(x, weight, out)
+
+
+def try_mm_into_columns(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> bool:
+    """Write a plain BF16 projection into a wider row without a copy.
+
+    Args:
+        x: Contiguous input rows [M, K].
+        weight: Projection rows [N, K].
+        out: Destination [M, N] with adjacent columns and disjoint rows.
+
+    Returns:
+        True if the ordinary projection kernel supports this destination
+        and ran, False if the caller needs its usual projection and copy.
+    """
+    if not x.is_cuda or not current_platform().is_cdna5:
+        return False
+    # The WMMA GEMV takes a row stride even for the last split's store.
+    # Preserve the ordinary mm selection and stay inside 32-bit byte offsets.
+    if (
+        out.stride(1) != 1
+        or out.stride(0) < out.shape[1]
+        or out.shape[0] * out.stride(0) * out.element_size() >= 2**31
+        or mm_kernel_name(x, weight) != "gluon_wmma_dense_gemv_gfx1250"
+    ):
+        return False
+    KernelRegistry.get().get_impl("gluon_wmma_dense_gemv_gfx1250")(x, weight, out)
+    return True
+
+
+def vocab_shard_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project draft rows through an unquantized vocabulary shard.
+
+    Args:
+        x: Activations [rows, hidden], cast to the weight dtype.
+        weight: Local vocabulary rows [columns, hidden].
+
+    Returns:
+        Local logits [rows, columns] in the weight dtype.
+    """
+    if (
+        x.is_cuda
+        and current_platform().is_cdna5
+        and x.dtype == weight.dtype == torch.bfloat16
+        and _gfx1250_wmma_dense_problem(x.shape[0], weight.shape[0], x.shape[1])
+    ):
+        # A changed layout or registry priority must not silently put this
+        # projection back on the library GEMM in a captured graph.
+        name = _mv_kernel_name(x, weight, None)
+        if name != "gluon_wmma_dense_gemv_gfx1250":
+            raise RuntimeError(
+                f"Expected gfx1250 WMMA vocabulary GEMV, selected {name}"
+            )
+        return KernelRegistry.get().get_impl(name)(x, weight, None)
+    return torch.matmul(x, weight.T)
 
 
 def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
@@ -4801,6 +4845,7 @@ if has_flashinfer_mxfp8():
     )
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
+    _gfx1250_wmma_dense_problem,
     prepare_mxfp4_linear_mfma_weight,
     warm_gluon_mm_a16w16_decode,
     warm_gluon_mm_a16w16_pipelined,

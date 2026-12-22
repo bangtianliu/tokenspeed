@@ -417,6 +417,31 @@ behavioral trait (`has_norm`, `relative_norm`, `kv_conv`, `mrope`, `return_kv`,
 the kernel does not implement for every value. An `override` naming a kernel
 this platform cannot run, or whose traits exclude the request, raises.
 
+## Projected prologues
+
+`projected_gqa_prologue` takes a layer's packed QKV projection
+(`ProjectedQKV`: the activations, the weight and the layer's own projection)
+instead of its projected rows. The composite runs the layer's projection and
+then `gqa_prologue`, so its bytes are the regular path's, and a layer that
+calls it keeps one path. A fused solution runs the GEMM itself and puts the
+head steps in its epilogue. That changes who runs the projection, so the
+request states two things the projection decides:
+
+* `plain_mm`: the layer's projection is `gemm.mm` with no bias, plan or
+  override. The runtime's linear method says so
+  (`UnquantizedLinearMethod.runs_plain_mm`); under batch-invariant numerics,
+  a GEMM override or the large-M kernel it is false.
+* `plain_mm_kernel`: the kernel `gemm.mm` runs for that product
+  (`gemm.mm_kernel_name`, which follows `mm`'s routes ahead of the registry,
+  such as the decode GEMV, as well as its selection). A fused solution
+  declares the GEMM kernels whose tiles, split-K order and BF16 rounding it
+  repeats, so its projection has that kernel's bytes; every other request
+  takes the composite.
+
+A fused solution then gives the bytes of its GEMM kernel followed by the GQA
+prologue it competes with, and is tested against the composite and against
+the regular projection and prologue of the layer that calls it.
+
 ## Ascend integration
 
 Numerical variants can reuse Prefill storage and communication independently

@@ -412,3 +412,16 @@ The ordinary `mm` wrapper applies bias. The kernel preserves a supplied output
 and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
 builds without this FlashInfer module retain the existing registered kernels.
+
+## Draft vocabulary projection
+
+On gfx1250, the unquantized BF16 draft head uses the registered WMMA decode
+GEMV throughout its supported shape range, including shards whose width is
+a multiple of eight. A layout or selection mismatch in that range fails
+before capture can record a library GEMM. Accumulation order can change
+rounded logits near a top-k tie. Quantized heads and weight-only FP8 copies
+keep their own projections.
+
+The same GEMV can store a context projection directly in the local columns
+of a wider all-reduce workspace. The split-K reduction uses the destination
+row stride. Other columns stay zero throughout the gather.

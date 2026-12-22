@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import torch
@@ -237,9 +238,243 @@ def _dense_k_steps(
         return (acc, acc_hi), (a_lo, b_lo, a_hi, b_hi)
 
 
+@gluon.jit
+def _head_prologue_rows(
+    partial_ptr,
+    split_stride,
+    partial_row_stride,
+    rows_m,
+    cols,
+    row_mask,
+    SPLIT_K: gl.constexpr,
+    REDUCE_FROM_ZERO: gl.constexpr,
+):
+    """One head's BF16 projection rows from its FP32 split-K partials, summed
+    in split order (from zero as the separate reduction, or from the first
+    split as the fused one), widened back to FP32. One unsplit tile stores
+    its accumulator as the plain GEMM does."""
+    offs = (rows_m[:, None] * partial_row_stride + cols[None, :]).to(gl.int32)
+    total = gl.amd.cdna5.buffer_load(
+        partial_ptr, offs, mask=row_mask[:, None], other=0.0, cache=".cg"
+    )
+    if SPLIT_K > 1:
+        if REDUCE_FROM_ZERO:
+            # 0 + p0 turns a -0.0 into +0.0, as the separate reduction does.
+            total = 0.0 + total
+        for split in gl.static_range(1, SPLIT_K):
+            total += gl.amd.cdna5.buffer_load(
+                partial_ptr,
+                split * split_stride + offs,
+                mask=row_mask[:, None],
+                other=0.0,
+                cache=".cg",
+            )
+    return total.to(gl.bfloat16).to(gl.float32)
+
+
+@gluon.jit
+def _dense_head_prologue(
+    acc,
+    tile_m,
+    tile_n,
+    mask,
+    pid_m,
+    pid_n,
+    pid_split,
+    partial_ptr,
+    split_stride,
+    partial_row_stride,
+    counter_ptr,
+    q_out_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    slots_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    cos_sin_ptr,
+    positions_ptr,
+    ACTUAL_M,
+    num_rows,
+    cos_sin_stride,
+    cache_stride_p,
+    cache_stride_s,
+    cache_stride_h,
+    cache_page_size,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    NUM_KV_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    EPS: gl.constexpr,
+    REDUCE_FROM_ZERO: gl.constexpr,
+    ROW_LANES: gl.constexpr,
+):
+    """The GQA prologue of the qkv projection's heads, in the last program of
+    each head: :func:`triton_gqa_prologue`'s bytes for a per-head RMSNorm (no
+    rounding before RoPE), NEOX RoPE over the whole head and a native cache.
+
+    Every program stores its FP32 partial; the last of a head's column tiles
+    and K splits sums them in split order, from zero as the separate
+    reduction does (REDUCE_FROM_ZERO) or from the first split as the fused
+    one does, rounds each element to BF16 as the dense GEMM stores its
+    output, then normalizes, rotates and stores. The
+    layouts are the Triton kernel's for the token count (a row over
+    ROW_LANES lanes), so each row's sum of squares adds in its order.
+    """
+    tile_offsets = (tile_m[:, None] * partial_row_stride + tile_n[None, :]).to(gl.int32)
+    gl.amd.cdna5.buffer_store(
+        acc,
+        partial_ptr,
+        pid_split * split_stride + tile_offsets,
+        mask=mask,
+        cache=".cg",
+    )
+    # Drain every wave's stores, then announce the partial (as the fused reduction).
+    wait_stores()
+    gl.barrier()
+    TILES: gl.constexpr = HEAD_DIM // BLOCK_N
+    head = pid_n // TILES
+    NUM_HEADS: gl.constexpr = NUM_Q_HEADS + 2 * NUM_KV_HEADS
+    counter = pid_m * NUM_HEADS + head
+    old = gl.atomic_add(counter_ptr + counter, 1, sem="relaxed", scope="gpu")
+    if old == TILES * SPLIT_K - 1:
+        gl.store(counter_ptr + counter, 0)
+        H: gl.constexpr = HEAD_DIM // 2
+        nw: gl.constexpr = gl.num_warps()
+        # The Triton prologue's layouts for this token count: a row over
+        # ROW_LANES lanes, so its sum of squares adds in that order.
+        rows_layout: gl.constexpr = gl.BlockedLayout(
+            [1, HEAD_DIM // ROW_LANES], [32 // ROW_LANES, ROW_LANES], [nw, 1], [1, 0]
+        )
+        pairs_layout: gl.constexpr = gl.BlockedLayout(
+            [1, H // ROW_LANES], [32 // ROW_LANES, ROW_LANES], [nw, 1], [1, 0]
+        )
+        off_m = pid_m * BLOCK_M
+        rows_m = off_m + gl.arange(0, BLOCK_M, gl.SliceLayout(1, rows_layout))
+        row_mask = rows_m < ACTUAL_M
+        pair_m = off_m + gl.arange(0, BLOCK_M, gl.SliceLayout(1, pairs_layout))
+        pair_mask = pair_m < ACTUAL_M
+        offs = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, rows_layout))
+        half = gl.arange(0, H, gl.SliceLayout(0, pairs_layout))
+        base = head * HEAD_DIM
+        rows = _head_prologue_rows(
+            partial_ptr,
+            split_stride,
+            partial_row_stride,
+            rows_m,
+            base + offs,
+            row_mask,
+            SPLIT_K,
+            REDUCE_FROM_ZERO,
+        )
+        # The Triton prologue writes rows below both the token and the slot count.
+        write_mask = pair_mask & (pair_m < num_rows)
+        slot = gl.load(slots_ptr + pair_m, mask=write_mask, other=0).to(gl.int64)
+        if head < NUM_Q_HEADS + NUM_KV_HEADS:
+            x1 = _head_prologue_rows(
+                partial_ptr,
+                split_stride,
+                partial_row_stride,
+                pair_m,
+                base + half,
+                pair_mask,
+                SPLIT_K,
+                REDUCE_FROM_ZERO,
+            )
+            x2 = _head_prologue_rows(
+                partial_ptr,
+                split_stride,
+                partial_row_stride,
+                pair_m,
+                base + H + half,
+                pair_mask,
+                SPLIT_K,
+                REDUCE_FROM_ZERO,
+            )
+            position = gl.load(positions_ptr + pair_m, mask=pair_mask, other=0)
+            table = (
+                cos_sin_ptr
+                + position.to(gl.int64)[:, None] * cos_sin_stride
+                + half[None, :]
+            )
+            # FP32 tables; the request check refuses others.
+            cos = gl.load(table, mask=pair_mask[:, None], other=0.0)
+            sin = gl.load(table + H, mask=pair_mask[:, None], other=0.0)
+            inv_rms = gl.rsqrt(gl.sum(rows * rows, axis=1) / HEAD_DIM + EPS)
+            inv_pairs = gl.convert_layout(inv_rms, gl.SliceLayout(1, pairs_layout))
+            if head < NUM_Q_HEADS:
+                w1 = gl.load(q_weight_ptr + half).to(gl.float32)
+                w2 = gl.load(q_weight_ptr + H + half).to(gl.float32)
+            else:
+                w1 = gl.load(k_weight_ptr + half).to(gl.float32)
+                w2 = gl.load(k_weight_ptr + H + half).to(gl.float32)
+            x1 = x1 * inv_pairs[:, None] * w1[None, :]
+            x2 = x2 * inv_pairs[:, None] * w2[None, :]
+            # The association of the Triton prologue and the CUDA embedding.rope kernel.
+            o1 = gl.fma(x1, cos, -x2 * sin)
+            o2 = gl.fma(x2, cos, x1 * sin)
+            if head < NUM_Q_HEADS:
+                q_rows = (
+                    q_out_ptr
+                    + pair_m.to(gl.int64)[:, None] * (NUM_Q_HEADS * HEAD_DIM)
+                    + base
+                )
+                gl.store(
+                    q_rows + half[None, :], o1.to(gl.bfloat16), mask=pair_mask[:, None]
+                )
+                gl.store(
+                    q_rows + H + half[None, :],
+                    o2.to(gl.bfloat16),
+                    mask=pair_mask[:, None],
+                )
+            else:
+                kv_head = head - NUM_Q_HEADS
+                k_rows = (
+                    k_cache_ptr
+                    + (slot // cache_page_size) * cache_stride_p
+                    + (slot % cache_page_size) * cache_stride_s
+                    + kv_head * cache_stride_h
+                )
+                gl.store(
+                    k_rows[:, None] + half[None, :],
+                    o1.to(gl.bfloat16),
+                    mask=write_mask[:, None],
+                )
+                gl.store(
+                    k_rows[:, None] + H + half[None, :],
+                    o2.to(gl.bfloat16),
+                    mask=write_mask[:, None],
+                )
+        else:
+            kv_head = head - NUM_Q_HEADS - NUM_KV_HEADS
+            write_rows = row_mask & (rows_m < num_rows)
+            v_slot = gl.load(slots_ptr + rows_m, mask=write_rows, other=0).to(gl.int64)
+            v_rows = (
+                v_cache_ptr
+                + (v_slot // cache_page_size) * cache_stride_p
+                + (v_slot % cache_page_size) * cache_stride_s
+                + kv_head * cache_stride_h
+            )
+            gl.store(
+                v_rows[:, None] + offs[None, :],
+                rows.to(gl.bfloat16),
+                mask=write_rows[:, None],
+            )
+
+
 @gluon.jit(
     launch_metadata=_wmma_tdm_dense_launch_metadata,
-    do_not_specialize=["ACTUAL_M", "split_stride"],
+    # The KV cache pointers and the write-slot count are not specialized, as
+    # in the Triton GQA prologue: the KV arena is sized after warm-up, and the
+    # slot count follows the batch.
+    do_not_specialize=[
+        "ACTUAL_M",
+        "split_stride",
+        "k_cache_ptr",
+        "v_cache_ptr",
+        "num_rows",
+    ],
 )
 def _wmma_tdm_dense_kernel(
     a_ptr,
@@ -279,6 +514,26 @@ def _wmma_tdm_dense_kernel(
     NUM_XCDS: gl.constexpr,
     SILU_AND_MUL: gl.constexpr = False,
     REDUCE_FROM_ZERO: gl.constexpr = False,
+    q_out_ptr=None,
+    k_cache_ptr=None,
+    v_cache_ptr=None,
+    slots_ptr=None,
+    q_weight_ptr=None,
+    k_weight_ptr=None,
+    cos_sin_ptr=None,
+    positions_ptr=None,
+    num_rows=0,
+    cos_sin_stride=0,
+    cache_stride_p=0,
+    cache_stride_s=0,
+    cache_stride_h=0,
+    cache_page_size=1,
+    HEAD_PROLOGUE: gl.constexpr = False,
+    NUM_Q_HEADS: gl.constexpr = 0,
+    NUM_KV_HEADS: gl.constexpr = 0,
+    HEAD_DIM: gl.constexpr = 0,
+    EPS: gl.constexpr = 0.0,
+    ROW_LANES: gl.constexpr = 32,
 ):
     """CDNA5 dense projection with an optional add3 epilogue.
 
@@ -474,7 +729,7 @@ def _wmma_tdm_dense_kernel(
     mask = tile_m[:, None] < ACTUAL_M
     if not EVEN_N:
         mask = mask & (tile_n[None, :] < N)
-    if SPLIT_K == 1 and not SILU_AND_MUL:
+    if SPLIT_K == 1 and not SILU_AND_MUL and not HEAD_PROLOGUE:
         output_offsets = (tile_m[:, None] * stride_om + tile_n[None, :] * stride_on).to(
             gl.int32
         )
@@ -493,6 +748,48 @@ def _wmma_tdm_dense_kernel(
             )
             result = (result + addend_a + addend_b).to(gl.bfloat16)
         gl.amd.cdna5.buffer_store(result, out_ptr, output_offsets, mask=mask)
+    elif HEAD_PROLOGUE:
+        gl.static_assert(
+            GROUPS == 1 and EVEN_N and HEAD_DIM % BLOCK_N == 0,
+            "HEAD_PROLOGUE needs ungrouped column tiles that tile each head",
+        )
+        _dense_head_prologue(
+            acc,
+            tile_m,
+            tile_n,
+            mask,
+            pid_m,
+            pid_n,
+            pid_split,
+            partial_ptr,
+            split_stride,
+            partial_row_stride,
+            counter_ptr,
+            q_out_ptr,
+            k_cache_ptr,
+            v_cache_ptr,
+            slots_ptr,
+            q_weight_ptr,
+            k_weight_ptr,
+            cos_sin_ptr,
+            positions_ptr,
+            ACTUAL_M,
+            num_rows,
+            cos_sin_stride,
+            cache_stride_p,
+            cache_stride_s,
+            cache_stride_h,
+            cache_page_size,
+            BLOCK_M,
+            BLOCK_N,
+            SPLIT_K,
+            NUM_Q_HEADS,
+            NUM_KV_HEADS,
+            HEAD_DIM,
+            EPS,
+            REDUCE_FROM_ZERO,
+            ROW_LANES,
+        )
     elif SILU_AND_MUL:
         gl.static_assert(
             GROUPS == 1 and EVEN_N,
@@ -1068,6 +1365,8 @@ def _launch_wmma_tdm_dense_tiles(
     fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     silu_and_mul: bool = False,
     reduce_from_zero: bool = False,
+    head_prologue: DenseHeadPrologue | None = None,
+    head_prologue_separate: bool = False,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -1119,7 +1418,7 @@ def _launch_wmma_tdm_dense_tiles(
     )
     partial = (
         _alloc_split_k_partial(split_k, m, groups, n, A.device)
-        if split_k > 1 or silu_and_mul
+        if (split_k > 1 or silu_and_mul or head_prologue is not None)
         else out
     )
     if out is None:
@@ -1142,8 +1441,22 @@ def _launch_wmma_tdm_dense_tiles(
         dense_num_xcds_gfx1250(A.device) if block_m > _DISPATCH_ORDER_MAX_BLOCK_M else 1
     )
     fused_reduce = (
-        split_k > 1 and fp8_out is None and counters is not None and not silu_and_mul
+        split_k > 1
+        and fp8_out is None
+        and counters is not None
+        and not silu_and_mul
+        and head_prologue is None
     )
+    if head_prologue is not None:
+        if counters is None or grouped or head_prologue.head_dim % block_n != 0:
+            raise ValueError(
+                "head_prologue requires ungrouped counters and head_dim % block_n == 0"
+            )
+        _check_dense_counters(counters, head_prologue.num_heads * grid[2], A.device)
+        prologue_args = head_prologue.kernel_args()
+        reduce_from_zero = head_prologue_separate
+    else:
+        prologue_args = {}
     if silu_and_mul:
         if counters is None or grouped or (n // 2) % block_n != 0:
             raise ValueError(
@@ -1165,7 +1478,11 @@ def _launch_wmma_tdm_dense_tiles(
         partial,
         partial.stride(0),
         partial.stride(1),
-        counters if (fused_reduce or silu_and_mul) else None,
+        (
+            counters
+            if (fused_reduce or silu_and_mul or head_prologue is not None)
+            else None
+        ),
         *addend_args,
         *group_strides,
         ACTUAL_M=m,
@@ -1185,6 +1502,7 @@ def _launch_wmma_tdm_dense_tiles(
         NUM_XCDS=num_xcds,
         SILU_AND_MUL=silu_and_mul,
         REDUCE_FROM_ZERO=reduce_from_zero,
+        **prologue_args,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
@@ -1206,7 +1524,9 @@ def _launch_wmma_tdm_dense_tiles(
             num_warps=4,
             num_stages=1,
         )
-    elif split_k > 1 and not fused_reduce and not silu_and_mul:
+    elif (
+        split_k > 1 and not fused_reduce and not silu_and_mul and head_prologue is None
+    ):
         _reduce_dense_partials(partial, out.view(m, groups * n) if grouped else out)
 
 
@@ -2930,6 +3250,179 @@ def gluon_mm_a16w16_silu_and_mul_gfx1250(
         kernel_name="gluon_mm_a16w16_gfx1250",
         out=out,
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class DenseHeadPrologue:
+    """The GQA prologue a qkv projection's epilogue applies to its heads."""
+
+    q_out: torch.Tensor
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    slots: torch.Tensor
+    q_weight: torch.Tensor
+    k_weight: torch.Tensor
+    cos_sin: torch.Tensor
+    positions: torch.Tensor
+    eps: float
+    num_q_heads: int
+    num_kv_heads: int
+    head_dim: int
+    row_lanes: int
+
+    @property
+    def num_heads(self) -> int:
+        return self.num_q_heads + 2 * self.num_kv_heads
+
+    def kernel_args(self) -> dict:
+        k_cache = self.k_cache
+        return {
+            "q_out_ptr": self.q_out,
+            "k_cache_ptr": k_cache,
+            "v_cache_ptr": self.v_cache,
+            "slots_ptr": self.slots,
+            "q_weight_ptr": self.q_weight,
+            "k_weight_ptr": self.k_weight,
+            "cos_sin_ptr": self.cos_sin,
+            "positions_ptr": self.positions,
+            "num_rows": self.slots.numel(),
+            "cos_sin_stride": self.cos_sin.stride(0),
+            "cache_stride_p": k_cache.stride(0),
+            "cache_stride_s": k_cache.stride(1),
+            "cache_stride_h": k_cache.stride(2),
+            "cache_page_size": k_cache.shape[1],
+            "HEAD_PROLOGUE": True,
+            "NUM_Q_HEADS": self.num_q_heads,
+            "NUM_KV_HEADS": self.num_kv_heads,
+            "HEAD_DIM": self.head_dim,
+            "EPS": self.eps,
+            "ROW_LANES": self.row_lanes,
+        }
+
+
+def _mm_a16w16_dense_tiles(
+    m: int, n: int, k: int
+) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int] | None:
+    """The dense tiles :func:`gluon_mm_a16w16_gfx1250` runs ``[M, N, K]`` on, or
+    None for the large-M kernel."""
+    return (
+        _mm_a16w16_wide_tiles(m, n)
+        or _mm_a16w16_decode_tiles(m, n, k)
+        or _mm_a16w16_tiles(m, n, k)
+    )
+
+
+DENSE_HEAD_PROLOGUE_GEMMS = {
+    "gluon_mm_a16w16_gfx1250": True,
+    "gluon_wmma_dense_gemv_gfx1250": False,
+}
+
+
+def _mm_a16w16_head_tiles(
+    m: int, n: int, k: int, head_dim: int, gemm: str
+) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int | None] | None:
+    if gemm == "gluon_mm_a16w16_gfx1250":
+        tiles = _mm_a16w16_dense_tiles(m, n, k)
+    elif gemm == "gluon_wmma_dense_gemv_gfx1250":
+        tiles = (
+            _wmma_dense_tiles(m, n, k, None)
+            if use_gluon_wmma_dense_gfx1250(m, k, n)
+            else None
+        )
+    else:
+        raise ValueError(f"the head prologue repeats no GEMM named {gemm}")
+    if tiles is None or head_dim % tiles[1] or n % head_dim:
+        return None
+    return tiles
+
+
+def supports_gluon_mm_a16w16_gqa_prologue_gfx1250(
+    m: int, n: int, k: int, head_dim: int, plain_mm_kernel: str
+) -> bool:
+    return (
+        plain_mm_kernel in DENSE_HEAD_PROLOGUE_GEMMS
+        and use_gluon_mm_a16w16_gfx1250(m, k, n)
+        and head_dim == 128
+        and _mm_a16w16_head_tiles(m, n, k, head_dim, plain_mm_kernel) is not None
+    )
+
+
+def gluon_mm_a16w16_gqa_prologue_num_counters_gfx1250(m: int, num_heads: int) -> int:
+    return triton.cdiv(m, 16) * num_heads
+
+
+def gluon_mm_a16w16_gqa_prologue_gfx1250(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    counters: torch.Tensor,
+    prologue: DenseHeadPrologue,
+    *,
+    gemm: str,
+) -> torch.Tensor:
+    if A.ndim != 2 or B.ndim != 2:
+        raise ValueError("A and B must be 2D")
+    m, k = A.shape
+    n = B.shape[0]
+    if (
+        A.dtype != torch.bfloat16
+        or B.dtype != torch.bfloat16
+        or not A.is_cuda
+        or B.device != A.device
+        or A.stride(1) != 1
+        or not B.is_contiguous()
+        or B.shape[1] != k
+    ):
+        raise ValueError(
+            "A must be GPU BF16 [M, K] with unit column stride and B contiguous "
+            "GPU BF16 [N, K] colocated with A"
+        )
+    d = prologue.head_dim
+    if prologue.row_lanes not in (16, 32):
+        raise ValueError(f"a head row spans 16 or 32 lanes, not {prologue.row_lanes}")
+    if n != prologue.num_heads * d:
+        raise ValueError(f"B has {n} rows, not {prologue.num_heads} heads of {d}")
+    if not supports_gluon_mm_a16w16_gqa_prologue_gfx1250(m, n, k, d, gemm):
+        raise ValueError(
+            f"gluon_mm_a16w16_gqa_prologue_gfx1250 unsupported shape M={m}, N={n}, K={k}"
+        )
+    q = prologue.q_out
+    if (
+        tuple(q.shape) != (m, prologue.num_q_heads * d)
+        or q.dtype != torch.bfloat16
+        or not q.is_contiguous()
+    ):
+        raise ValueError(
+            f"q_out must be contiguous BF16 ({m}, {prologue.num_q_heads * d})"
+        )
+    for name, cache in (("k_cache", prologue.k_cache), ("v_cache", prologue.v_cache)):
+        if (
+            cache.dtype != torch.bfloat16
+            or cache.ndim != 4
+            or cache.shape[2:] != (prologue.num_kv_heads, d)
+            or cache.stride(-1) != 1
+            or cache.stride() != prologue.k_cache.stride()
+        ):
+            raise ValueError(
+                f"{name} must be BF16 [pages, page_size, {prologue.num_kv_heads}, {d}]"
+            )
+    block_m, block_n, block_k, num_buffers, warp_bases, split_k = _mm_a16w16_head_tiles(
+        m, n, k, d, gemm
+    )
+    _launch_wmma_tdm_dense_tiles(
+        A,
+        B,
+        None,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        num_buffers=num_buffers,
+        warp_bases=warp_bases,
+        counters=counters,
+        split_k=split_k,
+        head_prologue=prologue,
+        head_prologue_separate=DENSE_HEAD_PROLOGUE_GEMMS[gemm],
+    )
+    return q
 
 
 def _mm_a16w16_fp8_tiles(

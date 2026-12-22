@@ -25,7 +25,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.attention.prologue import ProjectedQKV
 from tokenspeed_kernel.ops.embedding import apply_k_rope as _apply_k_rope
+from tokenspeed_kernel.ops.gemm import try_mm_into_columns
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
@@ -204,13 +206,31 @@ class DFlashAttention(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        attn_output = self.attn(q, k, v, positions, ctx)
+        attn_output = self.attn.forward_projected(
+            self.qkv_projection(hidden_states), positions, ctx
+        )
         if len(attn_output.size()) == 3:
             attn_output = attn_output.reshape(attn_output.shape[0], -1)
         output, _ = self.o_proj(attn_output)
         return output
+
+    def qkv_projection(self, hidden_states: torch.Tensor) -> ProjectedQKV:
+        """This layer's packed QKV projection of ``hidden_states``; plain when
+        an unquantized ``qkv_proj`` runs ``mm`` itself and returns its rows."""
+        qkv_proj = self.qkv_proj
+        method = qkv_proj.quant_method
+        bias = None if qkv_proj.skip_bias_add else qkv_proj.bias
+        plain_mm = (
+            isinstance(method, UnquantizedLinearMethod)
+            and not (qkv_proj.gather_output and qkv_proj.tp_size > 1)
+            and method.runs_plain_mm(qkv_proj, hidden_states, bias)
+        )
+        return ProjectedQKV(
+            hidden=hidden_states,
+            weight=qkv_proj.weight,
+            project=lambda x: qkv_proj(x)[0],
+            plain_mm=plain_mm,
+        )
 
     def kv_proj_only(
         self, hidden_states: torch.Tensor
@@ -584,19 +604,27 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         Returns:
             The ``[num_tokens, hidden]`` context rows.
         """
-        columns = self.fc(target_hidden)[0]
-        rows = columns.shape[0]
+        rows = target_hidden.shape[0]
         workspace = self._fc_gather_workspace
         # Every rank holds the same rows, so skipping an empty gather, and the
         # choice of gather, are uniform across the group.
-        if (
-            workspace is not None
-            and 0 < rows <= workspace.shape[0]
-            and columns.dtype == workspace.dtype
-        ):
-            width = columns.shape[1]
+        if workspace is not None and 0 < rows <= workspace.shape[0]:
+            width = self.fc.output_size_per_partition
             rank = self.fc.tp_rank
-            workspace[:rows, rank * width : (rank + 1) * width].copy_(columns)
+            local = workspace[:rows, rank * width : (rank + 1) * width]
+            method = self.fc.quant_method
+            if not (
+                isinstance(method, UnquantizedLinearMethod)
+                and target_hidden.dtype == local.dtype
+                and method.runs_plain_mm(self.fc, target_hidden, self.fc.bias)
+                and try_mm_into_columns(target_hidden, self.fc.weight, local)
+            ):
+                columns = self.fc(target_hidden)[0]
+                if columns.dtype != local.dtype:
+                    return self.hidden_norm(
+                        all_gather(columns, self.fc.tp_group, dim=-1)
+                    )
+                local.copy_(columns)
             if _takes_fused_norm(self.fused_reduce_norm, rows, self.hidden_norm):
                 from tokenspeed_kernel.ops.communication.iris import (
                     iris_lamport_rmsnorm,
@@ -609,7 +637,10 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
                     self.hidden_norm.variance_epsilon,
                 )
             columns = all_reduce_out_of_place(workspace[:rows], self.fc.tp_group)
-        elif self.fc.tp_size > 1 and rows > 0:
+            return self.hidden_norm(columns)
+
+        columns = self.fc(target_hidden)[0]
+        if self.fc.tp_size > 1 and rows > 0:
             columns = all_gather(columns, self.fc.tp_group, dim=-1)
         return self.hidden_norm(columns)
 
@@ -688,14 +719,12 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             if not ctx.forward_mode.is_idle():
                 raise ValueError("DFlashDraftModel requires input_embeds.")
             hidden_states = self.fc.weight.new_empty((0, int(self.config.hidden_size)))
-            residual = None
+            input_embeds_reduced = True
         else:
             hidden_states = input_embeds
-            residual = (
-                None if input_embeds_reduced else self._zeroed_residual(input_embeds)
-            )
-
-        hidden_states = self.run_decoder(positions, hidden_states, residual, ctx)
+        hidden_states = self.run_decoder(
+            positions, hidden_states, ctx, input_embeds_reduced=input_embeds_reduced
+        )
 
         return LogitsProcessorOutput(
             next_token_logits=None, hidden_states=hidden_states
@@ -705,10 +734,14 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
         ctx: ForwardContext,
+        *,
+        input_embeds_reduced: bool,
     ) -> torch.Tensor:
         """Run the decoder layers, then the final norm; returns its output."""
+        residual = (
+            None if input_embeds_reduced else self._zeroed_residual(hidden_states)
+        )
         for layer in self.layers:
             hidden_states, residual = layer(
                 positions=positions,
