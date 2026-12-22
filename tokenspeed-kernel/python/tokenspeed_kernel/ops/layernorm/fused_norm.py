@@ -54,6 +54,25 @@ def weightless_qk_rmsnorm(
     return kernel(q, k, head_dim, eps, q_scale, enable_pdl)
 
 
+def embedding_weightless_rmsnorm(
+    input_ids: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    vocab_start: int,
+    vocab_end: int,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Gather rows from ``weight`` (zeroing ids outside ``[vocab_start, vocab_end)``)
+    and apply weightless RMSNorm in one launch."""
+    kernel = select_kernel(
+        "layernorm",
+        "embedding_weightless_rmsnorm",
+        dense_format_signature(("weight",), (weight.dtype,)),
+    )
+    return kernel(input_ids, weight, vocab_start, vocab_end, eps, out_dtype)
+
+
 def weightless_rmsnorm(
     x: torch.Tensor, eps: float, out_dtype: torch.dtype
 ) -> torch.Tensor:

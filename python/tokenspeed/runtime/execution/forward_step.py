@@ -717,6 +717,12 @@ class ForwardStepRunner:
             self.draft_overlap.release()
         self.graphs.clear()
         self.output_buffers.clear()
+        from tokenspeed.runtime.layers.attention.backends.paged.router import (
+            CacheGroupRouter,
+        )
+
+        if isinstance(self.draft_attn_backend, CacheGroupRouter):
+            self.draft_attn_backend.invalidate_draft_table_cache(clear_graphs=True)
         self._metadata_snapshots.clear()
         self._reported_query_graphs.clear()
         # The tables name no arena; only the graphs and their pool go.
@@ -1068,8 +1074,25 @@ class ForwardStepRunner:
                 if self.draft_overlap is not None
                 else nullcontext()
             )
-            with overlap_capture, capture_session(graph), graph_capture:
-                out = run_once()
+            from tokenspeed.runtime.layers.attention.backends.paged.router import (
+                CacheGroupRouter,
+            )
+
+            cap_draft_router = (
+                self.draft_attn_backend
+                if isinstance(self.draft_attn_backend, CacheGroupRouter)
+                else None
+            )
+            if cap_draft_router is not None:
+                cap_draft_router.set_capturing_graph_key((variant, bs))
+            try:
+                with overlap_capture, capture_session(graph), graph_capture:
+                    out = run_once()
+                if cap_draft_router is not None:
+                    cap_draft_router.commit_captured_graph_key()
+            finally:
+                if cap_draft_router is not None:
+                    cap_draft_router.set_capturing_graph_key(None)
             # The drafter's own graphs at this batch share the pool and the measure.
             if self.drafter is not None and variant == CUDA_GRAPH_VARIANT_DEFAULT:
                 self.drafter.capture_round_graphs(
@@ -1277,6 +1300,7 @@ class ForwardStepRunner:
         use_graph: bool,
         settle: Callable[[], None],
         block_tables: dict | None = None,
+        draft_table_key: tuple | None = None,
         **cache_kwargs,
     ):
         """The single decode metadata path — graph replay AND eager decode.
@@ -1304,23 +1328,59 @@ class ForwardStepRunner:
         # A pending draft round drafts over the draft backend's metadata.
         settle()
         if self.draft_attn_backend is not None:
-            # Seed the drafter-owned buffer for the round: the DFLASH drafter
-            # reads it directly, and the refresh below snapshots it into the
-            # backend's own seq_lens buffer. Drafters republish their in-loop
-            # edits each step through the same refresh (block drafters) or
-            # advance_draft_forward_metadata.
-            draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
-            draft_seq_lens.copy_(seq_lens[:padded_bs])
-            self.draft_attn_backend.refresh_decode_metadata(
-                padded_bs,
-                actual_bs,
-                req_pool_indices,
-                draft_seq_lens,
-                forward_mode=ForwardMode.DECODE,
-                block_tables=block_tables,
-                for_graph_replay=use_graph,
-                num_tokens=padded_bs * self.max_tokens_per_req,
+            from tokenspeed.runtime.layers.attention.backends.paged.router import (
+                CacheGroupRouter,
             )
+
+            # Resolve the default full-width graph key without reading
+            # self._decode_query_tokens (which still holds the prior step's
+            # layout until prepare_decode_graph_token_layout runs below).
+            single_full_width = (
+                self.drafter is not None
+                and len(self.drafter.decode_graph_query_capacities(padded_bs)) == 1
+            )
+            graph_key = (
+                (self._cuda_graph_replay_variant(), padded_bs)
+                if use_graph and single_full_width
+                else None
+            )
+            full_draft_key = (
+                (padded_bs, draft_table_key) if draft_table_key is not None else None
+            )
+            draft_router = (
+                self.draft_attn_backend
+                if isinstance(self.draft_attn_backend, CacheGroupRouter)
+                else None
+            )
+            fused_prep_in_graph = (
+                use_graph
+                and draft_router is not None
+                and draft_router.has_fused_prep_in_captured_graph(graph_key)
+            )
+            draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
+            if not fused_prep_in_graph:
+                # Without fused draft preparation in-graph, seed the drafter-owned seq_lens buffer.
+                draft_seq_lens.copy_(seq_lens[:padded_bs])
+            if draft_router is None or not draft_router.can_skip_draft_decode_refresh(
+                full_draft_key,
+                graph_key=graph_key,
+                use_graph=use_graph,
+            ):
+                self.draft_attn_backend.refresh_decode_metadata(
+                    padded_bs,
+                    actual_bs,
+                    req_pool_indices,
+                    draft_seq_lens,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables=block_tables,
+                    for_graph_replay=use_graph,
+                    num_tokens=padded_bs * self.max_tokens_per_req,
+                    **(
+                        {"draft_table_key": full_draft_key}
+                        if draft_router is not None
+                        else {}
+                    ),
+                )
             # Block drafters re-run the same refresh inside their step loop;
             # hand them this round's tables (dies with the drafter-side
             # refresh once the router owns the draft write locations).
@@ -1453,6 +1513,7 @@ class ForwardStepRunner:
         extend_state_checkpoint_lens_cpu: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         block_tables: dict | None = None,
+        draft_table_key: tuple | None = None,
     ):
         """
         Unified forward entry point.
@@ -1546,6 +1607,7 @@ class ForwardStepRunner:
                 use_graph=use_graph,
                 settle=settle,
                 block_tables=block_tables,
+                draft_table_key=draft_table_key,
             )
         else:
             settle()

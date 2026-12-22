@@ -567,11 +567,8 @@ def test_fused_verify_selection_cpu():
     assert not ex._can_use_fused_verify_stop(out,ctx,cand)
 
 
-def test_fused_draft_prep_requires_capture_and_native_block():
+def _make_draft_router():
     from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
-    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
-    from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
-    from tokenspeed.runtime.execution.drafter.inkling2 import Inkling2DSpark
     from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
     from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
@@ -587,6 +584,15 @@ def test_fused_draft_prep_requires_capture_and_native_block():
     group=CacheGroupSpec("kv","full_history",128,1,replayable=False)
     router.set_cache_pool(make_mha_pool_for_groups((group,),device="cpu"))
     router.init_cuda_graph_state(1)
+    return router, leaf
+
+
+def test_fused_draft_prep_requires_capture_and_native_block():
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+    from tokenspeed.runtime.execution.drafter.inkling2 import Inkling2DSpark
+
+    router, leaf = _make_draft_router()
     for cls in (DFlash2,Inkling2DSpark):
         # Only the draft's router is used. No device model is loaded.
         drafter=cls.__new__(cls)
@@ -601,3 +607,75 @@ def test_fused_draft_prep_requires_capture_and_native_block():
             lengths[:expansion].fill_(123)
             assert (leaf.decode_seq_lens_buffer[:expansion]==123).all()
             assert stacks is router.stacks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_gather_clamped_no_triton_recompile_gpu():
+    assert_no_triton_compile = _kernel_test_utils().assert_no_triton_compile
+    from tokenspeed_kernel.ops.metadata import gather_clamped_decode_inputs
+    from tokenspeed_kernel.ops.metadata.dflash_prep import (
+        _gather_clamped_decode_inputs_kernel,
+    )
+
+    fmap1 = torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    slots1 = torch.tensor([1], dtype=torch.int64, device="cuda")
+    out1 = torch.empty(8, dtype=torch.int32, device="cuda")
+    gather_clamped_decode_inputs(fmap1, slots1, out1, 200, 120)
+
+    with assert_no_triton_compile(_gather_clamped_decode_inputs_kernel):
+        for bs in (2, 8, 16):
+            fmap = torch.zeros((bs + 4, 8), dtype=torch.int32, device="cuda")
+            slots = torch.arange(1, bs + 1, dtype=torch.int64, device="cuda")
+            out = torch.empty(bs * 8, dtype=torch.int32, device="cuda")
+            gather_clamped_decode_inputs(fmap, slots, out, 200, 120)
+
+
+def test_inkling2_draft_native_override_decode_path_cpu(monkeypatch):
+    """Real Inkling2DSpark._draft_native only accepts (current_tokens, prepared);
+    calling DFlash.run with commit_indices=None must not pass commit_indices."""
+    from types import SimpleNamespace
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+    from tokenspeed.runtime.execution.drafter import dflash as dflash_mod
+    from tokenspeed.runtime.execution.drafter.inkling2 import Inkling2DSpark
+
+    expected = torch.tensor([[17]], dtype=torch.int32)
+
+    def _fake_parent_draft_native(self, current_tokens, prepared=False):
+        return expected if prepared else torch.zeros_like(expected)
+
+    monkeypatch.setattr(dflash_mod.DFlash, "_draft_native", _fake_parent_draft_native)
+    monkeypatch.setattr(dflash_mod, "dflash_prepare_decode", lambda **kw: None)
+    monkeypatch.setattr(dflash_mod, "is_current_stream_capturing", lambda dev: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(wait_event=lambda e: None))
+
+    inst = object.__new__(Inkling2DSpark)
+    inst.target_model = object()
+    inst.draft_sampler = None
+    inst._context_written = True
+    inst._context_join_event = None
+    inst._anchor_vocab_limit = None
+    inst.spec_num_tokens = 8
+    inst.draft_query_width = 8
+    inst.block_ids_buf = torch.zeros((2, 8), dtype=torch.int32)
+    inst.block_positions_buf = torch.zeros((2, 8), dtype=torch.int64)
+    inst.draft_seq_lens_buf = torch.zeros((2,), dtype=torch.int32)
+    inst.draft_block_end_lens_buf = torch.zeros((2,), dtype=torch.int32)
+    inst.anchor_token_ids_buf = torch.zeros((2,), dtype=torch.int64)
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    inst.input_buffers = InputBuffers(max_bs=2, max_num_tokens=16, state_write_padding_pool_index=3, device="cpu", reads_state_checkpoints=False)
+    inst.runtime_states = RuntimeStates(3, 256, 256, 8, device="cpu")
+    inst.attn_backend, _ = _make_draft_router()
+    base_ctx = ForwardContext(attn_backend=inst.attn_backend,token_to_kv_pool=None,bs=1,num_extends=0,
+        input_num_tokens=8,forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0,0,1,8))
+    out = inst.run(
+        base_ctx=base_ctx,
+        logits_output=None,
+        output_tokens=torch.zeros((8,), dtype=torch.int32),
+        accept_lengths=torch.ones((1,), dtype=torch.int32),
+    )
+    assert torch.equal(out, expected)

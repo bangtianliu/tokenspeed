@@ -351,6 +351,7 @@ def _handle(trace, **kwargs):
             execution_stream="execution-stream",
             # Named in the submissions; the handle's own waits on it land in
             # the trace.
+            draft_attn_backend=None,
             default_stream=SimpleNamespace(
                 wait_stream=lambda stream: trace.append(("default waits", stream))
             ),
@@ -1368,6 +1369,7 @@ class _LandingFenceDevice:
 
     def __init__(self):
         self.device = "cpu"
+        self.draft_attn_backend = None
         self.device_module = _LandingFenceDeviceModule()
         self.default_stream = _OrderedDeviceStream()
         self.execution_stream = _OrderedDeviceStream()
@@ -1955,6 +1957,7 @@ class _SleepDeviceModule:
 
 
 class _SleepExecutor:
+    draft_attn_backend = None
     """Only what the release/wake operations read off the executor."""
 
     def __init__(self, trace) -> None:

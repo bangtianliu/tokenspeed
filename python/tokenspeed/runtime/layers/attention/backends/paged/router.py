@@ -174,6 +174,13 @@ class CacheGroupRouter(AttentionBackend):
         self._query_sharded = bool(query_sharded)
         # Draft-tree verify: compaction's K/V address table, rebuilt on every pool bind.
         self._tree_verify_armed = False
+        # Last host-bytes key written into self.stacks for a live decode
+        # step, and graph capacities where fused draft preparation executed during capture. Cleared
+        # by every writer of self.stacks.
+        self._last_draft_table_key: tuple | None = None
+        self._fused_prep_in_captured_graphs: set[tuple] = set()
+        self._capturing_graph_key: tuple | None = None
+        self._pending_fused_prep_capture: bool = False
         self._tree_window_rows: dict[str, tuple[torch.Tensor, int]] = {}
         self._init_pool_binding()
         self._forget_bound_pool_state()
@@ -216,6 +223,7 @@ class CacheGroupRouter(AttentionBackend):
 
     def _forget_bound_pool_state(self) -> None:
         """The table stacks and write locations built for a bound pool; init rebuilds them."""
+        self.invalidate_draft_table_cache(clear_graphs=True)
         self._offload_adapter = None
         self._stacks: GroupTableStacks | None = None
         self._decode_views: dict[tuple[int, int], RouterDecodeWriteLocations] = {}
@@ -226,6 +234,49 @@ class CacheGroupRouter(AttentionBackend):
         self._decode_request_offset = 0
         # Groups whose pages are dealt over KVP owners (configure_runtime).
         self._page_sharded_groups: frozenset[str] = frozenset()
+
+    def invalidate_draft_table_cache(self, *, clear_graphs: bool) -> None:
+        """Clear the remembered draft table key (called by every writer of self.stacks)."""
+        self._last_draft_table_key = None
+        if clear_graphs:
+            self._fused_prep_in_captured_graphs.clear()
+            self._capturing_graph_key = None
+            self._pending_fused_prep_capture = False
+
+    def set_capturing_graph_key(self, graph_key: tuple | None) -> None:
+        """Bind the exact graph identity (variant, padded_bs) during capture.
+        Discard previous eligibility until this capture succeeds."""
+        if graph_key is not None:
+            self._fused_prep_in_captured_graphs.discard(graph_key)
+        self._capturing_graph_key = graph_key
+        self._pending_fused_prep_capture = False
+
+    def commit_captured_graph_key(self) -> None:
+        """Commit fused draft preparation eligibility only after graph capture completes without error."""
+        if self._pending_fused_prep_capture and self._capturing_graph_key is not None:
+            self._fused_prep_in_captured_graphs.add(self._capturing_graph_key)
+        self._pending_fused_prep_capture = False
+
+    def has_fused_prep_in_captured_graph(self, graph_key: tuple | None) -> bool:
+        return graph_key is not None and graph_key in self._fused_prep_in_captured_graphs
+
+    def can_skip_draft_decode_refresh(
+        self,
+        draft_table_key: tuple | None,
+        *,
+        graph_key: tuple | None,
+        use_graph: bool,
+    ) -> bool:
+        """Skip draft refresh_decode_metadata only when
+        fused draft preparation is recorded in this exact captured graph (variant, padded_bs) and
+        the exact host table bytes, slots, bs, and padded_bs match what is
+        already in self.stacks."""
+        return (
+            use_graph
+            and self.has_fused_prep_in_captured_graph(graph_key)
+            and draft_table_key is not None
+            and self._last_draft_table_key == draft_table_key
+        )
 
     def _check_routable(
         self, geometry: CacheGroupGeometry, group_ids: tuple[str, ...]
@@ -405,6 +456,7 @@ class CacheGroupRouter(AttentionBackend):
         unconditionally at wrapper construction so eager decode refreshes the
         same buffers a graph would.
         """
+        self.invalidate_draft_table_cache(clear_graphs=True)
         self._stacks = GroupTableStacks(
             self._table_specs(),
             max_bs=max_bs,
@@ -755,6 +807,7 @@ class CacheGroupRouter(AttentionBackend):
             if num_extends and not forward_mode.is_idle()
             else None
         )
+        self.invalidate_draft_table_cache(clear_graphs=False)
         live_bs = 0 if forward_mode.is_idle() else bs
         self._check_live_delivery(live_bs, block_tables)
         self.stacks.fill(bs, live_bs, block_tables)
@@ -809,10 +862,12 @@ class CacheGroupRouter(AttentionBackend):
         block_tables: Mapping[str, torch.Tensor],
         num_extends: int = 0,
         for_graph_replay: bool = False,
+        draft_table_key: tuple | None = None,
         **kwargs,
     ) -> None:
         """The single decode path: fill the stacks from this step's tables,
         derive the decode write window, refresh every leaf in place."""
+        self.invalidate_draft_table_cache(clear_graphs=False)
         if num_extends == 0:
             self._prefill_request_layout = None
         del kwargs
@@ -841,6 +896,8 @@ class CacheGroupRouter(AttentionBackend):
             else:
                 leaf.publish_decode_metadata(bs, seq_lens, num_extends=num_extends)
             leaf.set_request_slots(req_pool_indices[:bs])
+        if actual_bs > 0 and num_extends == 0 and draft_table_key is not None:
+            self._last_draft_table_key = draft_table_key
 
     def _fill_decode_stacks(
         self,
@@ -890,6 +947,7 @@ class CacheGroupRouter(AttentionBackend):
                 f"{type(self).__name__} CUDA graphs record decode only, got {forward_mode}"
             )
         self._prefill_request_layout = None
+        self.invalidate_draft_table_cache(clear_graphs=False)
         # The idle arm of the refresh replay runs, so capture compiles the
         # kernel replay launches.
         self._fill_decode_stacks(bs, 0, block_tables, seq_lens)
@@ -1099,6 +1157,14 @@ class CacheGroupRouter(AttentionBackend):
 
     def record_published_draft_step_locations(self, bs: int, num_tokens: int) -> None:
         """Update router-side location views after fused draft preparation writes decode_locs."""
+        from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
+
+        if (
+            self._capturing_graph_key is not None
+            and self._stacks is not None
+            and is_current_stream_capturing(self._stacks.tables.device)
+        ):
+            self._pending_fused_prep_capture = True
         self._decode_request_offset = 0
         self._publish_decode_locations(bs, num_tokens)
 

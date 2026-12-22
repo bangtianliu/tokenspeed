@@ -92,6 +92,12 @@ seq_lens, *, forward_mode, block_tables, num_extends, for_graph_replay,
 * **eager decode** = refresh (`for_graph_replay=False`) + the same forward
   Python the graph recorded.
 
+A draft graph that prepares lengths and write locations itself can reuse
+the last draft tables when the graph variant and padded capacity were
+captured with that preparation and all slot and table bytes still match.
+A writer invalidates the key before overwriting the stacks. Recapture
+must succeed before the new graph can qualify for reuse.
+
 `init_forward_metadata` serves extend/mixed (and idle warmup) ONLY; a pure
 DECODE call raises. There is deliberately no fresh-allocation decode arm
 anywhere. `init_forward_metadata_replay_cuda_graph` no longer exists.

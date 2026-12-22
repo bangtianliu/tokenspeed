@@ -46,7 +46,14 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
 __all__ = ["dflash2_sample_path"]
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "tokens_row_stride",
+        "offset_scale",
+        "max_token_id",
+        "future_map_row_stride",
+    ]
+)
 def _dflash2_sample_path_kernel(
     candidate_ids_ptr,
     scores_ptr,
@@ -63,15 +70,20 @@ def _dflash2_sample_path_kernel(
     q_ids_ptr,
     pos_ptr,
     slot_ptr,
+    commit_pool_indices_ptr,
+    future_input_map_ptr,
+    spec_candidates_ready_ptr,
     tokens_row_stride,
     offset_scale,
     max_token_id,
+    future_map_row_stride,
     NUM_STEPS: tl.constexpr,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
     TOP_K_OFF: tl.constexpr,
     TOP_P_ONE: tl.constexpr,
     DRAFT_SALT: tl.constexpr,
+    COMMIT_FUTURE: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     pool_idx = tl.load(req_pool_indices_ptr + req).to(tl.int64)
@@ -95,9 +107,14 @@ def _dflash2_sample_path_kernel(
     sampled = sampled & ~((top_k == TOP_K_OFF) & (top_p < TOP_P_ONE))
     proposal = sampled
 
-    tokens_base = req * tokens_row_stride
+    tokens_base = req * tokens_row_stride.to(tl.int64)
     anchor = tl.load(anchor_ptr + req).to(tl.int32)
-    tl.store(tokens_ptr + tokens_base, tl.minimum(tl.maximum(anchor, 0), max_token_id))
+    clamped_anchor = tl.minimum(tl.maximum(anchor, 0), max_token_id)
+    tl.store(tokens_ptr + tokens_base, clamped_anchor)
+    if COMMIT_FUTURE:
+        commit_slot = tl.load(commit_pool_indices_ptr + req).to(tl.int64)
+        commit_base = commit_slot * future_map_row_stride.to(tl.int64)
+        tl.store(future_input_map_ptr + commit_base, clamped_anchor)
 
     lanes = tl.arange(0, K_PAD)
     lane_ok = lanes < TOP_K
@@ -150,11 +167,14 @@ def _dflash2_sample_path_kernel(
         tl.store(q_ids_ptr + table_base + lanes, ids, mask=lane_ok)
         tl.store(pos_ptr + table_row * (NUM_STEPS + 1) + step + 1, lane.to(tl.int32))
         token = tl.load(candidate_ids_ptr + step_base + lane).to(tl.int32)
-        tl.store(
-            tokens_ptr + tokens_base + step + 1,
-            tl.minimum(tl.maximum(token, 0), max_token_id),
-        )
+        clamped_tok = tl.minimum(tl.maximum(token, 0), max_token_id)
+        tl.store(tokens_ptr + tokens_base + step + 1, clamped_tok)
+        if COMMIT_FUTURE:
+            tl.store(future_input_map_ptr + commit_base + step + 1, clamped_tok)
         previous = lane
+
+    if COMMIT_FUTURE:
+        tl.store(spec_candidates_ready_ptr + commit_slot, 1)
 
     # The anchor (node 0) has no q and no lane. Node l + 1 reads q row l when
     # the request proposes; otherwise every node is -1 (the target-only rule).
@@ -183,6 +203,10 @@ def dflash2_sample_path(
     q_ids: torch.Tensor,
     pos: torch.Tensor,
     slot: torch.Tensor,
+    *,
+    commit_pool_indices: torch.Tensor | None = None,
+    future_input_map: torch.Tensor | None = None,
+    spec_candidates_ready: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Walk the lattice, sampling each step's lane or taking the best one.
 
@@ -309,8 +333,46 @@ def dflash2_sample_path(
         pos,
         slot,
     )
-    if not all(tensor.device.type == "cuda" for tensor in tensors):
+    commit_args = (commit_pool_indices, future_input_map, spec_candidates_ready)
+    if any(x is not None for x in commit_args) and not all(
+        x is not None for x in commit_args
+    ):
+        raise ValueError(
+            "commit_pool_indices, future_input_map, and spec_candidates_ready "
+            "must all be provided together"
+        )
+    commit_future = commit_pool_indices is not None
+    if not all(tensor.is_cuda for tensor in tensors):
         raise ValueError("dflash2_sample_path requires CUDA tensors")
+    if commit_future:
+        assert future_input_map is not None and spec_candidates_ready is not None
+        if (
+            commit_pool_indices.shape != (batch_size,)
+            or commit_pool_indices.dtype != torch.int64
+            or not commit_pool_indices.is_contiguous()
+        ):
+            raise ValueError("commit_pool_indices must be contiguous [bs] int64")
+        if future_input_map.dtype != torch.int32 or future_input_map.stride(1) != 1:
+            raise ValueError("future_input_map must be int32 with unit last stride")
+        if future_input_map.shape[1] < num_steps + 1:
+            raise ValueError("future_input_map width is smaller than num_steps + 1")
+        if (
+            spec_candidates_ready.dtype != torch.bool
+            or not spec_candidates_ready.is_contiguous()
+            or spec_candidates_ready.shape != (future_input_map.shape[0],)
+        ):
+            raise ValueError(
+                "spec_candidates_ready must be contiguous bool matching future_input_map rows"
+            )
+        if not (
+            commit_pool_indices.is_cuda
+            and future_input_map.is_cuda
+            and spec_candidates_ready.is_cuda
+            and commit_pool_indices.device == tokens.device
+            and future_input_map.device == tokens.device
+            and spec_candidates_ready.device == tokens.device
+        ):
+            raise ValueError("commit tensors must reside on the same CUDA device")
     if batch_size == 0 or num_steps == 0:
         return tokens
 
@@ -330,15 +392,20 @@ def dflash2_sample_path(
         q_ids,
         pos,
         slot,
+        commit_pool_indices if commit_future else table_rows,
+        future_input_map if commit_future else tokens,
+        spec_candidates_ready if commit_future else tokens,
         tokens.stride(0),
         offset_scale,
         vocab_size - 1,
+        future_input_map.stride(0) if commit_future else tokens.stride(0),
         NUM_STEPS=num_steps,
         TOP_K=top_k,
         K_PAD=triton.next_power_of_2(top_k),
         TOP_K_OFF=TOP_K_DISABLED,
         TOP_P_ONE=1.0 - TOP_P_ONE_EPS,
         DRAFT_SALT=DRAFT_SAMPLE_OFFSET_SALT,
+        COMMIT_FUTURE=commit_future,
     )
     return tokens
 

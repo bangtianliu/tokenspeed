@@ -33,6 +33,7 @@ import tokenspeed_kernel.ops.layernorm.qk_rmsnorm_ssmax  # noqa: F401
 import torch
 from tokenspeed_kernel.ops.layernorm.fused_norm import (
     affine_rmsnorm,
+    embedding_weightless_rmsnorm,
     weightless_qk_rmsnorm,
     weightless_rmsnorm,
     weightless_rmsnorm_gated_sigmoid,

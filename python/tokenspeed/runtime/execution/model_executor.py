@@ -2423,28 +2423,47 @@ class ModelExecutor:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
-            next_round_input_ids = self.drafter.run(
-                base_ctx=ctx,
-                logits_output=logits_output,
-                output_tokens=output_tokens,
-                accept_lengths=draft_accept_lengths,
+            from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+
+            # Pass the execution slots to the draft walk so it can publish
+            # next-round inputs and readiness together.
+            fused_commit = (
+                ctx.num_extends == 0
+                and self.tree_spec is None
+                and type(self.drafter) is DFlash2
+                and ctx.output_layout.decode_request_slice == slice(0, ctx.bs)
             )
-            # _update_runtime_state skips future_input_map when drafter is
-            # active — drafter writes the next-round inputs directly, and the
-            # row's candidate columns are real from here on.
-            for requests in (
-                ctx.output_layout.prefill_slice,
-                ctx.output_layout.decode_request_slice,
-            ):
-                if requests.start == requests.stop:
-                    continue
-                self.runtime_states.commit_drafted_candidates(
-                    indices[requests], next_round_input_ids[requests]
+            if fused_commit:
+                next_round_input_ids = self.drafter.run(
+                    base_ctx=ctx,
+                    logits_output=logits_output,
+                    output_tokens=output_tokens,
+                    accept_lengths=draft_accept_lengths,
+                    commit_indices=indices,
                 )
-                if self.tree_spec is not None:
-                    self.runtime_states.future_parent_map[indices[requests]] = (
-                        self.tree_spec.draft_parent_buf[requests]
+            else:
+                next_round_input_ids = self.drafter.run(
+                    base_ctx=ctx,
+                    logits_output=logits_output,
+                    output_tokens=output_tokens,
+                    accept_lengths=draft_accept_lengths,
+                )
+                # _update_runtime_state skips future_input_map when drafter is
+                # active — drafter writes the next-round inputs directly, and the
+                # row's candidate columns are real from here on.
+                for requests in (
+                    ctx.output_layout.prefill_slice,
+                    ctx.output_layout.decode_request_slice,
+                ):
+                    if requests.start == requests.stop:
+                        continue
+                    self.runtime_states.commit_drafted_candidates(
+                        indices[requests], next_round_input_ids[requests]
                     )
+                    if self.tree_spec is not None:
+                        self.runtime_states.future_parent_map[indices[requests]] = (
+                            self.tree_spec.draft_parent_buf[requests]
+                        )
             self._record_draft_final_cache_step(ctx.num_extends)
 
         if self.capturable_grammar is not None:
@@ -2937,6 +2956,53 @@ class ModelExecutor:
         if self.drafter is not None:
             self.drafter.complete_round()
 
+    def _build_draft_table_key(self, forward_op, bs: int) -> tuple | None:
+        """Build an immutable host-bytes snapshot key for draft_attn_backend's
+        cache groups (own bytes copies, never aliasing reused staging buffers)."""
+        from tokenspeed.runtime.layers.attention.backends.paged.router import (
+            CacheGroupRouter,
+        )
+
+        if (
+            bs <= 0
+            or forward_op.num_extends() != 0
+            or not isinstance(self.draft_attn_backend, CacheGroupRouter)
+            or self.draft_attn_backend._stacks is None
+        ):
+            return None
+        group_ids = self.draft_attn_backend.stacks.group_ids
+        # State groups are mutated in-place on device by masked_state_tables for
+        # stopped requests, so equal host bytes do not imply equal device tables.
+        state_group_ids = {
+            str(spec.group_id)
+            for spec in self._cache_runtime_contract.group_specs
+            if spec.attn_kind == "state"
+        }
+        if any(gid in state_group_ids for gid in group_ids):
+            return None
+        windows = {
+            str(k): v for k, v in forward_op.block_table_windows().items()
+        }
+        spans = {str(k): v for k, v in forward_op.block_table_spans().items()}
+        group_bytes = []
+        for gid in group_ids:
+            if gid not in windows or gid not in spans:
+                return None
+            arr, cols = windows[gid]
+            sp = spans[gid]
+            group_bytes.append(
+                (
+                    gid,
+                    int(cols),
+                    tuple(arr.shape),
+                    arr.tobytes(),
+                    tuple(sp.shape),
+                    sp.tobytes(),
+                )
+            )
+        slots = tuple(int(x) for x in forward_op.request_pool_indices[:bs])
+        return (bs, slots, tuple(group_bytes))
+
     @nvtx_range("reset_valid_cache_length", color="orange")
     def _reset_valid_cache_length(self, forward_op) -> None:
         """Rewind the prefill rows' valid cache lengths before a forward.
@@ -2997,6 +3063,12 @@ class ModelExecutor:
                 device="cpu",
                 pin_memory=True,
             ).to(self.device, non_blocking=True)
+            from tokenspeed.runtime.layers.attention.backends.paged.router import (
+                CacheGroupRouter,
+            )
+
+            if isinstance(self.draft_attn_backend, CacheGroupRouter):
+                self.draft_attn_backend.invalidate_draft_table_cache(clear_graphs=False)
             self.runtime_states.reset_states(rows, values)
             # KV offloading tags may still describe a previous owner or a
             # replaced history view; invalidate them without erasing history.
@@ -3372,6 +3444,7 @@ class ModelExecutor:
                         ],
                         block_tables=block_tables,
                         block_tables_cpu=block_tables_cpu,
+                        draft_table_key=self._build_draft_table_key(forward_op, bs),
                         settle=settle,
                     )
                     if timing_enabled:

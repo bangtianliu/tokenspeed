@@ -268,3 +268,112 @@ def dflash_prepare_decode_and_locations(
         max_context_len,
         expansion,
     )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "map_row_stride",
+        "out_row_stride",
+        "input_vocab_max",
+        "candidate_vocab_max",
+    ]
+)
+def _gather_clamped_decode_inputs_kernel(
+    future_input_map_ptr,
+    req_pool_indices_ptr,
+    input_ids_out_ptr,
+    map_row_stride,
+    out_row_stride,
+    input_vocab_max,
+    candidate_vocab_max,
+    WIDTH: tl.constexpr,
+    WIDTH_PAD: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    slot = tl.load(req_pool_indices_ptr + req).to(tl.int64)
+    cols = tl.arange(0, WIDTH_PAD)
+    mask = cols < WIDTH
+    vals = tl.load(
+        future_input_map_ptr + slot * map_row_stride.to(tl.int64) + cols.to(tl.int64),
+        mask=mask,
+        other=0,
+    ).to(tl.int32)
+    upper = tl.where(cols == 0, input_vocab_max, candidate_vocab_max)
+    clamped = tl.minimum(tl.maximum(vals, 0), upper)
+    tl.store(
+        input_ids_out_ptr + req * out_row_stride.to(tl.int64) + cols.to(tl.int64),
+        clamped,
+        mask=mask,
+    )
+
+
+@register_kernel(
+    "metadata",
+    "gather_clamped_decode_inputs",
+    name="triton_gather_clamped_decode_inputs",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=format_signatures(
+        "future_input_map",
+        "dense",
+        {torch.int32},
+    ),
+)
+def triton_gather_clamped_decode_inputs(
+    future_input_map: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    input_ids_out: torch.Tensor,
+    input_vocab_size: int,
+    candidate_vocab_size: int,
+) -> None:
+    bs = req_pool_indices.shape[0]
+    if bs == 0:
+        return
+    width = future_input_map.shape[1]
+    if input_ids_out.numel() != bs * width:
+        raise ValueError(
+            f"input_ids_out.numel() ({input_ids_out.numel()}) != bs * width ({bs * width})"
+        )
+    if future_input_map.stride(1) != 1 or input_ids_out.stride(-1) != 1:
+        raise ValueError("future_input_map and input_ids_out must have unit last stride")
+    width_pad = triton.next_power_of_2(max(width, 1))
+    input_max = max(int(input_vocab_size) - 1, 0)
+    cand_max = min(input_max, max(int(candidate_vocab_size) - 1, 0))
+    _gather_clamped_decode_inputs_kernel[(bs,)](
+        future_input_map,
+        req_pool_indices,
+        input_ids_out,
+        future_input_map.stride(0),
+        width,
+        input_max,
+        cand_max,
+        WIDTH=width,
+        WIDTH_PAD=width_pad,
+        num_warps=1,
+    )
+
+
+def gather_clamped_decode_inputs(
+    future_input_map: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    input_ids_out: torch.Tensor,
+    input_vocab_size: int,
+    candidate_vocab_size: int,
+) -> None:
+    """Gather ``future_input_map[req_pool_indices]`` into ``input_ids_out``
+    and clamp column 0 to ``[0, input_vocab_size - 1]`` and draft columns 1..
+    to ``[0, min(input_vocab_size, candidate_vocab_size) - 1]`` in one launch."""
+    kernel = select_kernel(
+        "metadata",
+        "gather_clamped_decode_inputs",
+        format_signature(
+            future_input_map=dense_tensor_format(future_input_map.dtype)
+        ),
+    )
+    kernel(
+        future_input_map,
+        req_pool_indices,
+        input_ids_out,
+        input_vocab_size,
+        candidate_vocab_size,
+    )

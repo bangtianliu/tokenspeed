@@ -276,6 +276,7 @@ class DFlash2(DFlash):
         next_tokens: torch.Tensor,
         *,
         prepared_anchor_ids: torch.Tensor | None = None,
+        commit_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_states = draft_hidden[:, 1:, :]
         batch_size, num_steps, _ = hidden_states.shape
@@ -311,7 +312,13 @@ class DFlash2(DFlash):
                 hidden_states,
                 anchor_token_ids,
             )
-        self._walk(candidate_ids, scores, anchor_token_ids, next_tokens)
+        self._walk(
+            candidate_ids,
+            scores,
+            anchor_token_ids,
+            next_tokens,
+            commit_indices=commit_indices,
+        )
         return next_tokens
 
     def _walk(
@@ -320,6 +327,8 @@ class DFlash2(DFlash):
         scores: torch.Tensor,
         anchor_token_ids: torch.Tensor,
         out: torch.Tensor,
+        *,
+        commit_indices: torch.Tensor | None = None,
     ) -> None:
         """Walk the lattice into ``out`` (clamped to the vocabulary) and,
         when sampling, record its q for the next round's verify.
@@ -370,6 +379,17 @@ class DFlash2(DFlash):
             tables.q_ids,
             tables.pos,
             tables.slot,
+            commit_pool_indices=commit_indices,
+            future_input_map=(
+                self.runtime_states.future_input_map
+                if commit_indices is not None
+                else None
+            ),
+            spec_candidates_ready=(
+                self.runtime_states.spec_candidates_ready
+                if commit_indices is not None
+                else None
+            ),
         )
         tree = getattr(self, "_tree_spec", None)
         if tree is not None:

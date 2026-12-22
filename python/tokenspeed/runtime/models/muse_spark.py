@@ -3506,12 +3506,48 @@ class MuseSparkModel(BaseTransformerModel):
             prefix=add_prefix("layers", prefix),
         )
 
+    def _can_use_fused_embed_rmsnorm(
+        self,
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor | None,
+    ) -> bool:
+        """Fuse the gather and weightless RMSNorm for a replicated,
+        unquantized GPU table without added vocabulary."""
+        from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+            VocabParallelEmbedding,
+        )
+
+        return (
+            input_embeds is None
+            and input_ids.is_cuda
+            and isinstance(self.embed_tokens, VocabParallelEmbedding)
+            and self.embed_tokens.replicated_for_tp
+            and self.embed_tokens.num_added_embeddings == 0
+            and self.embed_tokens._fused_shard_gather(input_ids)
+            and self.embed_tokens.weight.is_contiguous()
+            and self.embed_tokens.weight.stride(0) % 8 == 0
+            and self.embed_tokens.weight.dtype
+            in (torch.bfloat16, torch.float16, torch.float32)
+        )
+
     def _embed_hidden(
         self,
         input_ids: torch.Tensor,
         input_embeds: torch.Tensor | None,
     ) -> torch.Tensor:
         """Create the FP32 residual stream used by every execution mode."""
+        if self._can_use_fused_embed_rmsnorm(input_ids, input_embeds):
+            from tokenspeed_kernel.ops.layernorm import embedding_weightless_rmsnorm
+
+            idx = self.embed_tokens.shard_indices
+            return embedding_weightless_rmsnorm(
+                input_ids,
+                self.embed_tokens.weight,
+                vocab_start=idx.org_vocab_start_index,
+                vocab_end=idx.org_vocab_end_index,
+                eps=self.config.rms_norm_eps,
+                out_dtype=torch.float32,
+            )
         hidden_states = (
             self.embed_tokens(input_ids, reduce_results=True)
             if input_embeds is None

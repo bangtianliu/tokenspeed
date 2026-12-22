@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.metadata.block_table_rows import (
 )
 from tokenspeed_kernel.ops.metadata.dflash_prep import (
     dflash_prepare_decode_and_locations,
+    gather_clamped_decode_inputs,
 )
 from tokenspeed_kernel.ops.metadata.draft_commit import commit_draft_candidates
 from tokenspeed_kernel.ops.metadata.k_row_lengths import (
@@ -53,6 +54,7 @@ __all__ = [
     "broadcast_block_lengths",
     "commit_draft_candidates",
     "dflash_prepare_decode_and_locations",
+    "gather_clamped_decode_inputs",
     "expand_block_table_rows",
     "expand_k_row_lengths",
     "expand_k_row_requests",

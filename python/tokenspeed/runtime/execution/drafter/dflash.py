@@ -1589,6 +1589,7 @@ class DFlash(BaseDrafter):
         current_tokens: torch.Tensor,
         prepared: bool = False,
         metadata_published: bool = False,
+        commit_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bs = current_tokens.shape[0]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
@@ -1682,6 +1683,14 @@ class DFlash(BaseDrafter):
             if prepared and self._anchor_vocab_limit is not None
             else None
         )
+        if commit_indices is not None:
+            return self._sample_block(
+                draft_hidden,
+                block_ids,
+                next_tokens,
+                prepared_anchor_ids=prepared_anchor_ids,
+                commit_indices=commit_indices,
+            )
         return self._sample_block(
             draft_hidden,
             block_ids,
@@ -1928,6 +1937,8 @@ class DFlash(BaseDrafter):
         logits_output: LogitsProcessorOutput,
         output_tokens: torch.Tensor,
         accept_lengths: torch.Tensor,
+        *,
+        commit_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.target_model is None:
             raise RuntimeError("DFLASH drafter is not bound to a target model.")
@@ -1998,8 +2009,17 @@ class DFlash(BaseDrafter):
                 self.attn_backend.record_published_draft_step_locations(
                     bs, self.draft_query_width
                 )
+                if commit_indices is not None:
+                    return self._draft_native(
+                        current_tokens,
+                        prepared=True,
+                        metadata_published=True,
+                        commit_indices=commit_indices,
+                    )
                 return self._draft_native(
-                    current_tokens, prepared=True, metadata_published=True
+                    current_tokens,
+                    prepared=True,
+                    metadata_published=True,
                 )
             dflash_prepare_decode(
                 output_tokens=output_tokens,
@@ -2024,6 +2044,10 @@ class DFlash(BaseDrafter):
                     else 0
                 ),
             )
+            if commit_indices is not None:
+                return self._draft_native(
+                    current_tokens, prepared=True, commit_indices=commit_indices
+                )
             return self._draft_native(current_tokens, prepared=True)
 
         self._current_tokens_from_output(

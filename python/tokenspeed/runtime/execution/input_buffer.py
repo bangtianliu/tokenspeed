@@ -807,6 +807,32 @@ class InputBuffers:
                     "decode forward",
                 )
             width = runtime_states.future_input_map.shape[1]
+            if (
+                self.input_ids_buf.is_cuda
+                and runtime_states.future_input_map.dtype == torch.int32
+                and self.input_ids_buf.dtype == torch.int32
+                and ngram_inputs is None
+                and self.ngram_previous_tokens_buf is None
+            ):
+                from tokenspeed_kernel.ops.metadata import (
+                    gather_clamped_decode_inputs,
+                )
+
+                gather_clamped_decode_inputs(
+                    runtime_states.future_input_map,
+                    req_pool_indices_device,
+                    self.input_ids_buf[:total_tokens],
+                    runtime_states.input_vocab_size,
+                    (
+                        runtime_states.vocab_size
+                        if width > 1
+                        else runtime_states.input_vocab_size
+                    ),
+                )
+                self.fill_ngram_inputs(
+                    ngram_inputs, total_tokens, runtime_states, forward_op
+                )
+                return
             torch.index_select(
                 runtime_states.future_input_map,
                 0,

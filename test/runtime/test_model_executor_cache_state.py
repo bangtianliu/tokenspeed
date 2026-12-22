@@ -50,6 +50,7 @@ def test_mixed_batch_resets_only_prefill_lengths(monkeypatch):
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
     executor.attn_backend = CachePoolBinding()
+    executor.draft_attn_backend = None
     executor.device = "cpu"
     executor.device_module = torch.cuda
     executor.default_stream = object()
@@ -86,6 +87,7 @@ def test_remote_prefill_seeds_the_complete_prompt_length(monkeypatch):
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
     executor.attn_backend = CachePoolBinding()
+    executor.draft_attn_backend = None
     executor.device = "cpu"
     executor.device_module = torch.cuda
     executor.default_stream = object()
@@ -135,6 +137,7 @@ def test_a_landing_clears_the_working_state_its_slot_kept(monkeypatch):
 
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.attn_backend = _SlotCounts()
+    executor.draft_attn_backend = None
     executor.device = "cpu"
     executor.device_module = torch.cuda
     executor.default_stream = object()

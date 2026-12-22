@@ -200,6 +200,100 @@ def _rmsnorm(
     return output.view_as(x)
 
 
+# weight_row_stride and out_row_stride stay specialized (not in
+# do_not_specialize): both are fixed by the model's hidden width, and
+# Triton's tt.reduce layout (sizePerThread=[8], matching _rmsnorm_kernel
+# bit-for-bit) depends on the divisibility/alignment inferred from them.
+@triton.jit(
+    do_not_specialize=[
+        "vocab_start",
+        "vocab_end",
+    ]
+)
+def _embedding_weightless_rmsnorm_kernel(
+    input_ids_ptr,
+    weight_ptr,
+    out_ptr,
+    vocab_start,
+    vocab_end,
+    weight_row_stride,
+    out_row_stride,
+    width: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tok = tl.load(input_ids_ptr + row).to(tl.int64)
+    vstart = vocab_start.to(tl.int64)
+    in_range = (tok >= vstart) & (tok < vocab_end.to(tl.int64))
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < width
+    safe_idx = tl.where(in_range, tok - vstart, 0)
+    values = tl.load(
+        weight_ptr + safe_idx * weight_row_stride.to(tl.int64) + offsets.to(tl.int64),
+        mask=in_range & mask,
+        other=0.0,
+    ).to(tl.float32)
+    variance = tl.sum(values * values, axis=0) / width
+    values *= tl.rsqrt(variance + eps)
+    tl.store(
+        out_ptr + row * out_row_stride.to(tl.int64) + offsets.to(tl.int64),
+        values,
+        mask=mask,
+    )
+
+
+@register_kernel(
+    "layernorm",
+    "embedding_weightless_rmsnorm",
+    name="triton_embedding_weightless_rmsnorm",
+    solution="triton",
+    signatures=format_signatures("weight", "dense", _FLOAT_DTYPES),
+    priority=Priority.PORTABLE,
+)
+def triton_embedding_weightless_rmsnorm(
+    input_ids: torch.Tensor,
+    weight: torch.Tensor,
+    vocab_start: int,
+    vocab_end: int,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused token embedding gather + weightless RMSNorm (bitwise identical to
+    vocab_shard_embedding followed by weightless_rmsnorm)."""
+    if weight.ndim != 2:
+        raise ValueError("weight must be a 2-D embedding table")
+    if weight.stride(1) != 1:
+        raise ValueError("weight must be contiguous along its hidden dimension")
+    if not weight.is_cuda or not input_ids.is_cuda:
+        raise ValueError("input_ids and weight must be GPU tensors")
+    if out_dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError("out_dtype must be BF16, FP16 or FP32")
+    flat_ids = input_ids.contiguous().view(-1)
+    width = weight.shape[1]
+    out_shape = (*input_ids.shape, width)
+    output = torch.empty(out_shape, dtype=out_dtype, device=weight.device)
+    num_tokens = flat_ids.numel()
+    if num_tokens == 0:
+        return output
+    block = triton.next_power_of_2(width)
+    if block > 65536:
+        raise ValueError("the normalized dimension is too wide for one Triton block")
+    _embedding_weightless_rmsnorm_kernel[(num_tokens,)](
+        flat_ids,
+        weight,
+        output.view(num_tokens, width),
+        vocab_start,
+        vocab_end,
+        weight.stride(0),
+        width,
+        width=width,
+        eps=eps,
+        BLOCK=block,
+    )
+    return output
+
+
 @register_kernel(
     "layernorm",
     "weightless_rmsnorm",
