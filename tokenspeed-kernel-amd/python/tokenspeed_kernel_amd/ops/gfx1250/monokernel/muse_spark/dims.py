@@ -200,3 +200,13 @@ def inter(world):
 @gluon.constexpr_function
 def pool_rows(world):
     return pool_rows_of(world)
+
+
+@gluon.constexpr_function
+def remote_first_peer(q, rank, world):
+    """Peer rank for put-loop step ``q``: on 2-node TP8 (nodes 0..3 and 4..7),
+    issue the 4 cross-node peers before the 4 intra-node peers so cross-node
+    wire flight overlaps local puts; unchanged at TP4."""
+    if world == 8 and rank < 4:
+        return q ^ 4
+    return q

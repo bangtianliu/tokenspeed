@@ -184,7 +184,9 @@ def _router_row(
     bg = gl.load(beta + k) * gain
     word2 = gl.sum(weights * ahg[None, :], axis=1).to(gl.int32, bitcast=True)
     for p in gl.static_range(WORLD):
-        mb.put_peer("lg2", p, RANK * EXPERTS + e, word2)
+        mb.put_peer(
+            "lg2", dims.remote_first_peer(p, RANK, WORLD), RANK * EXPERTS + e, word2
+        )
     # b of each column in the columns' own layout: every column polls its
     # pair of red and takes its half.
     src = gl.arange(0, WORLD, gl.SliceLayout(1, wl))[:, None]
@@ -195,7 +197,12 @@ def _router_row(
     lg_at = mb.sentinel_row("lg", 0) + RANK * EXPERTS + e
     for p in gl.static_range(WORLD):
         mb.store_sentinel_peer_once(
-            "lg", p, lg_at, word, gl.full_like(e, 1), ROUTER_ROWS
+            "lg",
+            dims.remote_first_peer(p, RANK, WORLD),
+            lg_at,
+            word,
+            gl.full_like(e, 1),
+            ROUTER_ROWS,
         )
 
 
@@ -293,7 +300,9 @@ def _router_pair(
     put_c = gl.convert_layout(put, cl)
     word2 = gl.convert_layout(lg2.to(gl.int32, bitcast=True), cl)
     for p in gl.static_range(WORLD):
-        mb.put_peer("lg2", p, at_c, word2, mask=put_c)
+        mb.put_peer(
+            "lg2", dims.remote_first_peer(p, RANK, WORLD), at_c, word2, mask=put_c
+        )
     bl: gl.constexpr = gl.BlockedLayout([1, 1, 1], [1, 1, 32], [1, 1, nw], [2, 1, 0])
     br = gl.arange(0, RP, gl.SliceLayout(1, gl.SliceLayout(2, bl)))[:, None, None]
     bs = gl.arange(0, WORLD, gl.SliceLayout(0, gl.SliceLayout(2, bl)))[None, :, None]
@@ -321,7 +330,14 @@ def _router_pair(
     flat_word = gl.reshape(word, [N])
     flat_put = gl.reshape(put_c.to(gl.int32), [N])
     for p in gl.static_range(WORLD):
-        mb.store_sentinel_peer_once("lg", p, flat_at, flat_word, flat_put, N)
+        mb.store_sentinel_peer_once(
+            "lg",
+            dims.remote_first_peer(p, RANK, WORLD),
+            flat_at,
+            flat_word,
+            flat_put,
+            N,
+        )
 
 
 @gluon.jit
