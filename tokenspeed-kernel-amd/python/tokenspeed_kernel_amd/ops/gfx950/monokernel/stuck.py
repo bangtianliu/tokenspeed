@@ -167,18 +167,20 @@ def tag_launch(tag: int) -> tuple[int, int]:
 
 def locate(plan: Plan, pair: int) -> tuple[str, int, int, int] | None:
     """``(region, row, index, copy)`` of scratch pair ``pair`` in ``plan``'s
-    layout, or None outside it."""
-    if not 0 <= pair < plan.scratch_pairs:
+    layout, or None in the sentinel prefix or outside the rows."""
+    if not plan.sentinel_pairs <= pair < plan.scratch_pairs:
         return None
-    row, at = divmod(pair, plan.row_pairs)
-    for name, _ in plan.regions:
-        start = plan.offset(name)
-        size = plan.peer_copy(name) if plan.is_peer(name) else None
-        span = 2 * size if size is not None else dict(plan.regions)[name]
-        if start <= at < start + span:
-            if size is None:
-                return name, row, at - start, 0
-            return name, row, (at - start) % size, (at - start) // size
+    row, within = divmod(pair - plan.sentinel_pairs, plan.row_pairs)
+    at = plan.sentinel_pairs + within  # Like plan.offset, relative to scratch.
+    # Find the last region starting at or before this pair.
+    for name, pairs in reversed(plan.regions):
+        index = at - plan.offset(name)
+        if index < 0:
+            continue
+        if plan.is_peer(name):
+            copy, index = divmod(index, plan.peer_copy(name))
+            return name, row, index, copy
+        return (name, row, index, 0) if index < pairs else None
     return None
 
 
@@ -212,9 +214,15 @@ def tasks_on(plan: Plan, cta: int) -> list[str]:
 
 def _where(rec: dict, plan: Plan | None, scratch_ptr: int):
     """``(region, row, index, copy)`` of the pair record ``rec`` waited
-    for, or None outside ``plan``'s scratch (or with no plan)."""
+    for, or None outside the tagged rows (or with no plan)."""
     pair, rem = divmod(rec["address"] - scratch_ptr, 8)
     return None if rem or plan is None else locate(plan, pair)
+
+
+def _unlocated(rec: dict, plan: Plan | None, scratch_ptr: int) -> str:
+    if plan is not None and 0 <= rec["address"] - scratch_ptr < 8 * plan.sentinel_pairs:
+        return "sentinel prefix"
+    return "outside the scratch"
 
 
 def describe(rec: dict, plan: Plan | None, scratch_ptr: int, rank: int) -> str:
@@ -226,7 +234,7 @@ def describe(rec: dict, plan: Plan | None, scratch_ptr: int, rank: int) -> str:
     ostep, olayer = tag_launch(rec["observed"])
     where = _where(rec, plan, scratch_ptr)
     if where is None:
-        place = f"address {rec['address']:#x} (outside the scratch)"
+        place = f"address {rec['address']:#x} ({_unlocated(rec, plan, scratch_ptr)})"
         stage = "?"
     else:
         region, row, index, copy = where
@@ -305,7 +313,11 @@ def summarize(t: torch.Tensor, plan_of) -> list[str]:
             stages = (
                 () if where is None else tuple(stages_at(plan, rec["cta"], where[0]))
             )
-            region = None if where is None else (where[0], where[3])
+            region = (
+                _unlocated(rec, plan, h["scratch_ptr"])
+                if where is None
+                else (where[0], where[3])
+            )
             key = (i, stages, region, rec["expected"], rec["observed"])
             groups.setdefault(key, []).append((rec, plan, where))
 

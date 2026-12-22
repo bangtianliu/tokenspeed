@@ -63,7 +63,7 @@ def _plan() -> Plan:
 
 def _buffer(plan: Plan, waits) -> torch.Tensor:
     """A record buffer of ``waits``: (cta, wave, region, row, pair, first check)."""
-    t = torch.zeros(GRID * WAVES + 1, STUCK_WORDS, dtype=torch.int64)
+    t = torch.zeros(plan.grid * WAVES + 1, STUCK_WORDS, dtype=torch.int64)
     t[-1, :5] = torch.tensor([stuck.MAGIC, SCRATCH, 0, 1, WAVES])
     for cta, wave, region, row, pair, start in waits:
         slot = cta * WAVES + wave
@@ -73,6 +73,70 @@ def _buffer(plan: Plan, waits) -> torch.Tensor:
         t[slot, 3] = start
         t[slot, 4] = start + 60 * stuck.TICKS_PER_SECOND
     return t
+
+
+def _check_locations(plan: Plan):
+    assert stuck.locate(plan, -1) is None
+    assert stuck.locate(plan, plan.scratch_pairs) is None
+    for pair in range(plan.sentinel_pairs):
+        assert stuck.locate(plan, pair) is None
+    for name, pairs in plan.regions:
+        for row in range(plan.rows):
+            base = plan.offset(name) + row * plan.row_pairs
+            for copy in range(2 if plan.is_peer(name) else 1):
+                first = base + (plan.peer_copy(name) if copy else 0)
+                for index in range(pairs):
+                    assert stuck.locate(plan, first + index) == (name, row, index, copy)
+
+
+def test_gfx950_locations_without_sentinels():
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.layer import layer_plan
+
+    plan = layer_plan(
+        full=False,
+        rows=2,
+        chain=2,
+        warm_next=False,
+        own_qkvg=True,
+        next_qkvg=False,
+        check_parity=False,
+    )
+    assert plan.sentinel_pairs == 0
+    _check_locations(plan)
+
+
+def _gfx1250_plan(world: int, rows: int) -> Plan:
+    from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.layer import layer_plan
+
+    return layer_plan(
+        world=world,
+        full=False,
+        experts_bf16=False,
+        rows=rows,
+        chain=rows,
+        proj_in=True,
+        proj_out=True,
+    )
+
+
+@pytest.mark.parametrize("world", [4, 8])
+def test_gfx1250_locations_with_sentinels(world):
+    plan = _gfx1250_plan(world, 2)
+    assert plan.sentinel_pairs > 0
+    _check_locations(plan)
+
+
+def test_last_row_wait_and_sentinel_prefix_decode_separately():
+    plan = _gfx1250_plan(8, 8)
+    cta = plan.stage_cta("out", 7 * 16)  # Row 7's first task polls ffn pair 0.
+    t = _buffer(plan, [(cta, wave, "ffn", 7, 0, wave + 1) for wave in range(3)])
+    t[cta * WAVES + 1, 2] = SCRATCH + 8 * (plan.sentinel_pairs - 1)
+    t[cta * WAVES + 2, 2] = SCRATCH + 8 * plan.scratch_pairs
+    for decode in (stuck.decode, stuck.summarize):
+        wait, prefix, outside = decode(t, lambda layer: [plan])
+        assert "stage out waited for region ffn row 7 pair 0 (copy 0)" in wait
+        assert "(sentinel prefix)" in prefix
+        assert "(outside the scratch)" in outside
 
 
 def test_summary_groups_a_wait_and_leads_with_the_earliest_stage():
