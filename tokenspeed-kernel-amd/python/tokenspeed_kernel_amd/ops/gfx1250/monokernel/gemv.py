@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
+from tokenspeed_kernel_amd.ops.gfx1250.tdm import tensor_wait
 
 # Every weight byte of a GEMV is read once a step (a launch serves at most 16
 # rows, one task's WMMA rows), so weight tiles load as streaming (".cs") and
@@ -110,29 +111,6 @@ def _in_flight(buffers, tiles):
     """Tiles that load ahead: all of them when the ring holds the task's
     whole slice (no buffer is reused), else one buffer stays free."""
     return tiles if buffers >= tiles else buffers - 1
-
-
-@gluon.constexpr_function
-def _tensor_wait_asm(n):
-    return f"s_wait_tensorcnt {int(n)}\ns_mov_b32 $0, 0"
-
-
-@gluon.jit
-def tensor_wait(N: gl.constexpr):
-    """Wait until at most ``N`` of this wave's TDM operations are in flight,
-    exactly so: TENSORcnt counts them down in issue order, so ``N`` is the
-    count issued after the awaited one (more issued in between only makes
-    the wait longer, never short).
-
-    ``tdm.async_wait`` is not exact: the update-async-wait-count pass
-    recounts its operand from the TDM operations it finds on every path to
-    the wait, and finds too few, down to 0, when they were issued in another
-    block (a prefetch in an earlier stage's ``if``) or in a loop with a
-    runtime trip count and a conditional issue (a stream's last steps issue
-    nothing). Each step then waited for every load in flight, so a stream
-    ran its steps in series (~1 us a step whatever the tile size or ring
-    depth)."""
-    gl.inline_asm(_tensor_wait_asm(N), "=s", [], gl.int32, is_pure=False)
 
 
 @gluon.jit

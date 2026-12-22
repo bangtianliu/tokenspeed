@@ -986,7 +986,11 @@ twice the portable Triton GEMV.
 A TDM wait retires only the issuing wave's loads. For a multi-wave shared
 ring all waves meet at a CTA barrier after the wait and before the first
 LDS read. The compiled-code tests use `check_tdm_read_barriers` on the
-dense and paired SiLU kernels.
+dense and paired SiLU kernels. An intervening TDM issue does not end the
+check. Only known complete call chains for private GEMV weights are exempt.
+The MX expert loop may refill a future slot before reading the current
+slot when its matching current-step wait and barrier also pass the check.
+The dense ring and monokernels share the exact wait in `gfx1250/tdm.py`.
 
 `gluon_mm_a16w16_gfx1250` is a general BF16 GEMM with FP32 or BF16 output. It
 backs the DeepSeek V4.1 FP32 projection (`gluon_dsv4_linear_fp32_gfx1250`),

@@ -45,8 +45,8 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import get_wmma_layout
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.gemv import (
     WEIGHT_CACHE,
     lds_barrier,
-    tensor_wait,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.tdm import tensor_wait
 
 cdna5 = gl.amd.cdna5
 ROWS = gl.constexpr(16)  # WMMA rows: a task's activation rows, zero padded

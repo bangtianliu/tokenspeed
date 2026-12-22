@@ -27,7 +27,7 @@ import functools
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv
+from tokenspeed_kernel_amd.ops.gfx1250.tdm import tensor_wait
 
 _LARGEM_MIN_M = 512
 _LARGEM_BLOCK_M_CROSSOVER = 12288
@@ -151,7 +151,7 @@ def _dense_xcd_tile(pid_n, pid_split, pid_m, grid_n, grid_split, grid_m, NUM_XCD
 def _dense_wait(OUTSTANDING: gl.constexpr, STAGES: gl.constexpr):
     if STAGES > _DENSE_UNROLL_LIMIT:
         # The compiler can recount a TDM wait across a loop as zero.
-        gemv.tensor_wait(OUTSTANDING)
+        tensor_wait(OUTSTANDING)
         # The wait retires only this wave's loads. Other waves also write
         # the tile that the next LDS reads consume.
         gl.barrier()
@@ -426,6 +426,7 @@ def _wmma_tdm_dense_kernel(
         else 0
     )
     sums = (acc, acc_hi)
+    gl.static_assert(drain <= num_k_tiles - NUM_BUFFERS + 1)
     if drain > 0:
         for start in range(0, drain, period):
             sums, operands = _dense_k_steps(

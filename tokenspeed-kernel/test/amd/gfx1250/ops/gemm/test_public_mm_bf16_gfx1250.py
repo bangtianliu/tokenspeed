@@ -204,16 +204,19 @@ def _check_dense_wmma_results(binary) -> None:
 
 
 @pytest.mark.parametrize(
-    ("block_m", "block_k", "buffers", "tiles", "split_k"),
+    ("block_m", "block_k", "buffers", "tiles", "split_k", "grid"),
     [
-        (128, 128, 4, 320, 1),  # whole stages
-        (64, 256, 3, 160, 1),  # two stages per tile, six buffers
-        (64, 256, 3, 81, 2),  # first half-stage count past the unroll limit
-        (64, 128, 2, 161, 2),  # minimum ring, odd tail
-        (64, 128, 3, 165, 1),  # odd ring with a refill in the drain
+        (128, 128, 4, 320, 1, (2, 2)),  # whole stages
+        (64, 256, 3, 160, 1, (2, 2)),  # two stages per tile, six buffers
+        (64, 256, 3, 81, 2, (2, 2)),  # first half-stage count past the unroll limit
+        # 272 CTAs split LDS between two programs, capping the six
+        # requested half-stage buffers at three. The period is six.
+        (64, 256, 3, 82, 2, (17, 8)),
+        (64, 128, 2, 161, 2, (2, 2)),  # minimum ring, odd tail
+        (64, 128, 3, 165, 1, (2, 2)),  # odd ring with a refill in the drain
     ],
 )
-def test_long_k_projection(block_m, block_k, buffers, tiles, split_k) -> None:
+def test_long_k_projection(block_m, block_k, buffers, tiles, split_k, grid) -> None:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         _launch_wmma_tdm_dense_tiles,
         _wmma_tdm_dense_kernel,
@@ -236,7 +239,7 @@ def test_long_k_projection(block_m, block_k, buffers, tiles, split_k) -> None:
         )
         return out
 
-    m, n, k = block_m + 1, 256, split_k * tiles * block_k
+    m, n, k = (grid[0] - 1) * block_m + 2, grid[1] * 128, split_k * tiles * block_k
     generator = torch.Generator(device="cuda").manual_seed(k)
     # Small integers make the full dot exact in FP32 in any reduction order.
     a, b = (

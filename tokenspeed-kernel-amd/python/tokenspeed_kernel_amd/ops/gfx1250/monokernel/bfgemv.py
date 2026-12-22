@@ -44,9 +44,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.gemv import (
     ROWS,
     WEIGHT_CACHE,
     lds_barrier,
-    tensor_wait,
     tile_layout,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.tdm import tensor_wait
 
 cdna5 = gl.amd.cdna5
 WMMA_K = gl.constexpr(32)  # K of one 16x16x32 BF16 WMMA
