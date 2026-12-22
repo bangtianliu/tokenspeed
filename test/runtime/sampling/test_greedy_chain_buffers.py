@@ -20,10 +20,13 @@
 
 """Greedy verification overwrites stale accepted paths in persistent buffers."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
 from tokenspeed.runtime.sampling.backends import greedy
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
@@ -117,3 +120,65 @@ def test_verify_reports_mismatched_shapes(monkeypatch, candidate_shape, target_s
     assert f"target_predict {target_shape}" in str(error.value)
     for output in outputs:
         assert (output == -1).all()
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_greedy_vocab_shard_skips_tp_broadcast_while_gathered_keeps_it(sharded):
+    """Sharded greedy sample() and verify() skip TP broadcast because all ranks
+    merge the same all-gathered shard winners; gathered rows still broadcast."""
+    bs, width, vocab = 2, 4, 16
+    backend = GreedySamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=False,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=bs,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=bs + 1,
+            vocab_size=vocab,
+            device="cpu",
+            tp_group=(0, 1),
+            enable_tp_sync=False,
+        )
+    )
+
+    # Simulate the two operations unavailable on CPU. Give rank zero
+    # deliberately different results so an unexpected broadcast is visible.
+    def receive_from_leader(*outputs):
+        for output in outputs:
+            output.fill_(1)
+
+    def cpu_argmax(shard, mask, out):
+        out.copy_(shard.full_logits().argmax(dim=-1))
+
+    target_ids = torch.tensor([[3, 5, 7, 9], [1, 2, 4, 6]], dtype=torch.int32)
+    candidates = torch.tensor([[0, 3, 5, 11], [0, 1, 2, 4]], dtype=torch.int32)
+    info = SamplingBatchInfo(vocab_size=vocab, device="cpu")
+
+    def scores(rows):
+        ids = target_ids.flatten()[:rows].long()
+        logits = torch.nn.functional.one_hot(ids, vocab).float()
+        if not sharded:
+            return LogitsProcessorOutput(next_token_logits=logits, next_token_ids=ids)
+        local, remote = logits.chunk(2, dim=1)
+        shard = SampledVocabShard(
+            logits=local,
+            columns=vocab // 2,
+            vocab_start=0,
+            logit_scale=None,
+            softcap=None,
+            softcap_form=None,
+            tp_size=2,
+            tp_group=(0, 1),
+            gather_full=lambda x: torch.cat((x, remote), dim=1),
+        )
+        return LogitsProcessorOutput(next_token_logits=None, vocab_shard=shard)
+
+    with patch.object(
+        backend, "maybe_broadcast", new=receive_from_leader
+    ), patch.object(backend, "_vocab_shard_argmax", new=cpu_argmax):
+        sampled, _ = backend.sample(scores(bs), info)
+        assert sampled.tolist() == ([3, 5] if sharded else [1, 1])
+        _, lengths = backend.verify(scores(bs * width), info, candidates, tree=None)
+        assert lengths.tolist() == ([3, 4] if sharded else [1, 1])

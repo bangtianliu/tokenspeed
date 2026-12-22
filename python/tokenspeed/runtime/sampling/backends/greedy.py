@@ -460,11 +460,13 @@ class GreedySamplingBackend(SamplingBackend):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         shard = logits_output.vocab_shard
         if shard is not None:
-            # Rows stayed vocab-sharded: the shard selection applies the mask.
+            # Rows stayed vocab-sharded: the shard selection applies the mask
+            # and merges the same all-gathered per-shard winners on every rank,
+            # so tokens are already bit-identical across TP ranks (mirrors
+            # SonicSamplingBackend.sample).
             bs = shard.logits.shape[0]
             tokens = self._sample_token_buf[:bs]
             self._vocab_shard_argmax(shard, sampling_info.vocab_mask, tokens)
-            self.maybe_broadcast(tokens)
             return tokens, self._ones_buf[:bs]
         logits = logits_output.next_token_logits
         # Grammar bitmask apply — captured inside the CUDA graph. Buffer is
@@ -593,11 +595,13 @@ class GreedySamplingBackend(SamplingBackend):
                     include_bonus=True,
                 )
 
-        # TP-rank sync on the full verify-output triple, mirrors
-        # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length
-        # divergence (logits not bit-identical across ranks) desyncs batch
-        # composition and deadlocks the model all-reduce.
-        self.broadcast_verify_outputs()
+        # TP-rank sync on the full verify-output triple for gathered rows only
+        # (mirrors SonicSamplingBackend.verify). Sharded rows merge the same
+        # all-gathered per-shard winners on every rank, and candidates /
+        # grammar masks / synthetic lengths are rank-identical, so the verify
+        # outputs are already bit-identical across TP ranks.
+        if shard is None:
+            self.broadcast_verify_outputs()
 
         if self.config.enable_output_logprobs:
             if query_start_loc is not None:
