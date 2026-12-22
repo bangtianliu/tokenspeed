@@ -1537,19 +1537,18 @@ def attn_stage(
         m1 = gl.where(l1 > 0, 0.0, float("-inf"))
     # The launch's tokens: token u is the key at L0 + u (L0 + depth(u) for a
     # tree); row t attends u <= t (a tree row: its ancestors and itself).
-    own = (
-        _sees(tree_mask, base, qi_tok, kj, TREE) & (kj[None, :] < C) & (s == SPLITS - 1)
-    )
-    cur_keys = cur_k.permute([1, 0]).load(k_op)
-    cur_values = cur_v.load(v_op)
-    m, l, acc = _softmax_step(q, cur_keys, cur_values, own, m, l, acc)
-    if PASSES == 2:
-        own1 = (
-            _sees(tree_mask, base, qi_tok1, kj, TREE)
-            & (kj[None, :] < C)
-            & (s == SPLITS - 1)
-        )
-        m1, l1, acc1 = _softmax_step(q1, cur_keys, cur_values, own1, m1, l1, acc1)
+    # Only the last split owns these tokens; skipping the masked step on the
+    # other splits is CTA-uniform. Non-empty splits have p = 0 and alpha = 1;
+    # empty splits have p = 0, alpha = 0, l = 0, m = -inf, leaving acc = 0
+    # and the stored partial output bitwise identical.
+    if s == SPLITS - 1:
+        own = _sees(tree_mask, base, qi_tok, kj, TREE) & (kj[None, :] < C)
+        cur_keys = cur_k.permute([1, 0]).load(k_op)
+        cur_values = cur_v.load(v_op)
+        m, l, acc = _softmax_step(q, cur_keys, cur_values, own, m, l, acc)
+        if PASSES == 2:
+            own1 = _sees(tree_mask, base, qi_tok1, kj, TREE) & (kj[None, :] < C)
+            m1, l1, acc1 = _softmax_step(q1, cur_keys, cur_values, own1, m1, l1, acc1)
     mb.stamp(STAGE, trace.COMPUTED)
     _store_pass(mb, acc, l, m, 0, base, s, g, C)
     if PASSES == 2:

@@ -567,6 +567,7 @@ def _check_attention(
     trees=None,
     out=None,
     late_gate=False,
+    qkvg_override=None,
     *,
     world,
     pair_merge,
@@ -612,7 +613,10 @@ def _check_attention(
         k_cache[pg, tail % PAGE] = float("nan")
         v_cache[pg, tail % PAGE] = float("nan")
     R = requests * rows
-    qkvg = torch.randn(R, shape.qkvg, generator=g).to(torch.bfloat16)
+    if qkvg_override is None:
+        qkvg = torch.randn(R, shape.qkvg, generator=g).to(torch.bfloat16)
+    else:
+        qkvg = qkvg_override
     cs = ref.rope_rows(position_base, max(ends) + 1 - position_base)
     # A verify writes row t's KV at the window's slot L0 + t; a tree row
     # sits at position L0 + depth(t) (its seq_len, RoPE and window).
@@ -681,6 +685,23 @@ def _check_attention(
         )
         out["k"] = kc.view(-1, shape.kv_heads, HEAD)[slots + page_base * PAGE].cpu()
         out["v"] = vc.view(-1, shape.kv_heads, HEAD)[slots + page_base * PAGE].cpu()
+        out["lse"] = (
+            scratch[plan.offset("lse") :]
+            .view(torch.float32)
+            .as_strided((R, splits, shape.heads), (2 * plan.row_pairs, shape.heads, 1))
+            .contiguous()
+            .cpu()
+        )
+        out["part"] = (
+            scratch[plan.offset("part") :]
+            .view(torch.float32)
+            .as_strided(
+                (R, splits, shape.heads, HEAD),
+                (2 * plan.row_pairs, shape.heads * HEAD, HEAD, 1),
+            )
+            .contiguous()
+            .cpu()
+        )
         out.update(
             qkvg=qkvg,
             kc=kc,
@@ -937,3 +958,107 @@ def test_a_16_node_tree_attends_in_two_passes(length, window, splits, kv_dtype):
         world=WORLD,
         pair_merge=True,
     )
+
+
+def _current_split_cases() -> list:
+    cases = []
+    for window, splits, world, kind in (
+        (2048, SLIDING, WORLD, "sliding"),
+        (0, FULL, WORLD, "full"),
+    ):
+        for prefix in (0, 1, 63, 64, 65, 2047, 2048, 2049, 4098):
+            cases.append(
+                pytest.param(
+                    prefix,
+                    window,
+                    splits,
+                    8,
+                    world,
+                    id=f"{kind}-p{prefix}-r8",
+                )
+            )
+        for rows in (1, 2, 16):
+            for prefix in (0, 65, 2049):
+                cases.append(
+                    pytest.param(
+                        prefix,
+                        window,
+                        splits,
+                        rows,
+                        world,
+                        id=f"{kind}-p{prefix}-r{rows}",
+                    )
+                )
+    for prefix in (0, 2049, 4098):
+        cases.append(
+            pytest.param(
+                prefix,
+                0,
+                attention.full_splits(8),
+                8,
+                8,
+                id=f"tp8-full-p{prefix}-r8",
+            )
+        )
+    return cases
+
+
+@pytest.mark.parametrize("prefix, window, splits, rows, world", _current_split_cases())
+def test_only_the_last_split_attends_current_rows(prefix, window, splits, rows, world):
+    """Only the last split attends the launch's current rows; every other
+    split attends only its assigned cached pages (staying empty with lse=-inf
+    and part=0 when it has none, and invariant to the current rows' K and V)."""
+    length = prefix + 1
+    out1: dict = {}
+    _check_attention(
+        length,
+        window,
+        splits,
+        rows,
+        1,
+        torch.float8_e4m3fn,
+        0,
+        0,
+        out=out1,
+        world=world,
+        pair_merge=True,
+    )
+    first = max(prefix - window + 1, 0) if window else 0
+    page_lo = first // PAGE
+    page_hi = (prefix + PAGE - 1) // PAGE
+    per = (page_hi - page_lo + splits - 1) // splits
+    for s in range(splits - 1):
+        p0 = page_lo + s * per
+        p1 = min(p0 + per, page_hi)
+        if p0 >= p1:
+            assert torch.isneginf(out1["lse"][:, s, :]).all()
+            assert (out1["part"][:, s, :, :] == 0).all()
+    assert torch.isfinite(out1["lse"][:, -1, :]).all()
+
+    if prefix in (0, 65, 2049, 4098):
+        shape = _shape(world)
+        qkvg2 = out1["qkvg"].clone()
+        qkvg2[:, shape.k_row : shape.gate_row] = (
+            -qkvg2[:, shape.k_row : shape.gate_row] - 1.0
+        )
+        out2: dict = {}
+        _check_attention(
+            length,
+            window,
+            splits,
+            rows,
+            1,
+            torch.float8_e4m3fn,
+            0,
+            0,
+            out=out2,
+            qkvg_override=qkvg2,
+            world=world,
+            pair_merge=True,
+        )
+        assert torch.equal(out1["part"][:, :-1], out2["part"][:, :-1])
+        assert torch.equal(
+            out1["lse"][:, :-1].view(torch.int32),
+            out2["lse"][:, :-1].view(torch.int32),
+        )
+        assert not torch.equal(out1["part"][:, -1], out2["part"][:, -1])
