@@ -1003,6 +1003,10 @@ activations and larger batches keep hipBLASLt.
   result of the same K split with `gluon_quantize_fp8_group32_ue8m0_gfx1250`.
   Up to 32 rows that split differs from the unquantized form's, so a sum can
   round to an adjacent BF16 value before it is quantized.
+- The dense split-K and fused SiLU paths that store FP32 partials require
+  a byte span below 2 GiB from each group's base through its last partial.
+  Rows stride across all groups. The launcher checks this span before
+  allocating the partials.
 
 #### Algorithm
 

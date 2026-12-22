@@ -1020,8 +1020,8 @@ def _launch_wmma_tdm_dense_tiles(
         block_k=stage_k,
     )
     partial = (
-        torch.empty((split_k, m, groups * n), device=A.device, dtype=torch.float32)
-        if (split_k > 1 or silu_and_mul)
+        _alloc_split_k_partial(split_k, m, groups, n, A.device)
+        if split_k > 1 or silu_and_mul
         else out
     )
     if out is None:
@@ -2958,6 +2958,26 @@ def gluon_grouped_mm_a16w16_gfx1250(
         fp8_out=fp8_out,
     )
     return out if fp8_out is None else fp8_out
+
+
+def _alloc_split_k_partial(
+    split_k: int,
+    m: int,
+    groups: int,
+    n: int,
+    device: torch.device,
+) -> torch.Tensor:
+    # buffer_store scales int32 element offsets to bytes in a descriptor
+    # spanning less than 2 GiB. Each group rebases the pointer by group * N
+    # but consecutive rows still have the full groups * N stride.
+    cols = groups * n
+    span_bytes = ((split_k * m - 1) * cols + n) * torch.float32.itemsize
+    if span_bytes >= 1 << 31:
+        raise ValueError(
+            f"FP32 partial span must be below 2 GiB per group, got {span_bytes} bytes "
+            f"for split_k={split_k}, M={m}, groups={groups}, N={n}"
+        )
+    return torch.empty((split_k, m, cols), device=device, dtype=torch.float32)
 
 
 __all__ = [
