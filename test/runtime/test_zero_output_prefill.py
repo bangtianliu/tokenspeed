@@ -587,7 +587,10 @@ def test_drafter_future_inputs_keep_original_request_rows():
         runtime_states=SimpleNamespace(
             future_input_map=future_inputs,
             valid_cache_lengths=torch.zeros(6, dtype=torch.int32),
-            mark_spec_candidates_drafted=lambda rows: drafted.extend(rows.tolist()),
+            commit_drafted_candidates=lambda rows, tokens: (
+                future_inputs.__setitem__(rows, tokens.to(torch.int32)),
+                drafted.extend(rows.tolist()),
+            ),
             input_vocab_size=64,
             vocab_size=64,
         ),

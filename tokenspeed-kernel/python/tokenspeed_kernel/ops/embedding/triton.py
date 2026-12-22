@@ -1375,6 +1375,111 @@ def vocab_shard_embedding(weight, indices, org_range, num_org_padding, added_ran
     return out
 
 
+@triton.jit(
+    do_not_specialize=[
+        "WS",
+        "ANCHOR_STRIDE",
+        "ORG_START",
+        "ORG_END",
+        "ADDED_START",
+        "ADDED_END",
+        "ADDED_OFFSET",
+    ]
+)
+def _vocab_shard_block_mask_embedding_kernel(
+    W,
+    ANCHOR_IDS,
+    MASK_EMBED,
+    O,
+    WS,
+    ANCHOR_STRIDE,
+    ORG_START,
+    ORG_END,
+    ADDED_START,
+    ADDED_END,
+    ADDED_OFFSET,
+    WIDTH: tl.constexpr,
+    D: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req = row // WIDTH
+    pos = row % WIDTH
+    d = tl.arange(0, B)
+    if pos == 0:
+        index = tl.load(ANCHOR_IDS + req * ANCHOR_STRIDE).to(tl.int64)
+        original = (index >= ORG_START) & (index < ORG_END)
+        added = (index >= ADDED_START) & (index < ADDED_END)
+        local = tl.where(original, index - ORG_START, index - ADDED_OFFSET)
+        value = tl.load(W + local * WS + d, (original | added) & (d < D), 0.0)
+    else:
+        value = tl.load(MASK_EMBED + d, d < D)
+    tl.store(O + row * D + d, value, d < D)
+
+
+@register_kernel(
+    "embedding",
+    "vocab_shard_block_mask_embedding",
+    name="triton_vocab_shard_block_mask_embedding",
+    solution="triton",
+    signatures=[
+        format_signature(weight=dense_tensor_format(dtype))
+        for dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ],
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    priority=Priority.PORTABLE,
+)
+def vocab_shard_block_mask_embedding(
+    weight: torch.Tensor,
+    anchor_ids: torch.Tensor,
+    mask_embedding: torch.Tensor,
+    block_width: int,
+    org_range: tuple[int, int],
+    num_org_padding: int,
+    added_range: tuple[int, int],
+) -> torch.Tensor:
+    """Gather this shard's anchor row at position 0 of each block and fill
+    positions ``1..block_width-1`` with ``mask_embedding`` in one launch.
+
+    Args:
+        weight: Floating ``[local_capacity, D]`` shard with contiguous columns.
+        anchor_ids: 1-D integer anchor IDs of length ``bs`` on GPU.
+        mask_embedding: Contiguous 1-D ``[D]`` mask-token partial embedding.
+        block_width: Number of tokens per draft block (>= 1).
+        org_range: Global ``(start, end)`` of the shard's original rows.
+        num_org_padding: Padding rows between the original and added rows.
+        added_range: Global ``(start, end)`` of the shard's added rows.
+
+    Returns:
+        ``[bs * block_width, D]`` partial embeddings in ``weight.dtype``.
+    """
+    bs = anchor_ids.shape[0]
+    out = torch.empty(
+        (bs * block_width, weight.shape[1]), dtype=weight.dtype, device=weight.device
+    )
+    org_start, org_end = org_range
+    added_start, added_end = added_range
+    if bs > 0:
+        _vocab_shard_block_mask_embedding_kernel[(bs * block_width,)](
+            weight,
+            anchor_ids,
+            mask_embedding,
+            out,
+            weight.stride(0),
+            anchor_ids.stride(0),
+            org_start,
+            org_end,
+            added_start,
+            added_end,
+            added_start - (org_end - org_start) - num_org_padding,
+            block_width,
+            weight.shape[1],
+            triton.next_power_of_2(weight.shape[1]),
+            num_warps=4,
+        )
+    return out
+
+
 @register_kernel(
     "embedding",
     "mxfp8_embedding",

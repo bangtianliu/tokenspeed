@@ -1149,9 +1149,16 @@ def test_context_cache_ownership_preserves_prefix_lengths(
     drafter.context_locs_buf = torch.zeros(4, dtype=torch.int64)
     drafter._write_native_cache = mock.Mock()
     locations = torch.arange(4, dtype=torch.int64)
+    import types
+
+    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+
     backend = SimpleNamespace(
         draft_write_locations_uniform=lambda out, starts, width: out.copy_(locations),
         extend_span_locations=lambda: locations,
+    )
+    backend.draft_decode_cache_prep = types.MethodType(
+        AttentionBackend.draft_decode_cache_prep, backend
     )
     # The write locations come from the DRAFT's own router: the pages belong
     # to the draft's cache group, which is a group of its own when its

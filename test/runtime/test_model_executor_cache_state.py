@@ -239,7 +239,12 @@ def test_draft_final_step_follows_the_complete_drafter_run():
     executor.runtime_states = SimpleNamespace(
         future_input_map=_FutureInputMap(),
         valid_cache_lengths=torch.zeros(1, dtype=torch.int32),
-        mark_spec_candidates_drafted=lambda _rows: events.append("candidates-real"),
+        commit_drafted_candidates=lambda rows, tokens: (
+            executor.runtime_states.future_input_map.__setitem__(
+                rows, tokens.to(torch.int32)
+            ),
+            events.append("candidates-real"),
+        ),
         vocab_size=32,
     )
     executor.nan_guard = SimpleNamespace(

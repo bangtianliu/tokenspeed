@@ -409,6 +409,7 @@ __all__ = [
     "apply_k_rope",
     "apply_rope",
     "apply_rope_mla",
+    "vocab_shard_block_mask_embedding",
     "vocab_shard_embedding",
 ]
 
@@ -528,3 +529,83 @@ def vocab_shard_embedding(
         solution=None,
     )
     return kernel(weight, indices, org_range, num_org_padding, added_range)
+
+
+def vocab_shard_block_mask_embedding(
+    weight: torch.Tensor,
+    anchor_ids: torch.Tensor,
+    mask_embedding: torch.Tensor,
+    block_width: int,
+    org_range: tuple[int, int],
+    num_org_padding: int,
+    added_range: tuple[int, int],
+) -> torch.Tensor:
+    """Gather one vocabulary shard's anchor embeddings and fill mask rows.
+
+    Row ``0`` of each ``block_width``-token block gathers ``anchor_ids`` from
+    ``weight`` with the same shard masking as :func:`vocab_shard_embedding`;
+    rows ``1..block_width-1`` copy ``mask_embedding``.
+
+    Args:
+        weight: Floating ``[local_capacity, D]`` shard with contiguous columns.
+        anchor_ids: 1-D integer anchor IDs of length ``bs`` on the shard's GPU.
+        mask_embedding: Contiguous 1-D ``[D]`` mask-token partial embedding.
+        block_width: Tokens per draft block (>= 1).
+        org_range: Global ``(start, end)`` of the shard's original rows.
+        num_org_padding: Padding rows between the original and added rows.
+        added_range: Global ``(start, end)`` of the shard's added rows.
+
+    Returns:
+        ``[bs * block_width, D]`` partial embeddings in ``weight.dtype``.
+    """
+    org_start, org_end = org_range
+    added_start, added_end = added_range
+    if weight.ndim != 2 or weight.stride(1) != 1 or not weight.is_floating_point():
+        raise ValueError(
+            "vocabulary shard weight must be floating [rows, D] with contiguous columns"
+        )
+    if not (0 <= org_start <= org_end and 0 <= added_start <= added_end):
+        raise ValueError("vocabulary shard ranges must be ordered and non-negative")
+    if (org_end - org_start) + num_org_padding + (
+        added_end - added_start
+    ) > weight.shape[0]:
+        raise ValueError("vocabulary shard ranges exceed the weight's rows")
+    if (
+        anchor_ids.ndim != 1
+        or not anchor_ids.is_cuda
+        or anchor_ids.dtype not in (torch.int32, torch.int64)
+        or weight.device != anchor_ids.device
+    ):
+        raise ValueError(
+            "vocabulary shard block gather requires colocated 1-D GPU anchor IDs"
+        )
+    if (
+        mask_embedding.ndim != 1
+        or not mask_embedding.is_contiguous()
+        or mask_embedding.shape[0] != weight.shape[1]
+        or mask_embedding.device != weight.device
+    ):
+        raise ValueError(
+            "mask_embedding must be a contiguous 1-D [D] tensor on weight's device"
+        )
+    if mask_embedding.dtype != weight.dtype:
+        mask_embedding = mask_embedding.to(weight.dtype)
+    if block_width < 1:
+        raise ValueError(f"block_width must be >= 1, got {block_width}")
+    kernel = select_kernel(
+        "embedding",
+        "vocab_shard_block_mask_embedding",
+        format_signature(weight=dense_tensor_format(weight.dtype)),
+        traits=None,
+        override=None,
+        solution=None,
+    )
+    return kernel(
+        weight,
+        anchor_ids,
+        mask_embedding,
+        block_width,
+        org_range,
+        num_org_padding,
+        added_range,
+    )

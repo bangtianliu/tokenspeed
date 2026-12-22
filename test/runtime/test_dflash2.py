@@ -1140,3 +1140,36 @@ def test_draft_capture_does_not_replace_persistent_residual(monkeypatch, initial
     assert not residual.any()
     if buffer is not None:
         assert torch.all(buffer == 3)
+
+
+def test_vocab_parallel_embedding_partial_block_mask_lookup_cpu() -> None:
+    """VocabParallelEmbedding.partial_block_mask_lookup matches per-anchor
+    _partial_lookup at position 0 and mask_embedding at positions 1..width-1."""
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    for tp_rank in (0, 1):
+        emb = VocabParallelEmbedding(
+            1026,
+            8,
+            params_dtype=torch.float32,
+            org_num_embeddings=1010,
+            padding_size=64,
+            tp_rank=tp_rank,
+            tp_size=2,
+            tp_group=(0, 1),
+        )
+        with torch.no_grad():
+            emb.weight.copy_(
+                torch.arange(emb.weight.numel(), dtype=torch.float32).view_as(
+                    emb.weight
+                )
+            )
+        anchors = torch.tensor([0, 512, 1015, 2000], dtype=torch.int32)
+        mask = torch.linspace(-1.0, 1.0, 8, dtype=torch.float32)
+        got = emb.partial_block_mask_lookup(anchors, mask, 4)
+        want = torch.empty((4, 4, 8), dtype=torch.float32)
+        want[:, 0] = emb._partial_lookup(anchors)
+        want[:, 1:] = mask
+        assert torch.equal(got, want.view(16, 8))

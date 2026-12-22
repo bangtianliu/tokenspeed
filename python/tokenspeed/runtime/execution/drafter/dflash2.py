@@ -87,6 +87,7 @@ class DFlash2(DFlash):
         self.output_multiplier = self.model.output_multiplier
         self.final_logit_softcapping = self.model.final_logit_softcapping
         self.candidate_logits_processor: LogitsProcessor | None = None
+        self._anchor_vocab_limit = self.draft_vocab_size - 1
         self.candidate_topk: VocabParallelTopK | None = None
 
         # The walk's per-request sampling parameters. Until the flag binds the
@@ -273,6 +274,8 @@ class DFlash2(DFlash):
         draft_hidden: torch.Tensor,
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
+        *,
+        prepared_anchor_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_states = draft_hidden[:, 1:, :]
         batch_size, num_steps, _ = hidden_states.shape
@@ -291,7 +294,11 @@ class DFlash2(DFlash):
             scores = scores.view(batch_size, num_steps, top_k, top_k)
         else:
             anchor_token_ids = (
-                block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
+                prepared_anchor_ids
+                if prepared_anchor_ids is not None
+                else block_ids[:, 0]
+                .to(torch.int64)
+                .clamp(0, self.draft_vocab_size - 1)
             )
             candidate_ids, unary_logits = self._compute_candidates(
                 hidden_states.reshape(-1, self.hidden_size)

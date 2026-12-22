@@ -879,6 +879,37 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} owns no draft write locations"
         )
 
+    def draft_decode_cache_prep(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        valid_cache_lengths: torch.Tensor,
+        accept_lengths: torch.Tensor,
+        positions: torch.Tensor,
+        draft_seq_lens: torch.Tensor,
+        starts_buf: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """Update ``draft_seq_lens`` and resolve ``num_tokens`` uniform draft
+        write locations per decode request.
+
+        Subclasses backed by a CUDA page table (e.g. :class:`PagedAttentionRouter`)
+        may fuse both steps into one kernel launch while preserving identical
+        slot and length semantics.
+        """
+        bs = req_pool_indices.shape[0]
+        old_lens = valid_cache_lengths.index_select(0, req_pool_indices).to(torch.int32)
+        takes = accept_lengths[:bs].to(torch.int64).clamp(0, num_tokens)
+        row_starts = torch.arange(bs, device=positions.device, dtype=torch.int64) * num_tokens
+        last_idx = row_starts + (takes - 1).clamp_min(0)
+        last_pos = positions.index_select(0, last_idx).to(torch.int32)
+        draft_seq_lens[:bs].copy_(torch.where(takes > 0, last_pos + 1, old_lens))
+        starts = starts_buf[:bs]
+        starts.copy_(positions[: bs * num_tokens : num_tokens])
+        self.draft_write_locations_uniform(out_cache_loc, starts, num_tokens)
+        return out_cache_loc
+
     def publish_draft_step_locations(
         self, cache_start: torch.Tensor, num_tokens: int
     ) -> torch.Tensor:

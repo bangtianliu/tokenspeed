@@ -198,7 +198,7 @@ def fused_decode_input_prep(
     )
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["max_draft_prefix", "anchor_vocab_limit"])
 def dflash_prepare_decode_kernel(
     output_tokens_ptr,
     accept_lengths_ptr,
@@ -208,14 +208,17 @@ def dflash_prepare_decode_kernel(
     block_end_lens_ptr,
     block_ids_ptr,
     block_positions_ptr,
+    anchor_token_ids_ptr,
     verify_width: tl.constexpr,
     draft_query_width: tl.constexpr,
     max_draft_prefix,
+    anchor_vocab_limit,
+    WRITE_ANCHOR_IDS: tl.constexpr,
     block_ids_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    req_idx = tl.program_id(0)
-    pool_idx = tl.load(req_pool_indices_ptr + req_idx)
+    req_idx = tl.program_id(0).to(tl.int64)
+    pool_idx = tl.load(req_pool_indices_ptr + req_idx).to(tl.int64)
     accept_len = tl.load(accept_lengths_ptr + req_idx)
     old_len = tl.load(valid_cache_lengths_ptr + pool_idx)
     prefix_len = old_len + accept_len
@@ -223,11 +226,16 @@ def dflash_prepare_decode_kernel(
     tl.store(draft_seq_lens_ptr + req_idx, prefix_len)
     tl.store(block_end_lens_ptr + req_idx, prefix_len + draft_query_width)
 
-    safe_accept = tl.minimum(tl.maximum(accept_len, 1), verify_width)
+    safe_accept = tl.minimum(tl.maximum(accept_len, 1), verify_width).to(tl.int64)
     current_token = tl.load(
         output_tokens_ptr + req_idx * verify_width + safe_accept - 1
     )
     tl.store(block_ids_ptr + req_idx * block_ids_stride, current_token)
+    if WRITE_ANCHOR_IDS:
+        anchor_id = tl.minimum(
+            tl.maximum(current_token.to(tl.int64), 0), anchor_vocab_limit
+        )
+        tl.store(anchor_token_ids_ptr + req_idx, anchor_id)
 
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < draft_query_width
@@ -251,10 +259,14 @@ def dflash_prepare_decode(
     verify_width: int,
     draft_query_width: int,
     max_draft_prefix: int,
+    *,
+    anchor_token_ids: torch.Tensor | None,
+    anchor_vocab_limit: int,
 ) -> None:
     """Advance the DFLASH block anchor in one launch: the committed prefix
     length (clamped to the draft table's capacity), the block-end length
-    (prefix plus ``draft_query_width``), the anchor token, and the
+    (prefix plus ``draft_query_width``), the anchor token (and optional
+    clamped int64 ``anchor_token_ids`` for the selector), and the
     block's positions. Write locations are NOT computed here — the drafter
     publishes the block window through the draft router
     (``publish_draft_step_locations``), the single slot-math owner."""
@@ -270,11 +282,100 @@ def dflash_prepare_decode(
         block_end_lens,
         block_ids,
         block_positions,
+        anchor_token_ids if anchor_token_ids is not None else block_positions,
         verify_width=verify_width,
         draft_query_width=draft_query_width,
         max_draft_prefix=max_draft_prefix,
+        anchor_vocab_limit=anchor_vocab_limit,
+        WRITE_ANCHOR_IDS=anchor_token_ids is not None,
         block_ids_stride=block_ids.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
+    )
+
+
+@triton.jit(do_not_specialize=["max_pages", "uniform_input_length"])
+def dflash_decode_cache_prep_kernel(
+    req_pool_indices_ptr,  # [batch_size]
+    valid_cache_lengths_ptr,  # [req_pool_size + 1]
+    accept_lengths_ptr,  # [batch_size]
+    positions_ptr,  # [batch_size * uniform_input_length]
+    page_table_ptr,  # [batch_size, max_pages], batch-ordered
+    draft_seq_lens_ptr,  # [batch_size] int32, out
+    out_cache_loc_ptr,  # [batch_size * uniform_input_length] int64, out
+    uniform_input_length,  # runtime: verify width (spec_num_tokens)
+    page_size: tl.constexpr,
+    max_pages,  # runtime: page table width
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Fuse decode-only DFLASH prefix-length advance and context slot resolve.
+
+    Replaces ``valid_cache_lengths.index_select`` + ``to(int32)`` + ``add`` +
+    ``starts.copy_(positions[::width])`` + ``compute_out_cache_loc_uniform``
+    with one launch.
+    """
+    tl.static_assert(out_cache_loc_ptr.dtype.element_ty == tl.int64)
+    req_idx = tl.program_id(0).to(tl.int64)
+    pool_idx = tl.load(req_pool_indices_ptr + req_idx).to(tl.int64)
+    old_len = tl.load(valid_cache_lengths_ptr + pool_idx).to(tl.int32)
+    accepted = tl.load(accept_lengths_ptr + req_idx).to(tl.int32)
+    takes = tl.minimum(tl.maximum(accepted, 0), uniform_input_length)
+    last_pos_idx = req_idx * uniform_input_length.to(tl.int64) + tl.maximum(
+        takes - 1, 0
+    ).to(tl.int64)
+    last_pos = tl.load(positions_ptr + last_pos_idx).to(tl.int32)
+    tl.store(draft_seq_lens_ptr + req_idx, tl.where(takes > 0, last_pos + 1, old_len))
+
+    width = uniform_input_length.to(tl.int64)
+    output_offset = req_idx * width
+    cache_start = tl.load(positions_ptr + output_offset).to(tl.int64)
+
+    num_blocks = tl.cdiv(uniform_input_length, BLOCK_SIZE)
+    for block_idx in range(num_blocks):
+        block_start = block_idx * BLOCK_SIZE
+        token_offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = token_offsets < uniform_input_length
+        positions = cache_start + token_offsets.to(tl.int64)
+        page_indices = positions // page_size
+        overflow = page_indices >= max_pages
+        page_indices = tl.minimum(page_indices, max_pages - 1)
+        offsets_in_page = positions % page_size
+        page_ptrs = page_table_ptr + req_idx * max_pages + page_indices
+        page_ids = tl.load(page_ptrs, mask=mask, other=0).to(tl.int64)
+        cache_locs = page_ids * page_size + offsets_in_page
+        cache_locs = tl.where(overflow | (page_ids <= 0), 0, cache_locs)
+        tl.store(
+            out_cache_loc_ptr + output_offset + token_offsets, cache_locs, mask=mask
+        )
+
+
+def dflash_decode_cache_prep(
+    req_pool_indices: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    accept_lengths: torch.Tensor,
+    positions: torch.Tensor,
+    page_table: torch.Tensor,
+    draft_seq_lens: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    uniform_input_length: int,
+    page_size: int,
+) -> None:
+    """Fused decode-only DFLASH prefix-length advance and context slot resolve."""
+    batch_size = req_pool_indices.shape[0]
+    if batch_size == 0:
+        return
+    max_pages = page_table.shape[1]
+    dflash_decode_cache_prep_kernel[(batch_size,)](
+        req_pool_indices,
+        valid_cache_lengths,
+        accept_lengths,
+        positions,
+        page_table,
+        draft_seq_lens,
+        out_cache_loc,
+        uniform_input_length,
+        page_size=page_size,
+        max_pages=max_pages,
+        BLOCK_SIZE=128,
     )
 
 

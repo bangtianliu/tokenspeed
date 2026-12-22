@@ -131,6 +131,7 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
     block_end = torch.empty(4, dtype=torch.int32, device="cuda")
     block_ids = torch.zeros(4, width, dtype=torch.int32, device="cuda")
     positions = torch.empty(4, width, dtype=torch.int64, device="cuda")
+    anchor_ids = torch.empty(4, dtype=torch.int64, device="cuda")
     dflash_prepare_decode(
         output_tokens.view(-1),
         accept_lengths,
@@ -143,6 +144,8 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
         verify_width=verify,
         draft_query_width=width,
         max_draft_prefix=96,
+        anchor_token_ids=anchor_ids,
+        anchor_vocab_limit=1000,
     )
     expected = torch.minimum(valid[slots] + accept_lengths, torch.tensor(96).cuda())
     assert torch.equal(prefix, expected.int())

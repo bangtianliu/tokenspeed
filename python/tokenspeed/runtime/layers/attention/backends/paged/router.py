@@ -983,6 +983,50 @@ class CacheGroupRouter(AttentionBackend):
         out[: bs * num_tokens].copy_(locs.reshape(-1))
         return out
 
+    def draft_decode_cache_prep(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        valid_cache_lengths: torch.Tensor,
+        accept_lengths: torch.Tensor,
+        positions: torch.Tensor,
+        draft_seq_lens: torch.Tensor,
+        starts_buf: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        if out_cache_loc.dtype != GROUP_WRITE_SLOT_DTYPE:
+            raise ValueError("draft write slots require an int64 destination")
+        view = self.draft_history_view()
+        if view.table.is_cuda:
+            from tokenspeed.runtime.execution.cache_loc_kernel import (
+                dflash_decode_cache_prep,
+            )
+
+            bs = req_pool_indices.shape[0]
+            dflash_decode_cache_prep(
+                req_pool_indices=req_pool_indices,
+                valid_cache_lengths=valid_cache_lengths,
+                accept_lengths=accept_lengths[:bs],
+                positions=positions,
+                page_table=view.table,
+                draft_seq_lens=draft_seq_lens[:bs],
+                out_cache_loc=out_cache_loc,
+                uniform_input_length=num_tokens,
+                page_size=view.page_size,
+            )
+            return out_cache_loc
+        return super().draft_decode_cache_prep(
+            req_pool_indices=req_pool_indices,
+            valid_cache_lengths=valid_cache_lengths,
+            accept_lengths=accept_lengths,
+            positions=positions,
+            draft_seq_lens=draft_seq_lens,
+            starts_buf=starts_buf,
+            out_cache_loc=out_cache_loc,
+            num_tokens=num_tokens,
+        )
+
     def publish_draft_step_locations(
         self, cache_start: torch.Tensor, num_tokens: int
     ) -> torch.Tensor:

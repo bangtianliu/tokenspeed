@@ -46,6 +46,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
     active_forward,
 )
 from tokenspeed.runtime.execution.cache_loc_kernel import (
+    dflash_decode_cache_prep,
     dflash_prepare_decode,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -97,6 +98,20 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 logger = get_colorful_logger(__name__)
+
+
+def vocab_shard_ranges(
+    embedding: VocabParallelEmbedding,
+) -> tuple[tuple[int, int], int, tuple[int, int]]:
+    """``embedding``'s shard ranges as the vocab-shard gather kernels take
+    them: the original vocab range, the padding after it, and the added
+    vocab range (see ``VocabParallelEmbeddingShardIndices``)."""
+    shard = embedding.shard_indices
+    return (
+        (shard.org_vocab_start_index, shard.org_vocab_end_index),
+        shard.num_org_vocab_padding,
+        (shard.added_vocab_start_index, shard.added_vocab_end_index),
+    )
 
 
 @dataclass(frozen=True)
@@ -418,6 +433,10 @@ class DFlash(BaseDrafter):
             dtype=torch.int32,
             device=self.device,
         )
+        self.anchor_token_ids_buf = torch.empty(
+            (max_bs,), dtype=torch.int64, device=self.device
+        )
+        self._anchor_vocab_limit: int | None = None
         self.block_positions_buf = torch.empty(
             (max_bs, self.draft_query_width), dtype=torch.int64, device=self.device
         )
@@ -848,10 +867,10 @@ class DFlash(BaseDrafter):
         accept_lengths: torch.Tensor,
     ) -> None:
         """Advance accepted history and write context only when the drafter owns it."""
-        self._update_draft_prefix_lengths(base_ctx, accept_lengths)
         if base_ctx.dspark_context_producer is not None:
             # The configured producer writes during target forward, before this
             # call on the same stream. Missing production is not a fallback mode.
+            self._update_draft_prefix_lengths(base_ctx, accept_lengths)
             return
 
         hidden = logits_output.hidden_states
@@ -871,10 +890,34 @@ class DFlash(BaseDrafter):
                 f"bs={base_ctx.bs}, num_extends={base_ctx.num_extends}."
             )
         if base_ctx.input_num_tokens == 0:
+            self._update_draft_prefix_lengths(base_ctx, accept_lengths)
             return
 
-        self._prepare_proposal_features(base_ctx, hidden, accept_lengths)
         positions = self.input_buffers.positions_buf[: base_ctx.input_num_tokens]
+        bs = base_ctx.bs
+        width = self.spec_num_tokens
+        if base_ctx.num_extends == 0 and base_ctx.input_num_tokens == bs * width:
+            cache_locs = self.attn_backend.draft_decode_cache_prep(
+                req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
+                valid_cache_lengths=self.runtime_states.valid_cache_lengths,
+                accept_lengths=accept_lengths[:bs],
+                positions=positions,
+                draft_seq_lens=self.draft_seq_lens_buf[:bs],
+                starts_buf=self.context_starts_buf,
+                out_cache_loc=self.context_locs_buf,
+                num_tokens=width,
+            )
+            self._prepare_proposal_features(base_ctx, hidden, accept_lengths)
+            self._write_native_cache(
+                hidden,
+                positions,
+                cache_locs[: base_ctx.input_num_tokens],
+                decode_only=True,
+            )
+            return
+
+        self._update_draft_prefix_lengths(base_ctx, accept_lengths)
+        self._prepare_proposal_features(base_ctx, hidden, accept_lengths)
         cache_locs = self._context_cache_locations(base_ctx)
         self._write_native_cache(
             hidden,
@@ -1575,12 +1618,23 @@ class DFlash(BaseDrafter):
         ctx = self._block_context(bs, metadata_num_extends)
 
         flat_ids = block_ids.reshape(-1)
-        input_embeds = self._first_layer_embeds(flat_ids)
-        if self.mask_embedding_partial is not None:
-            # Row 0 is the anchor; every later row is the mask token.
-            input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
-                self.mask_embedding_partial
+        if (
+            self.mask_embedding_partial is not None
+            and self._first_layer_input == "partial"
+            and isinstance(self.embed_tokens, VocabParallelEmbedding)
+        ):
+            input_embeds = self.embed_tokens.partial_block_mask_lookup(
+                block_ids[:, 0],
+                self.mask_embedding_partial,
+                self.draft_query_width,
             )
+        else:
+            input_embeds = self._first_layer_embeds(flat_ids)
+            if self.mask_embedding_partial is not None:
+                # Row 0 is the anchor; every later row is the mask token.
+                input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
+                    self.mask_embedding_partial
+                )
 
         with torch.inference_mode():
             logits_output = self.draft_model_runner.forward(
@@ -1599,7 +1653,17 @@ class DFlash(BaseDrafter):
         draft_hidden = draft_hidden.view(bs, self.draft_query_width, self.hidden_size)
 
         next_tokens = self.next_tokens_buf[:bs]
-        return self._sample_block(draft_hidden, block_ids, next_tokens)
+        prepared_anchor_ids = (
+            self.anchor_token_ids_buf[:bs]
+            if prepared and self._anchor_vocab_limit is not None
+            else None
+        )
+        return self._sample_block(
+            draft_hidden,
+            block_ids,
+            next_tokens,
+            prepared_anchor_ids=prepared_anchor_ids,
+        )
 
     def _block_context(self, bs: int, num_extends: int) -> ForwardContext:
         """The block forward's context: ``bs`` requests of the draft query width."""
@@ -1624,6 +1688,8 @@ class DFlash(BaseDrafter):
         draft_hidden: torch.Tensor,
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
+        *,
+        prepared_anchor_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
         next_tokens[:, 0] = block_ids[:, 0]
@@ -1860,6 +1926,16 @@ class DFlash(BaseDrafter):
                 verify_width=self.spec_num_tokens,
                 draft_query_width=self.draft_query_width,
                 max_draft_prefix=max_draft_prefix,
+                anchor_token_ids=(
+                    self.anchor_token_ids_buf[:bs]
+                    if self._anchor_vocab_limit is not None
+                    else None
+                ),
+                anchor_vocab_limit=(
+                    self._anchor_vocab_limit
+                    if self._anchor_vocab_limit is not None
+                    else 0
+                ),
             )
             return self._draft_native(current_tokens, prepared=True)
 

@@ -390,10 +390,13 @@ def test_runtime_states_image_whether_the_candidates_are_real(candidates_real):
     landed without them -- whose stale candidate columns must not be verified."""
     states = _runtime_states(draft_probs=False, trees=False, history=False)
     width = states.future_input_map.shape[1]
-    states.future_input_map[3] = torch.arange(1, width + 1)
     if candidates_real:
-        states.mark_spec_candidates_drafted(torch.tensor([3]))
+        states.commit_drafted_candidates(
+            torch.tensor([3], dtype=torch.int64),
+            torch.arange(1, width + 1, dtype=torch.int32).unsqueeze(0),
+        )
     else:
+        states.future_input_map[3] = torch.arange(1, width + 1)
         states.reset_states(torch.tensor([3]), torch.tensor([40], dtype=torch.int32))
     assert bool(states.spec_candidates_ready[3]) is candidates_real
     states.spec_candidates_ready[7] = not candidates_real  # the new slot's past

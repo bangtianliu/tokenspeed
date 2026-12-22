@@ -539,6 +539,47 @@ class VocabParallelEmbedding(torch.nn.Module):
             return all_reduce(output_parallel, self.tp_group)
         return output_parallel
 
+    def partial_block_mask_lookup(
+        self,
+        anchor_ids: torch.Tensor,
+        mask_embedding: torch.Tensor,
+        block_width: int,
+    ) -> torch.Tensor:
+        """This rank's partial embeddings for ``bs`` blocks of ``block_width``
+        tokens whose row 0 is ``anchor_ids`` and rows ``1..block_width-1`` are
+        ``mask_embedding``."""
+        if self.tp_size > 1 and self._fused_shard_gather(anchor_ids):
+            from tokenspeed_kernel.ops.embedding import (
+                vocab_shard_block_mask_embedding,
+            )
+
+            return vocab_shard_block_mask_embedding(
+                self.weight,
+                anchor_ids,
+                mask_embedding,
+                block_width,
+                (
+                    self.shard_indices.org_vocab_start_index,
+                    self.shard_indices.org_vocab_end_index,
+                ),
+                self.shard_indices.num_org_vocab_padding,
+                (
+                    self.shard_indices.added_vocab_start_index,
+                    self.shard_indices.added_vocab_end_index,
+                ),
+            )
+        bs = anchor_ids.shape[0]
+        anchor_embeds = self._partial_lookup(anchor_ids)
+        out = torch.empty(
+            (bs, block_width, anchor_embeds.shape[-1]),
+            dtype=anchor_embeds.dtype,
+            device=anchor_embeds.device,
+        )
+        out[:, 0].copy_(anchor_embeds)
+        if block_width > 1:
+            out[:, 1:].copy_(mask_embedding)
+        return out.view(bs * block_width, -1)
+
     def _partial_lookup(self, input_: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard's contribution to every row of ``input_``:
         the embedding of ids inside the shard, zero rows for the others. The
