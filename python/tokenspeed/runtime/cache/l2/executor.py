@@ -205,6 +205,24 @@ def allocate_blob_arena(rows: int, nbytes: int) -> torch.Tensor:
     return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
 
 
+def _write_stream_priority() -> int | None:
+    """Highest stream priority on AMD so write-backs use a separate queue pool.
+
+    HIP shares hardware queues among streams of one priority, and a store ahead
+    of the default or execution stream's packets holds up the next step. CUDA
+    keeps the default priority.
+    """
+    if not device_module.is_available() or not current_platform().is_amd:
+        return None
+    low_priority, high_priority = device_module.Stream.priority_range()
+    if low_priority == high_priority or high_priority == 0:
+        raise RuntimeError(
+            f"AMD device priority range ({low_priority}, {high_priority}) cannot "
+            "isolate write stream from normal-priority queues"
+        )
+    return high_priority
+
+
 class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
@@ -595,7 +613,7 @@ class HostCacheExecutor:
         # fences nothing and never holds up the round. An L2
         # load's consumers are fenced per layer by the tracker events; a
         # restore's by its ACK.
-        self.write_stream = new_cache_stream(None)
+        self.write_stream = new_cache_stream(_write_stream_priority())
         self.load_stream = new_cache_stream(load_stream_priority())
         # Both streams consume these immutable tables; the kernel backend
         # publishes them to the Device once. One geometry per Host buffer.

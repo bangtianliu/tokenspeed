@@ -72,13 +72,10 @@ def load_stream_priority() -> int | None:
 
 
 def new_cache_stream(priority: int | None):
-    """A dedicated transfer stream, at ``priority`` when the device supports it."""
+    """A dedicated transfer stream, at ``priority`` when explicitly requested."""
     if priority is None:
         return device_module.Stream()
-    try:
-        return device_module.Stream(priority=priority)
-    except (RuntimeError, TypeError):
-        return device_module.Stream()
+    return device_module.Stream(priority=priority)
 
 
 _PROC_SELF_CGROUP = Path("/proc/self/cgroup")
