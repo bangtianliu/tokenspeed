@@ -44,7 +44,7 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.mailbox import STUCK_WORDS
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import LAYER_SLOTS, Plan
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import FCD_OFF, LAYER_SLOTS, Plan
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.trace import TICK_NS
 
 # Ticks a second of the realtime clock that the polls read (s_memrealtime).
@@ -189,7 +189,7 @@ def stages_at(plan: Plan, cta: int, region: str) -> list[str]:
         s.name
         for s in plan.stages
         if region in s.reads
-        and ((cta - s.base) % plan.grid < s.tasks or s.tasks > plan.grid)
+        and any(t.startswith(f"{s.name}#") for t in tasks_on(plan, cta))
     ]
 
 
@@ -198,6 +198,13 @@ def tasks_on(plan: Plan, cta: int) -> list[str]:
     (tasks wrap the grid from the stage's base)."""
     out = []
     for s in plan.stages:
+        if s.fcd != FCD_OFF:
+            out += [
+                f"{s.name}#{t}"
+                for t in range(s.tasks)
+                if plan.stage_cta(s.name, t) == cta
+            ]
+            continue
         for task in range((cta - s.base) % plan.grid, s.tasks, plan.grid):
             out.append(f"{s.name}#{task}")
     return out

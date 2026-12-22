@@ -42,7 +42,11 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import get_wmma_layout
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel.gemv import WEIGHT_CACHE, lds_barrier
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.gemv import (
+    WEIGHT_CACHE,
+    lds_barrier,
+    tensor_wait,
+)
 
 cdna5 = gl.amd.cdna5
 ROWS = gl.constexpr(16)  # WMMA rows: a task's activation rows, zero padded
@@ -183,13 +187,14 @@ def wait_step(later, AHEAD: gl.constexpr):
     """Wait for this wave's part of the due step when ``later`` (at most
     ``AHEAD - 1``, a runtime value) steps were issued after it, then meet
     at a barrier: every wave's part has landed and every wave is done with
-    the previous step's buffer, which the caller may now issue into."""
+    the previous step's buffer, which the caller may now issue into. A step
+    is two TDM loads (:func:`issue_step`)."""
     if later >= AHEAD - 1:
-        cdna5.tdm.async_wait(2 * (AHEAD - 1))
+        tensor_wait(2 * (AHEAD - 1))
     else:
         for d in gl.static_range(AHEAD - 1):
             if later == d:
-                cdna5.tdm.async_wait(2 * d)
+                tensor_wait(2 * d)
     lds_barrier()
 
 
@@ -258,7 +263,7 @@ def gemv(x_smem, xs_smem, w_desc, s_desc, w_ring, s_ring, n0, k0):
     acc = zeros(w_ring)
     for t in gl.static_range(STEPS):
         # Steps t .. t + AHEAD - 1 are in flight, two loads each.
-        cdna5.tdm.async_wait(2 * _later(t, AHEAD, STEPS))
+        tensor_wait(2 * _later(t, AHEAD, STEPS))
         lds_barrier()
         if t + AHEAD < STEPS:
             # Into step t - 1's buffer.

@@ -32,8 +32,11 @@ import pytest
 pytest.importorskip("tokenspeed_kernel_amd")
 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+    FCD_GROUPS,
+    FCD_SPLIT,
     Plan,
     Stage,
+    fcd_cta,
     placement,
 )
 
@@ -270,3 +273,86 @@ def test_poll_bound_changes_the_key_without_changing_layout(
 def test_plan_rejects_poll_bounds_that_do_not_fit(bounds):
     with pytest.raises(ValueError, match="poll_"):
         Plan(grid=1, stages=(), regions=(), rows=1, chain=1, **bounds)
+
+
+def _sentinel_plan(rows: int, regions) -> Plan:
+    return Plan(
+        grid=256,
+        stages=(Stage("produce", 4, 0, writes=("s",) + tuple(n for n, _ in regions)),),
+        regions=regions,
+        rows=rows,
+        chain=1,
+        world=4,
+        sentinels=(("s", 40),),
+        sentinel_rows=16,
+    )
+
+
+def test_plan_sentinel_words_sit_where_no_plan_places_a_region():
+    # Plans of other rows and regions share one scratch: the sentinel area
+    # must not move with them, and their regions start after it.
+    small = _sentinel_plan(3, (("a", 33),))
+    large = _sentinel_plan(16, (("b", 1), ("a", 700)))
+    for plan in (small, large):
+        assert plan.sentinel_word("s") == 0
+        assert plan.sentinel_row_words("s") == small.sentinel_row_words("s")
+        assert plan.sentinel_copy_words("s") == 16 * plan.sentinel_row_words("s")
+        # Two copies of 16 rows, in pairs; every region lies past them.
+        assert plan.sentinel_pairs * 2 == 2 * plan.sentinel_copy_words("s")
+        assert min(plan.offset(n) for n, _ in plan.regions) == plan.sentinel_pairs
+        assert plan.scratch_pairs == plan.sentinel_pairs + plan.rows * plan.row_pairs
+    assert small.sentinel_pairs == large.sentinel_pairs
+    assert small.key != replace(small, sentinel_rows=8).key
+
+
+def test_plan_rejects_sentinel_rows_short_of_its_rows_or_one_rank():
+    with pytest.raises(ValueError, match="sentinel_rows"):
+        replace(_sentinel_plan(16, (("a", 1),)), sentinel_rows=8)
+    with pytest.raises(ValueError, match="more than one rank"):
+        replace(_sentinel_plan(1, (("a", 1),)), world=1)
+    with pytest.raises(ValueError, match="duplicate"):
+        _sentinel_plan(1, (("s", 1),))
+
+
+def _fcd_plan(*stages: Stage) -> Plan:
+    return Plan(grid=256, stages=stages, regions=(), rows=1, chain=1)
+
+
+@pytest.mark.parametrize("group", [0, 1])
+def test_die_group_stage_runs_on_its_group_once_a_task(group):
+    plan = _fcd_plan(Stage("s", 128, 37, fcd=group))
+    ctas = plan.stage_ctas("s")
+    assert len(set(ctas)) == 128
+    assert {c % 8 in FCD_GROUPS[group] for c in ctas} == {True}
+    # In-group index 37 is the group's 2nd CTA of the 10th row of 8.
+    assert ctas[0] == 8 * 9 + FCD_GROUPS[group][1]
+
+
+def test_split_stage_puts_each_digit_on_its_group():
+    # t = (o * 2 + g) * 3 + i: group g, in-group index base + o * 3 + i.
+    plan = _fcd_plan(Stage("s", 24, 4, fcd=FCD_SPLIT, fcd_inner=3))
+    for t in range(24):
+        o, rest = divmod(t, 6)
+        g, i = divmod(rest, 3)
+        assert plan.stage_cta("s", t) == fcd_cta(256, g, 4 + o * 3 + i)
+    assert len(set(plan.stage_ctas("s"))) == 24
+
+
+def test_plan_key_ignores_unset_die_group_fields():
+    plain = _fcd_plan(Stage("s", 4, 0))
+    assert '"fcd"' not in plain.key
+    assert '"fcd"' in _fcd_plan(Stage("s", 4, 0, fcd=0)).key
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        Stage("s", 129, 0, fcd=0),
+        Stage("s", 4, 128, fcd=1),
+        Stage("s", 6, 0, fcd=FCD_SPLIT, fcd_inner=4),
+        Stage("s", 4, 0, fcd=3),
+    ],
+)
+def test_plan_rejects_a_die_group_stage_that_does_not_fit(stage):
+    with pytest.raises(ValueError):
+        _fcd_plan(stage)

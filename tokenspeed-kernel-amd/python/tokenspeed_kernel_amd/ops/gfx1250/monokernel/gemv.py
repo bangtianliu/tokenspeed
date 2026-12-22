@@ -112,6 +112,29 @@ def _in_flight(buffers, tiles):
     return tiles if buffers >= tiles else buffers - 1
 
 
+@gluon.constexpr_function
+def _tensor_wait_asm(n):
+    return f"s_wait_tensorcnt {int(n)}\ns_mov_b32 $0, 0"
+
+
+@gluon.jit
+def tensor_wait(N: gl.constexpr):
+    """Wait until at most ``N`` of this wave's TDM operations are in flight,
+    exactly so: TENSORcnt counts them down in issue order, so ``N`` is the
+    count issued after the awaited one (more issued in between only makes
+    the wait longer, never short).
+
+    ``tdm.async_wait`` is not exact: the update-async-wait-count pass
+    recounts its operand from the TDM operations it finds on every path to
+    the wait, and finds too few, down to 0, when they were issued in another
+    block (a prefetch in an earlier stage's ``if``) or in a loop with a
+    runtime trip count and a conditional issue (a stream's last steps issue
+    nothing). Each step then waited for every load in flight, so a stream
+    ran its steps in series (~1 us a step whatever the tile size or ring
+    depth)."""
+    gl.inline_asm(_tensor_wait_asm(N), "=s", [], gl.int32, is_pure=False)
+
+
 @gluon.jit
 def lds_barrier():
     """Meet the CTA at a barrier that orders LDS only: this wave's LDS
@@ -140,16 +163,40 @@ def prefetch(desc, ring, n0, k0, TILES: gl.constexpr):
         )
 
 
+# Rows of a launch up to which a stage stores its rows with the wave-spread
+# layout (store_rows' SPREAD).
+SPREAD_ROWS = 8
+
+
+@gluon.constexpr_function
+def _rows_layout(bk, num_warps, spread):
+    """``[16, BK]`` layout of :func:`store_rows`.
+
+    ``spread``: 8 values a thread along K, the threads and the waves along
+    K, so every wave loads the whole tile again (16 loads a thread a tile);
+    measured faster in serving at 8 rows (one request's verify, the draft
+    steps). Otherwise the threads over one row's ``BK`` values and then
+    rows, the waves over rows, so a tile loads once (one 16-byte load a
+    thread): the wave-spread layout's loads in flight spill the layer at 16
+    rows. Both store the same LDS bits."""
+    if spread:
+        return gl.BlockedLayout([1, 8], [1, 32], [1, num_warps], [1, 0])
+    k_threads = min(32, int(bk) // 8)
+    return gl.BlockedLayout(
+        [1, 8], [32 // k_threads, k_threads], [num_warps, 1], [1, 0]
+    )
+
+
 @gluon.jit
-def store_rows(x_smem, x, rows, stride, k0):
+def store_rows(x_smem, x, rows, stride, k0, SPREAD: gl.constexpr):
     """Store activation rows ``x[r, k0 ..]`` (BF16, row stride ``stride``,
     ``r < rows``) to ``x_smem`` from :func:`row_buffer`, zeros past
-    ``rows``. The caller meets at a barrier before :func:`gemv`."""
+    ``rows``, in the load layout ``SPREAD`` selects (:func:`_rows_layout`;
+    a stage passes ``rows <= SPREAD_ROWS`` of its plan's rows). The caller
+    meets at a barrier before :func:`gemv`."""
     TILES: gl.constexpr = _tiles(x_smem)
     BK: gl.constexpr = x_smem.shape[1]
-    layout: gl.constexpr = gl.BlockedLayout(
-        [1, 8], [1, 32], [1, gl.num_warps()], [1, 0]
-    )
+    layout: gl.constexpr = _rows_layout(BK, gl.num_warps(), SPREAD)
     r = gl.arange(0, ROWS, gl.SliceLayout(1, layout))
     c = gl.arange(0, BK, gl.SliceLayout(0, layout))
     for t in gl.static_range(TILES):
@@ -162,9 +209,12 @@ def store_rows(x_smem, x, rows, stride, k0):
 
 
 @gluon.jit
-def gemv(x_smem, desc, ring, n0, k0):
+def gemv(x_smem, desc, ring, n0, k0, acc=None):
     """FP32 ``[16, BN]`` sums of the task's rows times weight rows ``n0 ..
     n0 + BN - 1`` over its K range; rows past the task's rows are zero.
+    ``acc``: None, or FP32 ``[16, BN]`` sums in :func:`wmma_layout` to
+    continue (a K range split at a tile boundary then sums bit for bit as
+    one range: the WMMAs accumulate in the same order).
 
     ``prefetch(desc, ring, n0, k0, TILES)`` must have run first. On return
     every weight load has landed and the ring is free.
@@ -182,7 +232,8 @@ def gemv(x_smem, desc, ring, n0, k0):
     b_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=layout, k_width=8
     )
-    acc = gl.zeros((ROWS, BN), gl.float32, layout)
+    if acc is None:
+        acc = gl.zeros((ROWS, BN), gl.float32, layout)
     for t in gl.static_range(TILES):
         if t + AHEAD < TILES:
             # This buffer held tile t - 1, which the WMMAs already consumed.
@@ -193,9 +244,9 @@ def gemv(x_smem, desc, ring, n0, k0):
                 cache_modifier=WEIGHT_CACHE,
             )
             # Tile t is the oldest of the AHEAD + 1 loads in flight.
-            cdna5.tdm.async_wait(AHEAD)
+            tensor_wait(AHEAD)
         else:
-            cdna5.tdm.async_wait(TILES - 1 - t)
+            tensor_wait(TILES - 1 - t)
         w = ring.index(t % BUFFERS)
         for h in gl.static_range(BK // 32):
             rows = x_smem.slice(t * ROWS, ROWS, 0)
@@ -207,27 +258,24 @@ def gemv(x_smem, desc, ring, n0, k0):
 
 @gluon.jit
 def settled(acc):
-    """``acc`` once the WMMA that wrote it has completed.
-
-    Before a DS or VMEM instruction (an LDS store such as a layout
-    conversion's, a global store) reads a WMMA's result, LLVM waits with
-    ``s_wait_alu depctr_va_vdst(N)``, N being the VALU ops issued after the
-    WMMA: it counts them as if they complete in order. A WMMA runs on the
-    matrix (XDL) pipe and can complete after core VALU ops issued later, so
-    the count can reach N while the WMMA is still writing, and the store
-    takes the accumulator from before the last WMMA: a sum missing its last
-    32 K for some lanes, now and then. ``va_vdst(0)`` waits for every VALU
-    op, the WMMA included. VALU readers need no wait: LLVM's hazard
-    recognizer covers them. The Muse Spark launcher refuses a compiled layer
-    with such a read (``muse_spark.launch.check_wmma_results_settled``)."""
+    """``acc`` once the WMMA that wrote it has completed. LLVM guards a
+    DS or VMEM read of a WMMA's result with ``s_wait_alu depctr_va_vdst(N)``,
+    counting the VALU ops issued after it as if they completed in order,
+    but a later core VALU op can complete before an XDL WMMA: the store can
+    take the accumulator from before the WMMA (a ksplit-2 o_proj partial
+    missing its last 32 K for some lanes). ``va_vdst(0)`` waits for all."""
     return gl.inline_asm_elementwise(
-        "s_wait_alu depctr_va_vdst(0)",
-        "=v,0",
-        [acc],
-        dtype=gl.float32,
-        is_pure=False,
-        pack=1,
+        "s_wait_alu depctr_va_vdst(0)", "=v,0", [acc], gl.float32, is_pure=False, pack=1
     )
+
+
+@gluon.constexpr_function
+def line_layout(num_warps):
+    """A ``[16, BN]`` layout for putting a result: a lane a value, the lanes
+    of a wave along a row, so that one store instruction of a wave writes
+    whole 128-byte lines of 64-bit pairs. In :func:`gemv`'s result layout a
+    lane holds 8 columns of one row and a wave's store touches 32 lines."""
+    return gl.BlockedLayout([1, 1], [1, 32], [num_warps, 1], [1, 0])
 
 
 @gluon.jit

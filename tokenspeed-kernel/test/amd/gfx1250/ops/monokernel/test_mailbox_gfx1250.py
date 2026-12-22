@@ -37,6 +37,7 @@ pytest.importorskip("tokenspeed_kernel_amd")
 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+    FCD_SPLIT,
     LAYER_SLOTS,
     POLL_TIMEOUT_MANTISSA,
     Plan,
@@ -102,6 +103,28 @@ if is_cdna5():
         _rounds_kernel[(8,)](ran, _ROUNDS_PLAN, num_warps=1, **extern_compile_options())
         # Task t runs once, on CTA (5 + t) % 8. The kernel records CTA + 1.
         assert ran.tolist() == [(5 + t) % 8 + 1 for t in range(21)]
+
+    @gluon.jit
+    def _cta_kernel(ran, NAME: gl.constexpr, PLAN: gl.constexpr):
+        task, active = schedule.stage_task(PLAN, NAME)
+        if active:
+            gl.atomic_add(ran + task, gl.program_id(0) + 1)
+
+    @pytest.mark.parametrize(
+        "stage",
+        [
+            Stage("s", 100, 70, fcd=0),
+            Stage("s", 128, 5, fcd=1),
+            Stage("s", 96, 9, fcd=FCD_SPLIT, fcd_inner=16),
+        ],
+    )
+    def test_die_group_tasks_run_once_on_the_plans_cta(stage):
+        plan = Plan(grid=256, stages=(stage,), regions=(), rows=1, chain=1)
+        ran = torch.zeros(stage.tasks, dtype=torch.int32, device="cuda")
+        _cta_kernel[(256,)](ran, "s", plan.key, num_warps=1, **extern_compile_options())
+        # The kernel records CTA + 1 per task: each task once, on the CTA the
+        # host-side placement names.
+        assert ran.tolist() == [c + 1 for c in plan.stage_ctas("s")]
 
     def test_every_consumer_reads_the_current_launch_pairs():
         producers, per, consumers, grid = 64, 64, 128, 256
@@ -469,12 +492,15 @@ if is_cdna5():
         print("the poll returned")
         """)
 
-    def test_a_flag_that_is_never_raised_stops_and_records(tmp_path):
+    # Payload 0: a pair a producer has tagged but not raised; 0xBEEF: a
+    # pair of the current tag with a garbage payload.
+    @pytest.mark.parametrize("payload", [0, 0xBEEF])
+    def test_a_flag_that_is_never_raised_stops_and_records(tmp_path, payload):
         """A missing flag traps and records its pair, even if its tag matches."""
         script = tmp_path / "stuck_flag.py"
         script.write_text(_STUCK_FLAG)
         path = tmp_path / "stuck_flag.bin"
-        observed = launch_tag(5, 3) << 32
+        observed = (launch_tag(5, 3) << 32) | payload
         result = subprocess.run(
             [sys.executable, str(script), str(path), str(observed)],
             capture_output=True,
@@ -500,12 +526,13 @@ if is_cdna5():
         assert rec["cta"] == 1
         assert rec["expected"] == launch_tag(5, 3)
         assert rec["observed"] == observed >> 32
-        assert rec["payload"] == 0
+        assert rec["payload"] == payload
         pair = (rec["address"] - head["scratch_ptr"]) // 8
         assert stuck.locate(plan, pair) == ("flag", 1, 37, 0)
-        # The current tag with another payload is no flag that a producer
-        # writes: the poll stops at once instead of waiting out its bound.
-        assert rec["trap"] >= rec["start"]
+        # The current tag with another payload is no flag: wave 0 waits for
+        # the whole pair (tag << 32) | 1 and traps past its bound.
+        assert rec["wave"] == 0
+        assert rec["trap"] > rec["start"]
 
     # Mailbox.check_parity: a launch fails stop when its peer-region parity
     # repeats the last launch's (the copies must alternate, see Peers).

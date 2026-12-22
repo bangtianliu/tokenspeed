@@ -63,6 +63,21 @@ DEFAULT_POLL_CHECK = 4096
 DEFAULT_POLL_TIMEOUT_SHIFT = 29
 
 
+# MI455X (gfx1250) splits its L2 in two halves, one per Fabric/Cache Die; a
+# CU reaches only its own die's half, and a hop between CTAs of different
+# dies costs ~0.72 us against ~0.35 within one. The die of a CTA follows its
+# program id mod 8.
+FCD_OFF = -1
+FCD_SPLIT = 2
+FCD_GROUPS = ((0, 5, 6, 7), (1, 2, 3, 4))
+
+
+def fcd_cta(grid: int, group: int, index: int) -> int:
+    """The program id of CTA ``index`` (0 .. grid / 2 - 1) of die group
+    ``group``."""
+    return 8 * (index // 4) + FCD_GROUPS[group][index % 4]
+
+
 def _aligned(pairs: int) -> int:
     return -(-pairs // REGION_ALIGN_PAIRS) * REGION_ALIGN_PAIRS
 
@@ -78,6 +93,15 @@ class Stage:
         base: CTA that runs task 0.
         reads: Mailbox regions the stage polls.
         writes: Mailbox regions the stage fills.
+        fcd: Die-group placement (:data:`FCD_GROUPS`), or ``FCD_OFF`` for
+            the plain ``(base + t) % grid``. A group (0 or 1) puts every
+            task on that group's CTAs: task ``t`` runs on the group's CTA
+            of index ``(base + t) % (grid // 2)`` (:func:`fcd_cta`).
+            ``FCD_SPLIT`` spreads the stage over both groups by one digit of
+            the task index: ``t = (o * 2 + g) * fcd_inner + i`` runs on group
+            ``g``'s CTA of index ``(base + o * fcd_inner + i) % (grid // 2)``,
+            so each group gets the tasks of its ``g``.
+        fcd_inner: The digit's stride for ``FCD_SPLIT``.
     """
 
     name: str
@@ -85,6 +109,8 @@ class Stage:
     base: int
     reads: tuple[str, ...] = ()
     writes: tuple[str, ...] = ()
+    fcd: int = -1
+    fcd_inner: int = 0
 
 
 @dataclass(frozen=True)
@@ -126,6 +152,17 @@ class Plan:
         dims: The model's dimensions that the stages read at compile time
             (``schedule.dims``), a frozen dataclass that is part of the plan
             key; None for a model whose stages hold them as constants.
+        sentinels: ``(name, words)`` of every sentinel region, per row: plain
+            32-bit words whose value is their own readiness (0 is empty, see
+            ``Mailbox.store_sentinel_peer``). They sit at the start of the
+            scratch in a layout that depends only on ``sentinels`` and
+            ``sentinel_rows``, so every plan of a model that declares the
+            same ones places them at the same offsets: no other plan's
+            region aliases them, and the words stay empty between launches.
+            Each holds two copies that alternate by launch, as a peer region.
+            Empty for a plan without them.
+        sentinel_rows: The rows each sentinel region holds (the model's
+            largest launch); at least ``rows`` when ``sentinels`` is set.
     """
 
     grid: int
@@ -140,21 +177,38 @@ class Plan:
     poll_check: int = DEFAULT_POLL_CHECK
     poll_timeout_shift: int = DEFAULT_POLL_TIMEOUT_SHIFT
     dims: Any = None
+    sentinels: tuple[tuple[str, int], ...] = ()
+    sentinel_rows: int = 0
     # __post_init__ derives these fields: the pairs of one row of every
     # region, and the pair offset of each region in row 0.
     row_pairs: int = field(init=False)
     _offsets: dict = field(init=False, compare=False, hash=False, repr=False)
+    # Pairs before row 0 of the regions (the sentinel area), and the word
+    # offset of each sentinel region's copy 0, row 0.
+    sentinel_pairs: int = field(init=False)
+    _sentinel_words: dict = field(init=False, compare=False, hash=False, repr=False)
 
     def __post_init__(self) -> None:
+        # The sentinel area first: two copies of sentinel_rows rows of each
+        # sentinel region, whatever the plan's rows.
+        sentinel_words, words = {}, 0
+        for name, row_words in self.sentinels:
+            if name in sentinel_words:
+                raise ValueError(f"duplicate sentinel region {name!r}")
+            sentinel_words[name] = words
+            words += 2 * self.sentinel_rows * 2 * _aligned(-(-row_words // 2))
+        sentinel_pairs = words // 2
         offsets, offset = {}, 0
         for name, pairs in self.regions:
-            if name in offsets:
+            if name in offsets or name in sentinel_words:
                 raise ValueError(f"duplicate mailbox region {name!r}")
-            offsets[name] = offset
+            offsets[name] = sentinel_pairs + offset
             copies = 2 if name in self.peers else 1
             offset += copies * _aligned(pairs)
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "row_pairs", offset)
+        object.__setattr__(self, "_sentinel_words", sentinel_words)
+        object.__setattr__(self, "sentinel_pairs", sentinel_pairs)
         self._check()
 
     def _check(self) -> None:
@@ -164,6 +218,10 @@ class Plan:
             raise ValueError("poll_timeout_shift must be between 0 and 56 (int64 ns)")
         if self.rows < 1:
             raise ValueError("a plan serves one row at least")
+        if self.sentinels and not self.rows <= self.sentinel_rows:
+            raise ValueError("sentinel_rows must cover the plan's rows")
+        if self.sentinels and self.world == 1:
+            raise ValueError("sentinel regions need a plan of more than one rank")
         if self.chain < 1 or self.rows % self.chain:
             raise ValueError(
                 f"{self.rows} rows are not requests of {self.chain} tokens"
@@ -189,8 +247,10 @@ class Plan:
                     f"stage {stage.name!r}: {stage.tasks} tasks at base "
                     f"{stage.base} do not fit a grid of {self.grid}"
                 )
+            if stage.fcd != FCD_OFF:
+                self._check_fcd(stage)
             for region in stage.reads + stage.writes:
-                if region not in self._offsets:
+                if region not in self._offsets and region not in self._sentinel_words:
                     raise ValueError(f"stage {stage.name!r}: unknown region {region!r}")
             # The deadlock-freedom rule: inputs come from earlier stages.
             late = [r for r in stage.reads if r not in written]
@@ -200,6 +260,42 @@ class Plan:
                     "writes them"
                 )
             written.update(stage.writes)
+
+    def _check_fcd(self, stage: Stage) -> None:
+        half = self.grid // 2
+        if self.grid % 8:
+            raise ValueError("die-group placement needs a grid of 8 CTAs a row")
+        if not 0 <= stage.base < half:
+            raise ValueError(f"stage {stage.name!r}: group base {stage.base}")
+        if stage.fcd in (0, 1):
+            if stage.tasks > half:
+                raise ValueError(f"stage {stage.name!r}: {stage.tasks} tasks > a group")
+        elif stage.fcd == FCD_SPLIT:
+            inner = stage.fcd_inner
+            if inner < 1 or stage.tasks % (2 * inner) or stage.tasks // 2 > half:
+                raise ValueError(
+                    f"stage {stage.name!r}: {stage.tasks} tasks do not split by {inner}"
+                )
+        else:
+            raise ValueError(f"stage {stage.name!r}: fcd {stage.fcd}")
+
+    def stage_cta(self, name: str, task: int) -> int:
+        """The CTA (program id) that runs task ``task`` of stage ``name``."""
+        st = self.stage(name)
+        if st.fcd == FCD_OFF:
+            return (st.base + task) % self.grid
+        half = self.grid // 2
+        if st.fcd == FCD_SPLIT:
+            inner = st.fcd_inner
+            o, rest = divmod(task, 2 * inner)
+            g, i = divmod(rest, inner)
+            return fcd_cta(self.grid, g, (st.base + o * inner + i) % half)
+        return fcd_cta(self.grid, st.fcd, (st.base + task) % half)
+
+    def stage_ctas(self, name: str) -> list[int]:
+        """The CTA of each task of stage ``name`` (first round)."""
+        st = self.stage(name)
+        return [self.stage_cta(name, t) for t in range(min(st.tasks, self.grid))]
 
     def only(self, names: tuple[str, ...]) -> Plan:
         """This plan with only the stages ``names`` (for example, to test a
@@ -266,17 +362,33 @@ class Plan:
             raise ValueError(f"{region} is not a peer region")
         return _aligned(dict(self.regions)[region])
 
+    def is_sentinel(self, region: str) -> bool:
+        """Whether ``region`` is a sentinel region (``sentinels``)."""
+        return region in self._sentinel_words
+
+    def sentinel_word(self, region: str) -> int:
+        """Word offset of copy 0, row 0 of sentinel region ``region``."""
+        return self._sentinel_words[region]
+
+    def sentinel_row_words(self, region: str) -> int:
+        """Words between two rows of sentinel region ``region``."""
+        return 2 * _aligned(-(-dict(self.sentinels)[region] // 2))
+
+    def sentinel_copy_words(self, region: str) -> int:
+        """Words between the two copies of sentinel region ``region``."""
+        return self.sentinel_rows * self.sentinel_row_words(region)
+
     @property
     def scratch_pairs(self) -> int:
         """Pairs of the scratch buffer this plan needs."""
-        return self.rows * self.row_pairs
+        return self.sentinel_pairs + self.rows * self.row_pairs
 
     @property
     def key(self) -> PlanKey:
         """Canonical JSON of the plan, the form a kernel takes it in."""
         fields = {
             "grid": self.grid,
-            "stages": [asdict(stage) for stage in self.stages],
+            "stages": [_stage_key(stage) for stage in self.stages],
             "regions": self.regions,
             "rows": self.rows,
             "chain": self.chain,
@@ -287,9 +399,21 @@ class Plan:
             "poll_check": self.poll_check,
             "poll_timeout_shift": self.poll_timeout_shift,
         }
+        if self.sentinels:
+            fields["sentinels"] = self.sentinels
+            fields["sentinel_rows"] = self.sentinel_rows
         if self.dims is not None:
             fields["dims"] = asdict(self.dims)
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
+
+
+def _stage_key(stage: Stage) -> dict:
+    # Die-group fields appear only when set, so a plan without them keeps
+    # the key (and the compile cache) it had before they existed.
+    fields = asdict(stage)
+    if stage.fcd == FCD_OFF:
+        del fields["fcd"], fields["fcd_inner"]
+    return fields
 
 
 @functools.cache

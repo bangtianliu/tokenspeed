@@ -110,6 +110,12 @@ def _stamp_asm(outputs, inputs):
             # VALU just wrote.
             "s_wait_alu depctr_va_vdst(0)",
             f"ds_store_b64 {address}, {stamp_v}",
+            # Nor its later read of them: the store may take its address and
+            # data after the asm returns, and the compiler reuses both
+            # outputs at once. While TDM loads land the store waits, the
+            # overwritten address sends the stamp into another LDS buffer
+            # (an ex1 weight ring), so wait for the store to complete.
+            "s_wait_dscnt 0x0",
         ]
     )
 

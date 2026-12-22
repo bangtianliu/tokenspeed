@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import POLL_TIMEOUT_MANTISSA
 
 
 @gluon.constexpr_function
@@ -48,6 +49,12 @@ def rows(plan):
 def poll_check(plan):
     """Retries between tagged-poll clock checks."""
     return plan.plan.poll_check
+
+
+@gluon.constexpr_function
+def poll_timeout_ticks(plan):
+    """The poll timeout in 100 MHz ticks."""
+    return POLL_TIMEOUT_MANTISSA << plan.plan.poll_timeout_shift
 
 
 @gluon.constexpr_function
@@ -79,6 +86,30 @@ def row_pairs(plan):
 def region(plan, name):
     """Pair offset of row 0 of mailbox region ``name``."""
     return plan.plan.offset(name)
+
+
+@gluon.constexpr_function
+def is_sentinel(plan, name):
+    """Whether ``name`` is a sentinel region (``Plan.sentinels``)."""
+    return plan.plan.is_sentinel(name)
+
+
+@gluon.constexpr_function
+def sentinel_word(plan, name):
+    """Word offset of copy 0, row 0 of sentinel region ``name``."""
+    return plan.plan.sentinel_word(name)
+
+
+@gluon.constexpr_function
+def sentinel_row_words(plan, name):
+    """Words between two rows of sentinel region ``name``."""
+    return plan.plan.sentinel_row_words(name)
+
+
+@gluon.constexpr_function
+def sentinel_copy_words(plan, name):
+    """Words between the two copies of sentinel region ``name``."""
+    return plan.plan.sentinel_copy_words(name)
 
 
 @gluon.constexpr_function
@@ -131,6 +162,42 @@ def _stage_tasks(plan, name):
 
 
 @gluon.constexpr_function
+def _stage_fcd(plan, name):
+    return plan.plan.stage(name).fcd
+
+
+@gluon.constexpr_function
+def _stage_fcd_inner(plan, name):
+    return plan.plan.stage(name).fcd_inner
+
+
+@gluon.jit
+def _fcd_task(plan: gl.constexpr, name: gl.constexpr):
+    """``(task, active)`` of a stage placed by die group (``Stage.fcd``):
+    the inverse of ``Plan.stage_cta``. The CTA's group and its index in the
+    group follow from its program id mod 8 (``plan.FCD_GROUPS``)."""
+    base: gl.constexpr = _stage_base(plan, name)
+    tasks: gl.constexpr = _stage_tasks(plan, name)
+    FCD: gl.constexpr = _stage_fcd(plan, name)
+    H: gl.constexpr = grid(plan) // 2
+    pid = gl.program_id(0)
+    m = pid % 8
+    # Group 0 holds pid % 8 in (0, 5, 6, 7), at indices 0 .. 3; group 1
+    # holds (1, 2, 3, 4), at indices 0 .. 3.
+    in_b = (m >= 1) & (m <= 4)
+    j = gl.where(in_b, m - 1, (m - 4) * (m // 5))
+    k = (4 * (pid // 8) + j + H - base) % H
+    if FCD == 2:
+        INNER: gl.constexpr = _stage_fcd_inner(plan, name)
+        g = in_b.to(gl.int32)
+        task = ((k // INNER) * 2 + g) * INNER + k % INNER
+        return task, k < tasks // 2
+    else:
+        mine = in_b if FCD == 1 else (in_b == 0)
+        return k, mine & (k < tasks)
+
+
+@gluon.constexpr_function
 def stage_base(plan, name):
     """The CTA that runs task 0 of stage ``name``."""
     return _stage_base(plan, name)
@@ -150,8 +217,11 @@ def stage_task(plan: gl.constexpr, name: gl.constexpr):
     tasks: gl.constexpr = _stage_tasks(plan, name)
     G: gl.constexpr = grid(plan)
     gl.static_assert(tasks <= G, "a stage of more tasks than CTAs runs in rounds")
-    task = (gl.program_id(0) + G - base) % G
-    return task, task < tasks
+    if _stage_fcd(plan, name) >= 0:
+        return _fcd_task(plan, name)
+    else:
+        task = (gl.program_id(0) + G - base) % G
+        return task, task < tasks
 
 
 @gluon.jit
@@ -161,8 +231,13 @@ def stage_rounds(plan: gl.constexpr, name: gl.constexpr):
     base: gl.constexpr = _stage_base(plan, name)
     tasks: gl.constexpr = _stage_tasks(plan, name)
     G: gl.constexpr = grid(plan)
-    task = (gl.program_id(0) + G - base) % G
-    return task, (tasks - task + G - 1) // G
+    if _stage_fcd(plan, name) >= 0:
+        # One round: a die-group stage has at most a group's CTAs of tasks.
+        task, active = _fcd_task(plan, name)
+        return task, active.to(gl.int32)
+    else:
+        task = (gl.program_id(0) + G - base) % G
+        return task, (tasks - task + G - 1) // G
 
 
 @gluon.jit
