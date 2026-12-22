@@ -169,6 +169,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
                 "draft_tap",
                 "projection_hand_off",
                 "tree_mask",
+                "bf16_experts",
             }
         )
         assert prepared.proj_words == proj_words(WORLD)
