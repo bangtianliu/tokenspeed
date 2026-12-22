@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -40,6 +42,14 @@ _LARGEM_WARP_PIPELINE_CLUSTER = (2, 2)
 # MI450 has eight XCDs, each with its own L2; workgroups are dispatched
 # round-robin over them.
 _LARGEM_NUM_XCDS = 8
+# CUs of one gfx1250 XCD; a compute partition (CPX, DPX) exposes fewer XCDs.
+_CUS_PER_XCD = 32
+# Row tiles up to this tall keep the dispatch order rather than XCD-local
+# placement (_dense_xcd_tile). MI455X, cold weights, graph replay, Muse Spark
+# projections (us, dispatch order -> XCD-local): 8 and 16 rows of 16-row
+# tiles QKV 8.7 -> 9.3, 9.4 -> 9.9 and 8192 x 4096 8.0 -> 8.7, 8.5 -> 9.3;
+# 32 to 256 rows every projection kept or gained, up to 4.6 us a layer.
+_DISPATCH_ORDER_MAX_BLOCK_M = 16
 _DENSE_M64_MIN_M = 17
 # Up to this many rows the multi-row tile is 32 rows tall; see _dense_row_tile.
 _DENSE_ROW_TILE_32_MAX_M = 32
@@ -52,6 +62,9 @@ _MID_M_SPLIT_K = (5, 4, 2)
 _LDS_BYTES = 320 * 1024
 # Requested TDM buffers; _dense_num_buffers caps them by K and LDS.
 _DENSE_BUFFERS = 8
+# Paired gate+up holds two B rings alongside one A ring; six stages fit one
+# resident program in LDS with room to spare and measured best on MI455X.
+_PAIRED_SILU_BUFFERS = 6
 _WARP_BASES_1 = ()
 _WARP_BASES_2 = ((0, 1),)
 _WARP_BASES_M2 = ((1, 0),)
@@ -104,6 +117,33 @@ def _wmma_tdm_dense_launch_metadata(grid, kernel, args):
     }
 
 
+@gluon.jit
+def _dense_xcd_tile(pid_n, pid_split, pid_m, grid_n, grid_split, grid_m, NUM_XCDS):
+    """Return the ``(column, split, row)`` tile of a dense program.
+
+    Programs are dispatched round-robin over the XCDs in linear order, column
+    fastest. Each XCD takes a contiguous run of tiles that lists every row
+    tile of a column (and split) together, so the row tiles that read one
+    weight tile share that XCD's L2. Every grid size maps one to one; one XCD
+    keeps the dispatch order. Only the program placement changes, so the
+    result is bitwise the same.
+    """
+    if NUM_XCDS > 1:
+        linear = pid_n + grid_n * (pid_split + grid_split * pid_m)
+        tiles = grid_n * grid_split * grid_m
+        xcd = linear % NUM_XCDS
+        tile = (
+            xcd * (tiles // NUM_XCDS)
+            + gl.minimum(xcd, tiles % NUM_XCDS)
+            + linear // NUM_XCDS
+        )
+        column = tile // grid_m
+        pid_m = tile % grid_m
+        pid_n = column % grid_n
+        pid_split = column // grid_n
+    return pid_n, pid_split, pid_m
+
+
 @gluon.jit(
     launch_metadata=_wmma_tdm_dense_launch_metadata,
     do_not_specialize=["ACTUAL_M", "split_stride"],
@@ -134,6 +174,7 @@ def _wmma_tdm_dense_kernel(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
+    STAGE_K: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
     K: gl.constexpr,
     SPLIT_K: gl.constexpr,
@@ -142,6 +183,9 @@ def _wmma_tdm_dense_kernel(
     ADD3: gl.constexpr,
     GROUPS: gl.constexpr,
     FUSED_REDUCE: gl.constexpr,
+    NUM_XCDS: gl.constexpr,
+    SILU_AND_MUL: gl.constexpr = False,
+    REDUCE_FROM_ZERO: gl.constexpr = False,
 ):
     """CDNA5 dense projection with an optional add3 epilogue.
 
@@ -157,9 +201,18 @@ def _wmma_tdm_dense_kernel(
     element offsets g * stride_ag/bg/og, and its partials are columns
     [g * N, (g + 1) * N) of ``GROUPS * N``-wide partial rows.
     """
-    pid_n = gl.program_id(0)
-    pid_split = gl.program_id(1)
-    off_m = gl.program_id(2) * BLOCK_M
+    pid_n, pid_split, pid_m = _dense_xcd_tile(
+        gl.program_id(0),
+        gl.program_id(1),
+        gl.program_id(2),
+        gl.num_programs(0),
+        gl.num_programs(1),
+        gl.num_programs(2),
+        NUM_XCDS,
+    )
+    # The fused reduction counts a tile's splits at its (row, column) tile.
+    tile_id = pid_m * gl.num_programs(0) + pid_n
+    off_m = pid_m * BLOCK_M
     if GROUPS > 1:
         n_tiles = gl.cdiv(N, BLOCK_N)
         group = pid_n // n_tiles
@@ -182,7 +235,349 @@ def _wmma_tdm_dense_kernel(
     )
     gl.static_assert(K % BLOCK_K == 0, "K must tile exactly into BLOCK_K")
     gl.static_assert((K // BLOCK_K) % SPLIT_K == 0, "split-K must divide the K tiles")
+    gl.static_assert(
+        STAGE_K == BLOCK_K or 2 * STAGE_K == BLOCK_K,
+        "a TDM stage holds a whole K tile or one half of it",
+    )
     gl.static_assert(not ADD3 or SPLIT_K == 1, "add3 needs the complete K sum")
+
+    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=WARP_BASES,
+        reg_bases=[],
+        instr_shape=[16, 16, 32],
+    )
+    dot_layout_a: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=wmma_layout, k_width=8
+    )
+    dot_layout_b: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=wmma_layout, k_width=8
+    )
+    shared_layout_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[STAGE_K, 8]], [BLOCK_M, STAGE_K], [1, 0]
+    )
+    shared_layout_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[STAGE_K, 8]], [BLOCK_N, STAGE_K], [1, 0]
+    )
+
+    a_smem = gl.allocate_shared_memory(
+        a_ptr.dtype.element_ty,
+        [NUM_BUFFERS, BLOCK_M, STAGE_K],
+        shared_layout_a,
+    )
+    b_smem = gl.allocate_shared_memory(
+        b_ptr.dtype.element_ty,
+        [NUM_BUFFERS, BLOCK_N, STAGE_K],
+        shared_layout_b,
+    )
+    a_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=a_ptr + off_m * stride_am,
+        shape=(ACTUAL_M - off_m, K),
+        strides=(stride_am, stride_ak),
+        block_shape=(BLOCK_M, STAGE_K),
+        layout=shared_layout_a,
+    )
+    if EVEN_N:
+        b_rows = BLOCK_N
+    else:
+        b_rows = N - pid_n * BLOCK_N
+    b_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=b_ptr + (pid_n * BLOCK_N).to(gl.int64) * stride_bn,
+        shape=(b_rows, K),
+        strides=(stride_bn, stride_bk),
+        block_shape=(BLOCK_N, STAGE_K),
+        layout=shared_layout_b,
+    )
+
+    # A stage is one A and one B TDM load into buffer stage % NUM_BUFFERS;
+    # NUM_BUFFERS - 1 stages stay in flight ahead of the one being read.
+    # Half-tile stages put more of the same LDS in flight.
+    HALF_STAGES: gl.constexpr = STAGE_K < BLOCK_K
+    num_k_tiles: gl.constexpr = K // STAGE_K // SPLIT_K
+    k_base = pid_split * num_k_tiles
+    for tile in gl.static_range(min(NUM_BUFFERS - 1, num_k_tiles)):
+        offset = (k_base + tile) * STAGE_K
+        gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(tile))
+
+    # The loop reads stage t + 1 from LDS while stage t's WMMAs run, and
+    # splits each K tile into two halves with separate accumulators, so
+    # neither the LDS latency nor one long dependent WMMA chain serializes a
+    # tile. Half-tile stages alternate the two accumulators, which keeps the
+    # WMMA chains, and so the result, of whole-tile stages.
+    half_k: gl.constexpr = BLOCK_K // 2
+    acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    acc_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    gl.amd.cdna5.tdm.async_wait(2 * (min(NUM_BUFFERS - 1, num_k_tiles) - 1))
+    a_lo = a_smem.index(0).slice(0, half_k, 1).load(layout=dot_layout_a)
+    b_lo = b_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
+    if not HALF_STAGES:
+        a_hi = a_smem.index(0).slice(half_k, half_k, 1).load(layout=dot_layout_a)
+        b_hi = (
+            b_smem.index(0)
+            .slice(half_k, half_k, 1)
+            .permute([1, 0])
+            .load(layout=dot_layout_b)
+        )
+    for tile in gl.static_range(num_k_tiles):
+        if tile + NUM_BUFFERS - 1 < num_k_tiles:
+            # This buffer held stage - 1, which is already in registers.
+            offset = (k_base + tile + NUM_BUFFERS - 1) * STAGE_K
+            buffer = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
+            gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(buffer))
+            gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(buffer))
+        if tile + 1 < num_k_tiles:
+            # Wait for tile + 1 only; later tiles' A/B pairs stay in flight.
+            gl.amd.cdna5.tdm.async_wait(
+                2 * (min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1)
+            )
+            buffer = (tile + 1) % NUM_BUFFERS
+            next_a_lo = (
+                a_smem.index(buffer).slice(0, half_k, 1).load(layout=dot_layout_a)
+            )
+            next_b_lo = (
+                b_smem.index(buffer)
+                .slice(0, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+            if not HALF_STAGES:
+                next_a_hi = (
+                    a_smem.index(buffer)
+                    .slice(half_k, half_k, 1)
+                    .load(layout=dot_layout_a)
+                )
+                next_b_hi = (
+                    b_smem.index(buffer)
+                    .slice(half_k, half_k, 1)
+                    .permute([1, 0])
+                    .load(layout=dot_layout_b)
+                )
+        if not HALF_STAGES:
+            acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
+            acc_hi = gl.amd.cdna5.wmma(a_hi, b_hi, acc_hi)
+        elif tile % 2 == 0:
+            acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
+        else:
+            acc_hi = gl.amd.cdna5.wmma(a_lo, b_lo, acc_hi)
+        if tile + 1 < num_k_tiles:
+            a_lo = next_a_lo
+            b_lo = next_b_lo
+            if not HALF_STAGES:
+                a_hi = next_a_hi
+                b_hi = next_b_hi
+    acc = acc + acc_hi
+    gl.amd.cdna5.tdm.async_wait(0)
+
+    tile_m = off_m + gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
+    offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
+    tile_n = pid_n * BLOCK_N + offs_n
+    mask = tile_m[:, None] < ACTUAL_M
+    if not EVEN_N:
+        mask = mask & (tile_n[None, :] < N)
+    if SPLIT_K == 1 and not SILU_AND_MUL:
+        output_offsets = (tile_m[:, None] * stride_om + tile_n[None, :] * stride_on).to(
+            gl.int32
+        )
+        result = acc.to(out_ptr.dtype.element_ty)
+        if ADD3:
+            # Preserve the materialized BF16 projection boundary used by torch.mm.
+            addend_a = gl.amd.cdna5.buffer_load(
+                addend_a_ptr,
+                (tile_m[:, None] * stride_addend_am + tile_n[None, :]).to(gl.int32),
+                mask=mask,
+            )
+            addend_b = gl.amd.cdna5.buffer_load(
+                addend_b_ptr,
+                (tile_m[:, None] * stride_addend_bm + tile_n[None, :]).to(gl.int32),
+                mask=mask,
+            )
+            result = (result + addend_a + addend_b).to(gl.bfloat16)
+        gl.amd.cdna5.buffer_store(result, out_ptr, output_offsets, mask=mask)
+    elif SILU_AND_MUL:
+        gl.static_assert(
+            GROUPS == 1 and EVEN_N,
+            "SILU_AND_MUL requires ungrouped even column tiles",
+        )
+        tile_offsets = (tile_m[:, None] * partial_row_stride + tile_n[None, :]).to(
+            gl.int32
+        )
+        partial_offsets = pid_split * split_stride + tile_offsets
+        gl.amd.cdna5.buffer_store(
+            acc, partial_ptr, partial_offsets, mask=mask, cache=".cg"
+        )
+        wait_stores()
+        gl.barrier()
+        half_n = N // 2
+        half_tiles = half_n // BLOCK_N
+        pair_n = pid_n % half_tiles
+        pair_tile_id = pid_m * half_tiles + pair_n
+        old = gl.atomic_add(counter_ptr + pair_tile_id, 1, sem="relaxed", scope="gpu")
+        if old == 2 * SPLIT_K - 1:
+            gl.store(counter_ptr + pair_tile_id, 0)
+            gate_cols = pair_n * BLOCK_N + offs_n
+            gate_offs = (
+                tile_m[:, None] * partial_row_stride + gate_cols[None, :]
+            ).to(gl.int32)
+            up_offs = gate_offs + half_n
+            if REDUCE_FROM_ZERO and SPLIT_K > 1:
+                total_gate = gl.zeros(
+                    (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=wmma_layout
+                )
+                total_up = gl.zeros(
+                    (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=wmma_layout
+                )
+                for split in gl.static_range(SPLIT_K):
+                    total_gate += gl.amd.cdna5.buffer_load(
+                        partial_ptr,
+                        split * split_stride + gate_offs,
+                        mask=mask,
+                        other=0.0,
+                        cache=".cg",
+                    )
+                    total_up += gl.amd.cdna5.buffer_load(
+                        partial_ptr,
+                        split * split_stride + up_offs,
+                        mask=mask,
+                        other=0.0,
+                        cache=".cg",
+                    )
+            else:
+                total_gate = gl.amd.cdna5.buffer_load(
+                    partial_ptr, gate_offs, mask=mask, other=0.0, cache=".cg"
+                )
+                total_up = gl.amd.cdna5.buffer_load(
+                    partial_ptr, up_offs, mask=mask, other=0.0, cache=".cg"
+                )
+                for split in gl.static_range(1, SPLIT_K):
+                    total_gate += gl.amd.cdna5.buffer_load(
+                        partial_ptr,
+                        split * split_stride + gate_offs,
+                        mask=mask,
+                        other=0.0,
+                        cache=".cg",
+                    )
+                    total_up += gl.amd.cdna5.buffer_load(
+                        partial_ptr,
+                        split * split_stride + up_offs,
+                        mask=mask,
+                        other=0.0,
+                        cache=".cg",
+                    )
+            # Round gate and up to BF16 before SiLU*up so output matches
+            # unfused gate_up_proj (BF16) + silu_and_mul bit for bit.
+            gate = total_gate.to(gl.bfloat16).to(gl.float32)
+            up = total_up.to(gl.bfloat16).to(gl.float32)
+            silu_out = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(
+                out_ptr.dtype.element_ty
+            )
+            output_offsets = (
+                tile_m[:, None] * stride_om + gate_cols[None, :] * stride_on
+            ).to(gl.int32)
+            gl.amd.cdna5.buffer_store(silu_out, out_ptr, output_offsets, mask=mask)
+    else:
+        tile_offsets = (tile_m[:, None] * partial_row_stride + tile_n[None, :]).to(
+            gl.int32
+        )
+        partial_offsets = pid_split * split_stride + tile_offsets
+        if not FUSED_REDUCE:
+            gl.amd.cdna5.buffer_store(acc, partial_ptr, partial_offsets, mask=mask)
+        else:
+            # ".cg" stores and loads work at device scope, so the last program
+            # does not read another program's partial stale from a
+            # non-coherent cache, whichever XCD wrote it.
+            gl.amd.cdna5.buffer_store(
+                acc, partial_ptr, partial_offsets, mask=mask, cache=".cg"
+            )
+            # Every wave drains its own stores, and the barrier orders all of
+            # them before the relaxed counter bump that announces the partial.
+            wait_stores()
+            gl.barrier()
+            old = gl.atomic_add(counter_ptr + tile_id, 1, sem="relaxed", scope="gpu")
+            if old == SPLIT_K - 1:
+                # Every other partition has arrived; rearm for the next launch.
+                gl.store(counter_ptr + tile_id, 0)
+                # Sum in split order, as the separate reduction does, so the
+                # result does not depend on the arrival order.
+                total = gl.amd.cdna5.buffer_load(
+                    partial_ptr, tile_offsets, mask=mask, other=0.0, cache=".cg"
+                )
+                for split in gl.static_range(1, SPLIT_K):
+                    total += gl.amd.cdna5.buffer_load(
+                        partial_ptr,
+                        split * split_stride + tile_offsets,
+                        mask=mask,
+                        other=0.0,
+                        cache=".cg",
+                    )
+                output_offsets = (
+                    tile_m[:, None] * stride_om + tile_n[None, :] * stride_on
+                ).to(gl.int32)
+                gl.amd.cdna5.buffer_store(
+                    total.to(out_ptr.dtype.element_ty),
+                    out_ptr,
+                    output_offsets,
+                    mask=mask,
+                )
+
+
+def _wmma_tdm_dense_paired_silu_launch_metadata(grid, kernel, args):
+    """Report paired gate+up dense WMMA work and BF16 output stores to Proton."""
+    m = args["ACTUAL_M"]
+    half_n = args["HALF_N"]
+    k = args["K"]
+    return {
+        "name": kernel.name,
+        "flops16": 2 * m * (2 * half_n) * k,
+        "bytes": grid[0] * m * k * args["a_ptr"].element_size()
+        + grid[2] * (2 * half_n) * k * args["b_ptr"].element_size()
+        + m * half_n * args["out_ptr"].element_size(),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_wmma_tdm_dense_paired_silu_launch_metadata,
+    do_not_specialize=["ACTUAL_M"],
+)
+def _wmma_tdm_dense_paired_silu_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_om,
+    stride_on,
+    ACTUAL_M,
+    HALF_N: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    K: gl.constexpr,
+    WARP_BASES: gl.constexpr,
+    NUM_XCDS: gl.constexpr,
+):
+    """Single-CTA in-register paired gate+up BF16 GEMV + SwiGLU (SPLIT_K=1).
+
+    Each program computes one ``BLOCK_N`` tile of the gate half and the
+    matching ``BLOCK_N`` tile of the up half while reading ``A`` once, then
+    rounds both halves to BF16 and applies ``silu(gate) * up`` directly in
+    registers with zero global partials or atomic counters. The accumulation
+    and epilogue order match ``silu_and_mul(mm(A, B))`` bit for bit.
+    """
+    pid_n, _, pid_m = _dense_xcd_tile(
+        gl.program_id(0),
+        0,
+        gl.program_id(2),
+        gl.num_programs(0),
+        1,
+        gl.num_programs(2),
+        NUM_XCDS,
+    )
+    off_m = pid_m * BLOCK_M
 
     wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         version=3,
@@ -209,166 +604,144 @@ def _wmma_tdm_dense_kernel(
         [NUM_BUFFERS, BLOCK_M, BLOCK_K],
         shared_layout_a,
     )
-    b_smem = gl.allocate_shared_memory(
+    bg_smem = gl.allocate_shared_memory(
         b_ptr.dtype.element_ty,
         [NUM_BUFFERS, BLOCK_N, BLOCK_K],
         shared_layout_b,
     )
+    bu_smem = gl.allocate_shared_memory(
+        b_ptr.dtype.element_ty,
+        [NUM_BUFFERS, BLOCK_N, BLOCK_K],
+        shared_layout_b,
+    )
+
     a_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
-        base=a_ptr + off_m * stride_am,
+        base=a_ptr + off_m.to(gl.int64) * stride_am,
         shape=(ACTUAL_M - off_m, K),
         strides=(stride_am, stride_ak),
         block_shape=(BLOCK_M, BLOCK_K),
         layout=shared_layout_a,
     )
-    if EVEN_N:
-        b_rows = BLOCK_N
-    else:
-        b_rows = N - pid_n * BLOCK_N
-    b_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
-        base=b_ptr + (pid_n * BLOCK_N).to(gl.int64) * stride_bn,
-        shape=(b_rows, K),
+    gate_col0 = (pid_n * BLOCK_N).to(gl.int64)
+    bg_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=b_ptr + gate_col0 * stride_bn,
+        shape=(BLOCK_N, K),
+        strides=(stride_bn, stride_bk),
+        block_shape=(BLOCK_N, BLOCK_K),
+        layout=shared_layout_b,
+    )
+    bu_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=b_ptr + (gate_col0 + HALF_N) * stride_bn,
+        shape=(BLOCK_N, K),
         strides=(stride_bn, stride_bk),
         block_shape=(BLOCK_N, BLOCK_K),
         layout=shared_layout_b,
     )
 
-    num_k_tiles: gl.constexpr = K // BLOCK_K // SPLIT_K
-    k_base = pid_split * num_k_tiles
-    # Each K tile is one A and one B TDM load into buffer tile % NUM_BUFFERS;
-    # NUM_BUFFERS - 1 tiles stay in flight ahead of the tile being read.
+    num_k_tiles: gl.constexpr = K // BLOCK_K
     for tile in gl.static_range(min(NUM_BUFFERS - 1, num_k_tiles)):
-        offset = (k_base + tile) * BLOCK_K
+        offset = tile * BLOCK_K
         gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(tile))
-        gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(bg_desc, [0, offset], bg_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(bu_desc, [0, offset], bu_smem.index(tile))
 
-    # The loop reads tile t + 1 from LDS while tile t's WMMAs run, and splits
-    # each K tile into two halves with separate accumulators, so neither the
-    # LDS latency nor one long dependent WMMA chain serializes a tile.
     half_k: gl.constexpr = BLOCK_K // 2
-    acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
-    acc_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
-    gl.amd.cdna5.tdm.async_wait(2 * (min(NUM_BUFFERS - 1, num_k_tiles) - 1))
+    acc_g_lo = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    acc_g_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    acc_u_lo = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    acc_u_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+
+    gl.amd.cdna5.tdm.async_wait(3 * (min(NUM_BUFFERS - 1, num_k_tiles) - 1))
     a_lo = a_smem.index(0).slice(0, half_k, 1).load(layout=dot_layout_a)
-    b_lo = b_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
     a_hi = a_smem.index(0).slice(half_k, half_k, 1).load(layout=dot_layout_a)
-    b_hi = (
-        b_smem.index(0)
+    bg_lo = (
+        bg_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
+    )
+    bg_hi = (
+        bg_smem.index(0)
         .slice(half_k, half_k, 1)
         .permute([1, 0])
         .load(layout=dot_layout_b)
     )
+    bu_lo = (
+        bu_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
+    )
+    bu_hi = (
+        bu_smem.index(0)
+        .slice(half_k, half_k, 1)
+        .permute([1, 0])
+        .load(layout=dot_layout_b)
+    )
+
     for tile in gl.static_range(num_k_tiles):
         if tile + NUM_BUFFERS - 1 < num_k_tiles:
-            # This buffer held tile - 1, which is already in registers.
-            offset = (k_base + tile + NUM_BUFFERS - 1) * BLOCK_K
-            buffer = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
-            gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(buffer))
-            gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(buffer))
+            offset = (tile + NUM_BUFFERS - 1) * BLOCK_K
+            buf = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
+            gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(buf))
+            gl.amd.cdna5.tdm.async_load(bg_desc, [0, offset], bg_smem.index(buf))
+            gl.amd.cdna5.tdm.async_load(bu_desc, [0, offset], bu_smem.index(buf))
         if tile + 1 < num_k_tiles:
-            # Wait for tile + 1 only; later tiles' A/B pairs stay in flight.
             gl.amd.cdna5.tdm.async_wait(
-                2 * (min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1)
+                3 * (min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1)
             )
-            buffer = (tile + 1) % NUM_BUFFERS
-            next_a_lo = (
-                a_smem.index(buffer).slice(0, half_k, 1).load(layout=dot_layout_a)
+            buf = (tile + 1) % NUM_BUFFERS
+            next_a_lo = a_smem.index(buf).slice(0, half_k, 1).load(layout=dot_layout_a)
+            next_a_hi = (
+                a_smem.index(buf).slice(half_k, half_k, 1).load(layout=dot_layout_a)
             )
-            next_b_lo = (
-                b_smem.index(buffer)
+            next_bg_lo = (
+                bg_smem.index(buf)
                 .slice(0, half_k, 1)
                 .permute([1, 0])
                 .load(layout=dot_layout_b)
             )
-            next_a_hi = (
-                a_smem.index(buffer).slice(half_k, half_k, 1).load(layout=dot_layout_a)
-            )
-            next_b_hi = (
-                b_smem.index(buffer)
+            next_bg_hi = (
+                bg_smem.index(buf)
                 .slice(half_k, half_k, 1)
                 .permute([1, 0])
                 .load(layout=dot_layout_b)
             )
-        acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
-        acc_hi = gl.amd.cdna5.wmma(a_hi, b_hi, acc_hi)
+            next_bu_lo = (
+                bu_smem.index(buf)
+                .slice(0, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+            next_bu_hi = (
+                bu_smem.index(buf)
+                .slice(half_k, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+
+        acc_g_lo = gl.amd.cdna5.wmma(a_lo, bg_lo, acc_g_lo)
+        acc_g_hi = gl.amd.cdna5.wmma(a_hi, bg_hi, acc_g_hi)
+        acc_u_lo = gl.amd.cdna5.wmma(a_lo, bu_lo, acc_u_lo)
+        acc_u_hi = gl.amd.cdna5.wmma(a_hi, bu_hi, acc_u_hi)
+
         if tile + 1 < num_k_tiles:
             a_lo = next_a_lo
-            b_lo = next_b_lo
             a_hi = next_a_hi
-            b_hi = next_b_hi
-    acc = acc + acc_hi
-    gl.amd.cdna5.tdm.async_wait(0)
+            bg_lo = next_bg_lo
+            bg_hi = next_bg_hi
+            bu_lo = next_bu_lo
+            bu_hi = next_bu_hi
 
-    tile_m = off_m + gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
-    offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
-    tile_n = pid_n * BLOCK_N + offs_n
-    mask = tile_m[:, None] < ACTUAL_M
-    if not EVEN_N:
-        mask = mask & (tile_n[None, :] < N)
-    if SPLIT_K == 1:
-        output_offsets = (tile_m[:, None] * stride_om + tile_n[None, :] * stride_on).to(
-            gl.int32
-        )
-        result = acc.to(out_ptr.dtype.element_ty)
-        if ADD3:
-            # Preserve the materialized BF16 projection boundary used by torch.mm.
-            addend_a = gl.amd.cdna5.buffer_load(
-                addend_a_ptr,
-                (tile_m[:, None] * stride_addend_am + tile_n[None, :]).to(gl.int32),
-                mask=mask,
-            )
-            addend_b = gl.amd.cdna5.buffer_load(
-                addend_b_ptr,
-                (tile_m[:, None] * stride_addend_bm + tile_n[None, :]).to(gl.int32),
-                mask=mask,
-            )
-            result = (result + addend_a + addend_b).to(gl.bfloat16)
-        gl.amd.cdna5.buffer_store(result, out_ptr, output_offsets, mask=mask)
-    else:
-        tile_offsets = (tile_m[:, None] * partial_row_stride + tile_n[None, :]).to(
-            gl.int32
-        )
-        partial_offsets = pid_split * split_stride + tile_offsets
-        if not FUSED_REDUCE:
-            gl.amd.cdna5.buffer_store(acc, partial_ptr, partial_offsets, mask=mask)
-        else:
-            # ".cg" stores and loads work at device scope, so the last program
-            # does not read another program's partial stale from a
-            # non-coherent cache, whichever XCD wrote it.
-            gl.amd.cdna5.buffer_store(
-                acc, partial_ptr, partial_offsets, mask=mask, cache=".cg"
-            )
-            # Every wave drains its own stores, and the barrier orders all of
-            # them before the relaxed counter bump that announces the partial.
-            wait_stores()
-            gl.barrier()
-            counter = gl.program_id(2) * gl.num_programs(0) + gl.program_id(0)
-            old = gl.atomic_add(counter_ptr + counter, 1, sem="relaxed", scope="gpu")
-            if old == SPLIT_K - 1:
-                # Every other partition has arrived; rearm for the next launch.
-                gl.store(counter_ptr + counter, 0)
-                # Sum in split order, as the separate reduction does, so the
-                # result does not depend on the arrival order.
-                total = gl.amd.cdna5.buffer_load(
-                    partial_ptr, tile_offsets, mask=mask, other=0.0, cache=".cg"
-                )
-                for split in gl.static_range(1, SPLIT_K):
-                    total += gl.amd.cdna5.buffer_load(
-                        partial_ptr,
-                        split * split_stride + tile_offsets,
-                        mask=mask,
-                        other=0.0,
-                        cache=".cg",
-                    )
-                output_offsets = (
-                    tile_m[:, None] * stride_om + tile_n[None, :] * stride_on
-                ).to(gl.int32)
-                gl.amd.cdna5.buffer_store(
-                    total.to(out_ptr.dtype.element_ty),
-                    out_ptr,
-                    output_offsets,
-                    mask=mask,
-                )
+    gate = (acc_g_lo + acc_g_hi).to(gl.bfloat16).to(gl.float32)
+    up = (acc_u_lo + acc_u_hi).to(gl.bfloat16).to(gl.float32)
+    gl.amd.cdna5.tdm.async_wait(0)
+    silu_out = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(
+        out_ptr.dtype.element_ty
+    )
+
+    offs_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
+    tile_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
+    mask = (off_m + offs_m)[:, None] < ACTUAL_M
+    out_base = out_ptr + off_m.to(gl.int64) * stride_om
+    output_offsets = (offs_m[:, None] * stride_om + tile_n[None, :] * stride_on).to(
+        gl.int32
+    )
+    gl.amd.cdna5.buffer_store(silu_out, out_base, output_offsets, mask=mask)
 
 
 def _gluon_wmma_dense_reduce_gfx1250_launch_metadata(grid, kernel, args):
@@ -538,6 +911,30 @@ def _use_wide_split_tiles(n: int, k: int) -> bool:
     return tiles * split >= _NUM_CUS // 4
 
 
+@functools.cache
+def dense_num_xcds_gfx1250(device: torch.device) -> int:
+    """Return the XCDs, each with its own L2, of ``device``'s partition.
+
+    Rounded, so a part with a few CUs disabled per XCD still counts them all.
+    """
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    return max(1, round(cus / _CUS_PER_XCD))
+
+
+def _use_half_stages(block_m: int, block_n: int, block_k: int) -> bool:
+    """Return whether 64 x 128 tiles stream their 256-wide K tiles in halves.
+
+    LDS holds three whole stages of these tiles, so only two are in flight;
+    six half stages keep five in flight. The result is bitwise the same.
+    MI455X, cold weights, graph replay, Muse Spark projections (us, whole ->
+    half stages): 4608 x 8192 at 224 and 256 rows 29.5 -> 21.7 and 29.6 ->
+    21.9; 8192 x 4096 at 192 rows 14.7 -> 12.3; 8192 x 2048 at 192 rows 8.2
+    -> 7.4. 64 x 64 tiles, which hold four whole stages, gained or lost up to
+    0.9 us depending on the shape, so they keep whole stages.
+    """
+    return block_m == 64 and block_n == 128 and block_k == 256
+
+
 def _dense_num_buffers(
     requested: int,
     k_tiles: int,
@@ -573,6 +970,8 @@ def _launch_wmma_tdm_dense_tiles(
     counters: torch.Tensor | None,
     addends: tuple[torch.Tensor, torch.Tensor] | None = None,
     fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    silu_and_mul: bool = False,
+    reduce_from_zero: bool = False,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -612,17 +1011,19 @@ def _launch_wmma_tdm_dense_tiles(
         raise ValueError("the add3 epilogue needs split_k=1")
     if fp8_out is not None and split_k == 1:
         raise ValueError("the FP8 output is quantized by the split-K reduction")
+    stage_k = block_k // 2 if _use_half_stages(block_m, block_n, block_k) else block_k
+    stages_per_tile = block_k // stage_k
     num_buffers = _dense_num_buffers(
-        num_buffers,
-        k_tiles // split_k,
+        stages_per_tile * num_buffers,
+        stages_per_tile * k_tiles // split_k,
         groups * triton.cdiv(n, block_n) * split_k * triton.cdiv(m, block_m),
         block_m=block_m,
         block_n=block_n,
-        block_k=block_k,
+        block_k=stage_k,
     )
     partial = (
         torch.empty((split_k, m, groups * n), device=A.device, dtype=torch.float32)
-        if split_k > 1
+        if (split_k > 1 or silu_and_mul)
         else out
     )
     if out is None:
@@ -641,8 +1042,17 @@ def _launch_wmma_tdm_dense_tiles(
     else:
         addend_args = (*addends, addends[0].stride(0), addends[1].stride(0))
     grid = (groups * triton.cdiv(n, block_n), split_k, triton.cdiv(m, block_m))
-    fused_reduce = split_k > 1 and fp8_out is None and counters is not None
-    if fused_reduce:
+    num_xcds = (
+        dense_num_xcds_gfx1250(A.device) if block_m > _DISPATCH_ORDER_MAX_BLOCK_M else 1
+    )
+    fused_reduce = split_k > 1 and fp8_out is None and counters is not None and not silu_and_mul
+    if silu_and_mul:
+        if counters is None or grouped or (n // 2) % block_n != 0:
+            raise ValueError(
+                "silu_and_mul requires ungrouped counters and (N // 2) % block_n == 0"
+            )
+        _check_dense_counters(counters, (grid[0] // 2) * grid[2], A.device)
+    elif fused_reduce:
         _check_dense_counters(counters, grid[0] * grid[2], A.device)
     _wmma_tdm_dense_kernel[grid](
         A,
@@ -657,7 +1067,7 @@ def _launch_wmma_tdm_dense_tiles(
         partial,
         partial.stride(0),
         partial.stride(1),
-        counters if fused_reduce else None,
+        counters if (fused_reduce or silu_and_mul) else None,
         *addend_args,
         *group_strides,
         ACTUAL_M=m,
@@ -665,6 +1075,7 @@ def _launch_wmma_tdm_dense_tiles(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
+        STAGE_K=stage_k,
         NUM_BUFFERS=num_buffers,
         K=A.shape[1],
         SPLIT_K=split_k,
@@ -673,6 +1084,9 @@ def _launch_wmma_tdm_dense_tiles(
         ADD3=addends is not None,
         GROUPS=groups,
         FUSED_REDUCE=fused_reduce,
+        NUM_XCDS=num_xcds,
+        SILU_AND_MUL=silu_and_mul,
+        REDUCE_FROM_ZERO=reduce_from_zero,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
@@ -694,7 +1108,7 @@ def _launch_wmma_tdm_dense_tiles(
             num_warps=4,
             num_stages=1,
         )
-    elif split_k > 1 and not fused_reduce:
+    elif split_k > 1 and not fused_reduce and not silu_and_mul:
         _reduce_dense_partials(partial, out.view(m, groups * n) if grouped else out)
 
 
@@ -765,7 +1179,7 @@ def use_gluon_wmma_dense_gfx1250(m: int, k: int, n: int) -> bool:
     Preferring this over the M == 1 row-CTA GEMV is the registry's choice,
     not this predicate's.
     """
-    if k % 128 != 0 or n % 16 != 0:
+    if k % 128 != 0 or n <= 0 or n % 8 != 0:
         return False
     if _use_dense_m64_tile(m):
         return n <= _DENSE_M64_MAX_N
@@ -834,7 +1248,7 @@ def gluon_wmma_tdm_dense_gfx1250(
     if not use_gluon_wmma_dense_gfx1250(m, k, n):
         raise ValueError(
             f"dense WMMA needs 1 <= M <= {_DENSE_MAX_M}, K % 128 == 0, "
-            f"N % 16 == 0 and, from M={_DENSE_M64_MIN_M}, N <= "
+            f"N > 0, N % 8 == 0 and, from M={_DENSE_M64_MIN_M}, N <= "
             f"{_DENSE_M64_MAX_N}; got M={m}, K={k}, N={n}"
         )
 
@@ -852,64 +1266,52 @@ def gluon_wmma_tdm_dense_gfx1250(
             f"out must be GPU BF16 ({m}, {n}) with unit row stride colocated with A"
         )
 
-    block_k = 256 if k % 256 == 0 else 128
-    if _use_dense_m64_tile(m):
-        _launch_wmma_tdm_dense_tiles(
-            A,
-            B,
-            out,
-            block_m=_dense_row_tile(m),
-            block_n=32,
-            block_k=block_k,
-            warp_bases=_WARP_BASES_4,
-            counters=counters,
-            split_k=split_k,
-            num_buffers=_DENSE_BUFFERS,
-        )
-        return out
-    if _use_128_column_tiles(16, n):
-        _launch_wmma_tdm_dense_tiles(
-            A,
-            B,
-            out,
-            block_m=16,
-            block_n=128,
-            block_k=128,
-            warp_bases=_WARP_BASES_N8,
-            counters=counters,
-            split_k=split_k,
-            num_buffers=6,
-        )
-        return out
-    if split_k is None and _use_wide_split_tiles(n, k):
-        _launch_wmma_tdm_dense_tiles(
-            A,
-            B,
-            out,
-            block_m=16,
-            block_n=_WIDE_BLOCK_N,
-            block_k=256,
-            warp_bases=_WARP_BASES_N4,
-            counters=counters,
-            split_k=None,
-            num_buffers=_WIDE_BUFFERS,
-        )
-        return out
-    # One warp per 16-column WMMA tile along N.
-    block_n = 32 if n % 32 == 0 and n // 32 >= 192 else 16
+    block_m, block_n, block_k, num_buffers, warp_bases, tile_split_k = (
+        _wmma_dense_tiles(m, n, k, split_k)
+    )
     _launch_wmma_tdm_dense_tiles(
         A,
         B,
         out,
-        block_m=16,
+        block_m=block_m,
         block_n=block_n,
         block_k=block_k,
-        warp_bases=_WARP_BASES_2 if block_n == 32 else _WARP_BASES_1,
+        warp_bases=warp_bases,
         counters=counters,
-        split_k=split_k,
-        num_buffers=_DENSE_BUFFERS,
+        split_k=tile_split_k,
+        num_buffers=num_buffers,
     )
     return out
+
+
+def _wmma_dense_tiles(
+    m: int, n: int, k: int, split_k: int | None
+) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int | None]:
+    """Return dense WMMA tiles for ``gluon_wmma_tdm_dense_gfx1250``."""
+    block_k = 256 if k % 256 == 0 else 128
+    if _use_dense_m64_tile(m):
+        return (
+            _dense_row_tile(m),
+            32,
+            block_k,
+            _DENSE_BUFFERS,
+            _WARP_BASES_4,
+            split_k,
+        )
+    if _use_128_column_tiles(16, n):
+        return (16, 128, 128, 6, _WARP_BASES_N8, split_k)
+    if split_k is None and _use_wide_split_tiles(n, k):
+        return (16, _WIDE_BLOCK_N, 256, _WIDE_BUFFERS, _WARP_BASES_N4, None)
+    # One warp per 16-column WMMA tile along N.
+    block_n = 32 if n % 32 == 0 and n // 32 >= 192 else 16
+    return (
+        16,
+        block_n,
+        block_k,
+        _DENSE_BUFFERS,
+        _WARP_BASES_2 if block_n == 32 else _WARP_BASES_1,
+        split_k,
+    )
 
 
 def gluon_wmma_tdm_mla_qkv_gate_gfx1250(
@@ -2198,11 +2600,7 @@ def gluon_mm_a16w16_gfx1250(
             f"out must be GPU {out_dtype} ({m}, {n}) with unit column stride"
         )
 
-    tiles = (
-        _mm_a16w16_wide_tiles(m, n)
-        or _mm_a16w16_decode_tiles(m, n, k)
-        or _mm_a16w16_tiles(m, n, k)
-    )
+    tiles = _mm_a16w16_dense_tiles(m, n, k)
     if tiles is None:
         _launch_largem(A, B, out)
         return out
@@ -2220,6 +2618,231 @@ def gluon_mm_a16w16_gfx1250(
         split_k=split_k,
     )
     return out
+
+
+def _mm_a16w16_dense_tiles(
+    m: int, n: int, k: int
+) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int | None] | None:
+    """Return dense WMMA tiles for ``gluon_mm_a16w16_gfx1250``, or ``None``."""
+    return (
+        _mm_a16w16_wide_tiles(m, n)
+        or _mm_a16w16_decode_tiles(m, n, k)
+        or _mm_a16w16_tiles(m, n, k)
+    )
+
+
+# Map from served dense GEMM kernel name to REDUCE_FROM_ZERO:
+# gluon_wmma_dense_gemv_gfx1250 reduces in-kernel from split 0 (False);
+# gluon_mm_a16w16_gfx1250 reduces in a separate launch from 0.0 (True).
+DENSE_SILU_AND_MUL_GEMMS: dict[str, bool] = {
+    "gluon_wmma_dense_gemv_gfx1250": False,
+    "gluon_mm_a16w16_gfx1250": True,
+}
+
+
+def _silu_and_mul_tiles_for_kernel(
+    m: int, n: int, k: int, kernel_name: str
+) -> tuple[int, int, int, int, tuple[tuple[int, int], ...], int | None] | None:
+    if m < 1 or k % 128 != 0 or n % 2 != 0:
+        return None
+    if kernel_name == "gluon_wmma_dense_gemv_gfx1250":
+        if not use_gluon_wmma_dense_gfx1250(m, k, n):
+            return None
+        tiles = _wmma_dense_tiles(m, n, k, None)
+    elif kernel_name == "gluon_mm_a16w16_gfx1250":
+        if not use_gluon_mm_a16w16_gfx1250(m, k, n):
+            return None
+        tiles = _mm_a16w16_dense_tiles(m, n, k)
+    else:
+        return None
+    if tiles is None or (n // 2) % tiles[1] != 0:
+        return None
+    return tiles
+
+
+def gluon_wmma_dense_gemv_silu_and_mul_num_counters_gfx1250(
+    m: int, n: int, k: int
+) -> int:
+    """Return the int32 counter count needed by :func:`gluon_wmma_dense_gemv_silu_and_mul_gfx1250`."""
+    tiles = _silu_and_mul_tiles_for_kernel(
+        m, n, k, "gluon_wmma_dense_gemv_gfx1250"
+    )
+    if tiles is None:
+        return 0
+    return triton.cdiv(m, tiles[0]) * (n // (2 * tiles[1]))
+
+
+def supports_gluon_wmma_dense_gemv_silu_and_mul_gfx1250(
+    m: int, n: int, k: int
+) -> bool:
+    """Return whether fused gate_up + SiLU*mul matches ``gluon_wmma_dense_gemv_gfx1250``."""
+    return (
+        _silu_and_mul_tiles_for_kernel(
+            m, n, k, "gluon_wmma_dense_gemv_gfx1250"
+        )
+        is not None
+    )
+
+
+def gluon_mm_a16w16_silu_and_mul_num_counters_gfx1250(
+    m: int, n: int, k: int
+) -> int:
+    """Return the int32 counter count needed by :func:`gluon_mm_a16w16_silu_and_mul_gfx1250`."""
+    tiles = _silu_and_mul_tiles_for_kernel(m, n, k, "gluon_mm_a16w16_gfx1250")
+    if tiles is None:
+        return 0
+    return triton.cdiv(m, tiles[0]) * (n // (2 * tiles[1]))
+
+
+def supports_gluon_mm_a16w16_silu_and_mul_gfx1250(
+    m: int, n: int, k: int
+) -> bool:
+    """Return whether fused gate_up + SiLU*mul matches ``gluon_mm_a16w16_gfx1250``."""
+    return (
+        _silu_and_mul_tiles_for_kernel(m, n, k, "gluon_mm_a16w16_gfx1250")
+        is not None
+    )
+
+
+def _run_dense_silu_and_mul_gfx1250(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    counters: torch.Tensor,
+    *,
+    kernel_name: str,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if A.ndim != 2 or B.ndim != 2:
+        raise ValueError("A and B must be 2D")
+    m, k = A.shape
+    n = B.shape[0]
+    if B.shape[1] != k:
+        raise ValueError(f"B must be [N, {k}], got {tuple(B.shape)}")
+    if (
+        A.dtype != torch.bfloat16
+        or B.dtype != torch.bfloat16
+        or not A.is_cuda
+        or B.device != A.device
+        or A.stride(1) != 1
+        or not B.is_contiguous()
+    ):
+        raise ValueError(
+            "A must be GPU BF16 with unit column stride and B contiguous GPU "
+            "BF16 colocated with A"
+        )
+    tiles = _silu_and_mul_tiles_for_kernel(m, n, k, kernel_name)
+    if tiles is None:
+        raise ValueError(
+            f"{kernel_name} silu_and_mul unsupported shape M={m}, N={n}, K={k}"
+        )
+    half_n = n // 2
+    if out is None:
+        out = torch.empty((m, half_n), device=A.device, dtype=torch.bfloat16)
+    elif (
+        tuple(out.shape) != (m, half_n)
+        or out.dtype != torch.bfloat16
+        or out.device != A.device
+        or out.stride(1) != 1
+    ):
+        raise ValueError(
+            f"out must be GPU bfloat16 ({m}, {half_n}) with unit column stride"
+        )
+    block_m, block_n, block_k, num_buffers, warp_bases, split_k = tiles
+    effective_split_k = (
+        _dense_split_k(n, block_n, k // block_k, num_buffers)
+        if split_k is None
+        else split_k
+    )
+    if (
+        effective_split_k == 1
+        and block_m <= _DISPATCH_ORDER_MAX_BLOCK_M
+        and not _use_half_stages(block_m, block_n, block_k)
+        and half_n % block_n == 0
+    ):
+        grid_n = half_n // block_n
+        grid_m = triton.cdiv(m, block_m)
+        paired_buffers = _dense_num_buffers(
+            min(num_buffers, _PAIRED_SILU_BUFFERS),
+            k // block_k,
+            grid_n * grid_m,
+            block_m=block_m,
+            block_n=2 * block_n,
+            block_k=block_k,
+        )
+        _wmma_tdm_dense_paired_silu_kernel[(grid_n, 1, grid_m)](
+            A,
+            B,
+            out,
+            A.stride(0),
+            A.stride(1),
+            B.stride(0),
+            B.stride(1),
+            out.stride(0),
+            out.stride(1),
+            m,
+            HALF_N=half_n,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            NUM_BUFFERS=paired_buffers,
+            K=k,
+            WARP_BASES=warp_bases,
+            NUM_XCDS=1,
+            num_warps=1 << len(warp_bases),
+            num_stages=1,
+            waves_per_eu=1,
+            **extern_compile_options(),
+        )
+        return out
+    _launch_wmma_tdm_dense_tiles(
+        A,
+        B,
+        out,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        num_buffers=num_buffers,
+        warp_bases=warp_bases,
+        counters=counters,
+        split_k=split_k,
+        silu_and_mul=True,
+        reduce_from_zero=DENSE_SILU_AND_MUL_GEMMS[kernel_name],
+    )
+    return out
+
+
+def gluon_wmma_dense_gemv_silu_and_mul_gfx1250(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    counters: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bitwise fused ``gluon_wmma_dense_gemv_gfx1250`` + ``silu_and_mul`` on CDNA5."""
+    return _run_dense_silu_and_mul_gfx1250(
+        A,
+        B,
+        counters,
+        kernel_name="gluon_wmma_dense_gemv_gfx1250",
+        out=out,
+    )
+
+
+def gluon_mm_a16w16_silu_and_mul_gfx1250(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    counters: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bitwise fused ``gluon_mm_a16w16_gfx1250`` + ``silu_and_mul`` on CDNA5."""
+    return _run_dense_silu_and_mul_gfx1250(
+        A,
+        B,
+        counters,
+        kernel_name="gluon_mm_a16w16_gfx1250",
+        out=out,
+    )
 
 
 def _mm_a16w16_fp8_tiles(

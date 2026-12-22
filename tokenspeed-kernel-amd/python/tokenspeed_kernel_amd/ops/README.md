@@ -2483,6 +2483,9 @@ request, in BF16, FP16 or unit-scale FP8.
 - Lengths, the page-table row stride and the split count are runtime
   values, so one binary serves every length, and a graph captured at one
   `max_seqlen_k` stays correct at any other.
+- The page table and lengths pointers keep no alignment class: a mixed
+  batch's decode rows (`_forward_mixed`) start at any row of them, and a
+  second binary would compile while serving.
 - With `output_gate` (BF16 `[rows, heads * head_dim]`, unit inner stride),
   the merge stores `weightless_rmsnorm_gated_sigmoid` of the output with the
   same bits (the `rmsnorm_output_gate` feature): it normalizes each head in
@@ -2494,7 +2497,12 @@ request, in BF16, FP16 or unit-scale FP8.
 A work-group owns 16 folded rows `(query position, head of the KV group)` a
 wave, of one request and KV head, and one split of the pages its rows can
 see; the split count is the third grid dimension, and each work-group sizes
-its page range from its request's own length. It streams its pages with TDM
+its page range from its request's own length. Consecutive work-groups go to
+different XCDs, so full layers read a request's splits from consecutive
+program ids: in the grid's own order request `r` of a batch of `8k` requests
+keeps to XCD `r % 8`, and one long request in a ragged batch then streams on
+an eighth of the CUs. Sliding layers keep the grid's order, which measured
+up to 1 us faster at their equal 2048-key windows. It streams its pages with TDM
 into LDS, two pages' K and V in flight while each wave runs two WMMAs and an
 online softmax on the current page, and stores its rows' normalized partial
 and base-2 LSE. An eight-wave reduce per (row, head) merges up to 128 splits
@@ -2520,7 +2528,13 @@ share each page in LDS, so the batch reads a page once rather than once per
 
 The host picks the split count from the batch shape and `max_seqlen_k`:
 about four one-wave or two wider work-groups a CU, at least four pages a
-split. At Muse Spark's TP4 shapes on MI455X (32 query and 4 KV heads, head
+split. Full layers of four-wave work-groups take four a CU and at most 128
+splits, rounded down to a power of two (the reduce's bucket): with ragged
+lengths the longest request's chain sets the time.
+Eight-row FP8 verify over 3 or 4 requests of 64k-550k keys takes 78-90 us a
+layer, where the grid's order and two work-groups a CU took 90-141 us; 8
+requests of 64k-550k take 147 rather than 250 us; equal lengths stay within
+3%. At Muse Spark's TP4 shapes on MI455X (32 query and 4 KV heads, head
 dim 64, BF16, CUDA-graph replay) one call takes 8.4 us for a 2048-key window,
 10.8 us for one row over 32k keys, 18.5 us over 131k keys and 97 us over 1M
 keys (about 11 TB/s), against 15.7, 50, 115 and 288 us for the paths it
@@ -2557,6 +2571,14 @@ edge pages pay for it. A grid smaller than two work-groups a CU splits the
 keys, at least eight pages a split, and the decode's reduce merges the
 partials; otherwise each work-group stores its output directly.
 
+Work-groups go to the eight XCDs round-robin by linear program id, so each
+work-group decodes its request, row block and split from that id with the
+row block fastest. With the request fastest, a batch of two or four
+requests kept each request on four or two XCDs. A Mix step's sliding layer
+runs the chunk and the verify requests' few rows in one launch, and 8192
+rows under a 2047-key window beside three verify requests took 305 us
+instead of 106 (2048 rows: 81 against 39 us).
+
 At Muse Spark's TP4 shapes on MI455X (32 query and 4 KV heads, head dim 64)
 it takes 1.6 ms for 1600 rows on a 142k-key prefix, 1.65 ms for a
 24k-row chunk, 0.31 ms for four 64-row runs on 142k-key prefixes and 0.31
@@ -2567,15 +2589,35 @@ Every work-group streams its rows' whole visible prefix, so on long prefixes
 the kernel waits on HBM, and the KV traffic grows with the row blocks. Once
 the keys a request's rows see hold 192 MiB of K and V or more (393k FP8 or
 196k BF16 keys at four KV heads and head dim 64), and it has at least 256
-folded rows, the work-group runs sixteen waves over 256 folded rows and
-reads the prefix a quarter as often. For an 8192-row FP8 chunk at these
-shapes: 18.5 against 20.1 ms on a 524k-key prefix and 37 against 59 ms on
-1M keys; at 393k keys the two tie, and at 131k sixteen waves lose 2%.
+folded rows, the work-group covers 256 folded rows and reads the prefix a
+quarter as often. For an 8192-row FP8 chunk at these shapes: 18.5 against
+20.1 ms on a 524k-key prefix and 37 against 59 ms on 1M keys; at 393k keys
+the two tie, and at 131k the wide work-group loses 2% (one 16-row tile a
+wave, before the change below).
 
-Wave count and key split are per-batch choices, and startup's extends have
-no cached prefix, so they never split. Under kernel warmup the registry
+Each wave reads every page's K and V from LDS into its WMMA operands, so the
+LDS reads a row costs depend on how many 16-row tiles a wave holds, not on
+the work-group's size. The wide work-group runs eight waves of two tiles,
+wave `w` holding rows `16 w` and `16 (w + 8)` onward behind one operand
+load; the 64-row one keeps four waves of one, where two tiles a wave
+measured -10% to +22%. The work-group's rows and key splits do not change,
+so neither does the output. Against sixteen waves of one tile, at 512-8192
+rows over 8k-400k keys: FP8 head dim 64 is 1-13% faster (8192 rows over
+400k keys 14.3 -> 12.4 ms), BF16 24-36% at head dim 64 and 8-21% at 128.
+
+A narrow batch, short window or short context, that would fill at least
+four 128-row work-groups a CU and splits the keys at neither size runs
+128-row work-groups of four waves holding two tiles each. Every row then
+streams its pages in one work-group either way, so the output is the same.
+FP8 at Muse Spark's TP4 shapes under a 2047-key window: 8192 rows 90 -> 75
+us, 16384 rows 179 -> 145 us; a Mix step's sliding layer with 8192 chunk
+rows 109 -> 93 us. At exactly four a CU some shapes lose up to 14% (BF16
+head dim 64 under a 511-key window, a fresh FP8 full prompt 9%).
+
+Work-group size and key split are per-batch choices, and startup's extends
+have no cached prefix, so they never split. Under kernel warmup the registry
 entry also calls `warm_gluon_mha_extend_paged_gfx1250`, which compiles both
-wave counts with and without a split for the call's heads, dtype and
+work-group sizes with and without a split for the call's heads, dtype and
 window. A long prompt then compiles nothing on arrival (about 0.3 s a
 variant on a cold cache).
 

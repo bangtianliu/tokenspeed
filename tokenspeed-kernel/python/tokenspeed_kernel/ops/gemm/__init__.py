@@ -805,7 +805,7 @@ def _mm_selected_kernel_name(
     ``alpha`` or override), requiring ``features`` (None: no requirement);
     None when no kernel serves them. The other arguments are as for
     :func:`mm`."""
-    M, K = A.shape
+    M, K = A.shape[0], A.shape[-1]
     # mm's own reading of B's layout and width.
     b_layout = "KN" if B.shape[0] == K else "NK"
     N = B.shape[-1] if b_layout == "KN" else B.shape[0]
@@ -1042,15 +1042,8 @@ def mm(
             warm_gluon_mm_a16w16_skinny(A, B)
             warm_gluon_mm_a16w16_pipelined(A, B)
             warm_gluon_mm_a16w16_decode(A, B)
-        # Let the registry check the small-N policy's layout/alignment traits.
-        small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
-        if (
-            bias is None
-            and not small_n
-            and M <= BF16_GEMM_MAX_M
-            and flashinfer_joint_bf16_supported(A, B, out)
-            and not is_serving()
-        ):
+        shortcut, tgv_tactic = _bf16_mm_shortcut(A, B, out, bias, enable_pdl)
+        if shortcut == "flashinfer_bf16_gemm":
             shape_params = {"M": M, "N": N, "K": K}
             ShapeCapture.get().record(
                 "gemm", "mm", "flashinfer_bf16_gemm", A.dtype, shape_params
@@ -1064,23 +1057,7 @@ def mm(
                 has_out=out is not None,
             ):
                 return flashinfer_bf16_gemm(A, B, out)
-        # Decode rows on small weights take one pinned TGV tile on SM100/103/107
-        # under PDL (README "Decode GEMMs on small weights"). Like the joint
-        # path, only before serving: CUDA graphs captured at startup keep the
-        # tile, and eager calls while serving keep cuBLASLt. Registering the
-        # tile kernel instead (m bounds, a K-window, weight-size, and one-wave
-        # mnk_problem_filter, plus serving, bias, and 32-byte alignment traits
-        # that mm() does not pass today) was considered; it stays a shortcut
-        # like the joint path so both serving-gated FlashInfer routes sit
-        # here. So override= and solution= skip it, it cannot be benchmarked
-        # by name, and for the GEMMs it routes it precedes every registered
-        # BF16 gemm.mm kernel, plugins included.
-        tgv_tactic = (
-            flashinfer_tgv_decode_tactic(A, B, out)
-            if bias is None and not small_n and not is_serving()
-            else None
-        )
-        if tgv_tactic is not None:
+        if shortcut == "flashinfer_tgv_decode_gemm":
             shape_params = {"M": M, "N": N, "K": K}
             ShapeCapture.get().record(
                 "gemm", "mm", "flashinfer_tgv_decode_gemm", A.dtype, shape_params
@@ -1094,7 +1071,7 @@ def mm(
                 has_out=out is not None,
             ):
                 return flashinfer_tgv_decode_gemm(A, B, out, tgv_tactic)
-        if bias is None and not small_n and _use_mv(A, B, out):
+        if shortcut == "mv":
             return mv(A, B, out)
 
     traits = _mm_traits(
@@ -2161,29 +2138,53 @@ def _mv_alignment(
     )
 
 
+def _bf16_mm_shortcut(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    enable_pdl: bool,
+) -> tuple[str | None, Any]:
+    """Return ``(route, tgv_tactic)`` for BF16 ``mm()`` shortcut routes."""
+    if bias is not None:
+        return None, None
+    M, K = A.shape[0], A.shape[-1]
+    N = B.shape[0]
+    small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
+    if small_n:
+        return None, None
+    if (
+        M <= BF16_GEMM_MAX_M
+        and flashinfer_joint_bf16_supported(A, B, out)
+        and not is_serving()
+    ):
+        return "flashinfer_bf16_gemm", None
+    tgv_tactic = (
+        flashinfer_tgv_decode_tactic(A, B, out) if not is_serving() else None
+    )
+    if tgv_tactic is not None:
+        return "flashinfer_tgv_decode_gemm", tgv_tactic
+    if _use_mv(A, B, out):
+        return "mv", None
+    return None, None
+
+
 @lru_cache(maxsize=64)
-def _select_mv(
+def _select_mv_name(
     m: int,
     n: int,
     k: int,
-    on_cuda: bool,
     x_dtype: torch.dtype,
     weight_dtype: torch.dtype,
     weight_split: bool,
     operands_aligned_16: bool,
     out_aligned_16: bool,
-):
+) -> str | None:
     signature = _MV_SIGNATURES.get((x_dtype, weight_dtype))
-    if not on_cuda or signature is None:
-        return torch_decode_gemv
+    if signature is None:
+        return None
 
     reg = KernelRegistry.get()
-    # Honor each registered implementation's architecture gate and dtype
-    # signature before its shape traits, including the specialized CDNA5
-    # kernels. Kernels that take a split weight declare the weight_split trait.
-    # A kernel that needs 16-byte aligned operands or output declares the
-    # alignment traits, as mm's kernels do, and an offset view selects the
-    # next match.
     traits = {
         "m": m,
         "n": n,
@@ -2201,8 +2202,118 @@ def _select_mv(
         if spec_matches_traits(spec, traits) and spec_matches_shape_traits(
             spec, traits
         ):
-            return reg.get_impl(spec.name)
-    return torch_decode_gemv
+            return spec.name
+    return None
+
+
+@lru_cache(maxsize=64)
+def _select_mv(
+    m: int,
+    n: int,
+    k: int,
+    on_cuda: bool,
+    x_dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    weight_split: bool,
+    operands_aligned_16: bool,
+    out_aligned_16: bool,
+):
+    if not on_cuda:
+        return torch_decode_gemv
+    name = _select_mv_name(
+        m,
+        n,
+        k,
+        x_dtype,
+        weight_dtype,
+        weight_split,
+        operands_aligned_16,
+        out_aligned_16,
+    )
+    if name is None:
+        return torch_decode_gemv
+    return KernelRegistry.get().get_impl(name)
+
+
+def _mv_kernel_name(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor | None,
+) -> str:
+    """Return the kernel name that ``mv(x, weight, out)`` dispatches to."""
+    if out is not None and not out.is_contiguous():
+        return "torch_decode_gemv"
+    if (
+        flashinfer_joint_bf16_supported(x, weight, out)
+        and x.shape[0] <= BF16_GEMM_MAX_M
+    ):
+        return "torch_decode_gemv" if is_serving() else "flashinfer_bf16_gemm"
+    if not x.is_cuda or not x.is_contiguous() or not weight.is_contiguous():
+        return "torch_decode_gemv"
+    name = _select_mv_name(
+        x.shape[0],
+        weight.shape[0],
+        weight.shape[1],
+        x.dtype,
+        weight.dtype,
+        False,
+        *_mv_alignment(x, weight, out),
+    )
+    return name if name is not None else "torch_decode_gemv"
+
+
+def mm_kernel_name(
+    A: torch.Tensor,
+    B: torch.Tensor,
+) -> str | None:
+    """Name the kernel that ``mm(A, B)`` runs for 2-D BF16 ``A [M, K]``, ``B [N, K]``.
+
+    Applies to plain calls with no bias, out, scales, plan, or override.
+    Returns a ``gemm.mm`` name, a ``gemm.mv`` name (e.g.
+    ``gluon_wmma_dense_gemv_gfx1250``), ``flashinfer_bf16_gemm``,
+    ``flashinfer_tgv_decode_gemm``, ``torch_decode_gemv``, or ``None`` if
+    ``(A, B)`` are not eligible 2-D BF16 operands.
+    """
+    if (
+        A.ndim < 2
+        or B.ndim != 2
+        or A.dtype != torch.bfloat16
+        or B.dtype != torch.bfloat16
+        or A.shape[0] <= 0
+        or B.shape[0] <= 0
+        or A.shape[-1] != B.shape[1]
+    ):
+        return None
+    shortcut, _ = _bf16_mm_shortcut(A, B, None, None, False)
+    if shortcut == "mv":
+        return _mv_kernel_name(A, B, None)
+    if shortcut is not None:
+        return shortcut
+    M, K = A.shape[0], A.shape[-1]
+    N = B.shape[0]
+    traits = _mm_traits(
+        A,
+        B,
+        None,
+        None,
+        M=M,
+        N=N,
+        K=K,
+        b_layout="row_major",
+        out=None,
+        out_dtype=torch.bfloat16,
+        alpha=None,
+        quant=None,
+        block_size=None,
+        enable_pdl=False,
+    )
+    signature = _gemm_format_signature(
+        A, B, None, None, torch.bfloat16, None, None
+    )
+    try:
+        return select_kernel("gemm", "mm", signature, traits=traits).name
+    except NoKernelFoundError:
+        return None
 
 
 def _use_mv(
@@ -3271,6 +3382,40 @@ def _try_gluon_largem_gfx950(
     )
 
 
+def gluon_largem_gfx1250_serves(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> bool:
+    """Return whether ``_try_gluon_largem_gfx1250`` serves ``(activation, weight)``."""
+    return (
+        Platform.get().is_cdna5
+        and activation.ndim == 2
+        and weight.ndim == 2
+        and activation.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and activation.is_cuda
+        and weight.is_cuda
+        and weight.device == activation.device
+        and activation.is_contiguous()
+        and weight.is_contiguous()
+        and (
+            out is None
+            or (
+                out.is_cuda
+                and out.device == activation.device
+                and out.is_contiguous()
+            )
+        )
+        and use_gluon_largem_gfx1250(
+            int(activation.shape[0]),
+            int(activation.shape[1]),
+            int(weight.shape[0]),
+        )
+    )
+
+
 def _try_gluon_largem_gfx1250(
     activation: torch.Tensor,
     weight: torch.Tensor,
@@ -3282,32 +3427,7 @@ def _try_gluon_largem_gfx1250(
     Named K3 APIs and BF16 ``UnquantizedLinearMethod`` layers use this instead
     of registering the kernel on generic ``mm()``.
     """
-
-    if (
-        not Platform.get().is_cdna5
-        or activation.ndim != 2
-        or weight.ndim != 2
-        or activation.dtype != torch.bfloat16
-        or weight.dtype != torch.bfloat16
-        or not activation.is_cuda
-        or not weight.is_cuda
-        or weight.device != activation.device
-        or not activation.is_contiguous()
-        or not weight.is_contiguous()
-        or (
-            out is not None
-            and (
-                not out.is_cuda
-                or out.device != activation.device
-                or not out.is_contiguous()
-            )
-        )
-        or not use_gluon_largem_gfx1250(
-            int(activation.shape[0]),
-            int(activation.shape[1]),
-            int(weight.shape[0]),
-        )
-    ):
+    if not gluon_largem_gfx1250_serves(activation, weight, out=out):
         return None
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         gluon_mm_a16w16_largem_gfx1250,
@@ -5126,3 +5246,127 @@ def fp32_router_gemv_execute_sigmoid_topk(
         routed_scaling_factor,
         renormalize,
     )
+
+
+def try_select_mm_silu_and_mul(
+    A: torch.Tensor,
+    B: torch.Tensor,
+):
+    """Select a registered bitwise ``mm_silu_and_mul`` kernel matching ``mm(A, B)``, or ``None``."""
+    if (
+        A.ndim != 2
+        or B.ndim != 2
+        or A.shape[0] <= 0
+        or A.shape[1] != B.shape[1]
+        or B.shape[0] <= 0
+        or B.shape[0] % 2 != 0
+    ):
+        return None
+    target = mm_kernel_name(A, B)
+    if target is None:
+        return None
+    try:
+        return select_kernel(
+            "gemm",
+            "mm_silu_and_mul",
+            format_signature(
+                A=dense_tensor_format(A.dtype),
+                B=dense_tensor_format(B.dtype),
+            ),
+            traits={
+                "m": A.shape[0],
+                "n": B.shape[0],
+                "k": A.shape[1],
+                "mm_kernel": target,
+                "a_inner_stride_one": A.stride(-1) == 1,
+                "b_contiguous": B.is_contiguous(),
+            },
+        )
+    except NoKernelFoundError:
+        return None
+
+
+def mm_silu_and_mul_supported(
+    A: torch.Tensor,
+    B: torch.Tensor,
+) -> bool:
+    """Whether a registered bitwise fused ``mm_silu_and_mul`` kernel serves ``(A, B)``."""
+    return try_select_mm_silu_and_mul(A, B) is not None
+
+
+def has_mm_silu_and_mul_kernel(
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+) -> bool:
+    """Whether any registered ``mm_silu_and_mul`` kernel serves decode shapes for ``(n, k, dtype)``."""
+    if n <= 0 or k <= 0 or n % 2 != 0:
+        return False
+    reg = KernelRegistry.get()
+    sig = format_signature(
+        A=dense_tensor_format(dtype),
+        B=dense_tensor_format(dtype),
+    )
+    traits = {
+        "m": 8,
+        "n": n,
+        "k": k,
+        "a_inner_stride_one": True,
+        "b_contiguous": True,
+    }
+    for spec in reg.get_for_operator(
+        "gemm",
+        "mm_silu_and_mul",
+        platform=current_platform(),
+        format_signature=sig,
+    ):
+        probe_traits = dict(traits)
+        if "mm_kernel" in spec.traits and spec.traits["mm_kernel"]:
+            probe_traits["mm_kernel"] = next(iter(spec.traits["mm_kernel"]))
+        if spec_matches_traits(spec, probe_traits) and spec_matches_shape_traits(
+            spec, probe_traits
+        ):
+            return True
+    return False
+
+
+def mm_silu_and_mul(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute ``silu(gate) * up`` bitwise matching ``mm(A, B)`` + ``silu_and_mul``.
+
+    Dispatches strictly through the kernel registry using :func:`mm_kernel_name`
+    so the fused epilogue runs on the exact GEMM tiling that ``mm(A, B)`` uses;
+    raises ``NoKernelFoundError`` when no registered bitwise solution matches.
+
+    Args:
+        A: 2D BF16 activations ``[M, K]``.
+        B: 2D contiguous BF16 stacked ``[gate; up]`` weights ``[2*D, K]``.
+        out: Optional ``[M, D]`` BF16 output buffer.
+
+    Returns:
+        ``[M, D]`` BF16 SwiGLU activations.
+    """
+    m, k = A.shape
+    n = B.shape[0]
+    target = mm_kernel_name(A, B)
+    selected = select_kernel(
+        "gemm",
+        "mm_silu_and_mul",
+        format_signature(
+            A=dense_tensor_format(A.dtype),
+            B=dense_tensor_format(B.dtype),
+        ),
+        traits={
+            "m": m,
+            "n": n,
+            "k": k,
+            "mm_kernel": target,
+            "a_inner_stride_one": A.stride(-1) == 1,
+            "b_contiguous": B.is_contiguous(),
+        },
+    )
+    return selected(A, B, out=out)

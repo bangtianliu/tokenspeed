@@ -26,6 +26,10 @@ import enum
 from collections.abc import Sequence
 
 import torch
+from tokenspeed_kernel.ops.gemm import (
+    has_mm_silu_and_mul_kernel,
+    try_select_mm_silu_and_mul,
+)
 from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu import (
     nvfp4_gemm_swiglu_nvfp4_quant,
 )
@@ -41,6 +45,7 @@ from tokenspeed.runtime.layers.linear import (
     LinearBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.utils import add_prefix
@@ -56,6 +61,7 @@ class GatedMLPFusion(enum.Enum):
     # NVFP4 GEMM whose epilogue also quantizes for an NVFP4 down_proj.
     NVFP4_GEMM_SWIGLU_QUANT = "nvfp4_gemm_swiglu_quant"
     MXFP4_GEMM_SWIGLU = "mxfp4_gemm_swiglu"
+    BF16_GEMM_SWIGLU = "bf16_gemm_swiglu"
 
     @property
     def is_nvfp4_gemm_swiglu_quant(self) -> bool:
@@ -64,6 +70,10 @@ class GatedMLPFusion(enum.Enum):
     @property
     def is_mxfp4_gemm_swiglu(self) -> bool:
         return self is GatedMLPFusion.MXFP4_GEMM_SWIGLU
+
+    @property
+    def is_bf16_gemm_swiglu(self) -> bool:
+        return self is GatedMLPFusion.BF16_GEMM_SWIGLU
 
 
 def _supports(
@@ -82,6 +92,16 @@ def _supports(
     if fusion.is_mxfp4_gemm_swiglu:
         return isinstance(gate_up_method, Mxfp4LinearMethod) and isinstance(
             down_method, Mxfp4LinearMethod
+        )
+    if fusion.is_bf16_gemm_swiglu:
+        return (
+            isinstance(gate_up_method, UnquantizedLinearMethod)
+            and gate_up_method.may_run_plain_mm(gate_up_proj.bias)
+            and has_mm_silu_and_mul_kernel(
+                gate_up_proj.output_size_per_partition,
+                gate_up_proj.input_size,
+                gate_up_proj.weight.dtype,
+            )
         )
     raise ValueError(f"Not a fused gated MLP kernel: {fusion}")
 
@@ -197,6 +217,25 @@ class GatedMLP(nn.Module):
                 self.gate_up_proj, x
             )
             output, _ = self.down_proj(activated)
+        elif self.fusion.is_bf16_gemm_swiglu:
+            assert x_nvfp4 is None
+            quant_method = self.gate_up_proj.quant_method
+            fused_kernel = (
+                try_select_mm_silu_and_mul(x, self.gate_up_proj.weight)
+                if isinstance(quant_method, UnquantizedLinearMethod)
+                and quant_method.runs_plain_mm(
+                    self.gate_up_proj, x, self.gate_up_proj.bias
+                )
+                else None
+            )
+            if fused_kernel is not None:
+                activated = fused_kernel(x, self.gate_up_proj.weight)
+                output, _ = self.down_proj(activated)
+            else:
+                gate_up, _ = self.gate_up_proj(x)
+                output, _ = self.down_proj.forward_with_activation(
+                    gate_up, self.act_fn
+                )
         else:
             gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
             output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)

@@ -2037,6 +2037,24 @@ if platform.is_cdna5:
         gluon_mm_a16w16_gfx1250 as _mm_a16w16_gfx1250_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        gluon_mm_a16w16_silu_and_mul_gfx1250 as _mm_a16w16_silu_and_mul_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        gluon_mm_a16w16_silu_and_mul_num_counters_gfx1250 as _mm_a16w16_silu_and_mul_counters_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        gluon_wmma_dense_gemv_silu_and_mul_gfx1250 as _wmma_dense_gemv_silu_and_mul_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        gluon_wmma_dense_gemv_silu_and_mul_num_counters_gfx1250 as _wmma_dense_gemv_silu_and_mul_counters_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        supports_gluon_mm_a16w16_silu_and_mul_gfx1250 as _supports_mm_a16w16_silu_and_mul_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        supports_gluon_wmma_dense_gemv_silu_and_mul_gfx1250 as _supports_wmma_dense_gemv_silu_and_mul_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         supports_gluon_grouped_mm_a16w16_fp8_gfx1250 as _supports_grouped_mm_a16w16_fp8_gfx1250,
     )
 
@@ -2092,6 +2110,99 @@ if platform.is_cdna5:
         if alpha is not None:
             raise ValueError("gluon_mm_a16w16_gfx1250 takes no alpha")
         return _mm_a16w16_gfx1250_impl(A, B, out_dtype, out=out)
+
+    def _supports_mm_silu_and_mul_gfx1250(m: int, n: int, k: int) -> bool:
+        return (
+            1 <= m <= _MM_A16W16_GFX1250_MAX_M
+            and n <= _MM_A16W16_GFX1250_MAX_N
+            and _supports_mm_a16w16_silu_and_mul_gfx1250(m, n, k)
+        )
+
+    @register_kernel(
+        "gemm",
+        "mm_silu_and_mul",
+        name="gluon_wmma_dense_gemv_silu_and_mul_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    A=dense_tensor_format(torch.bfloat16),
+                    B=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mm_kernel": frozenset({"gluon_wmma_dense_gemv_gfx1250"}),
+            "mnk_problem_filter": frozenset(
+                {_supports_wmma_dense_gemv_silu_and_mul_gfx1250}
+            ),
+            "a_inner_stride_one": frozenset({True}),
+            "b_contiguous": frozenset({True}),
+        },
+    )
+    def gluon_wmma_dense_gemv_silu_and_mul_gfx1250(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Bitwise fused ``gluon_wmma_dense_gemv_gfx1250`` + ``silu_and_mul`` on gfx1250."""
+        counters = zeroed_state(
+            _wmma_dense_gemv_silu_and_mul_counters_gfx1250(
+                A.shape[0], B.shape[0], A.shape[1]
+            ),
+            dtype=torch.int32,
+            device=A.device,
+        )
+        return _wmma_dense_gemv_silu_and_mul_gfx1250_impl(A, B, counters, out=out)
+
+    @register_kernel(
+        "gemm",
+        "mm_silu_and_mul",
+        name="gluon_mm_a16w16_silu_and_mul_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    A=dense_tensor_format(torch.bfloat16),
+                    B=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mm_kernel": frozenset({"gluon_mm_a16w16_gfx1250"}),
+            "mnk_problem_filter": frozenset({_supports_mm_silu_and_mul_gfx1250}),
+            "a_inner_stride_one": frozenset({True}),
+            "b_contiguous": frozenset({True}),
+        },
+    )
+    def gluon_mm_a16w16_silu_and_mul_gfx1250(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Bitwise fused ``gluon_mm_a16w16_gfx1250`` + ``silu_and_mul`` on gfx1250."""
+        counters = zeroed_state(
+            _mm_a16w16_silu_and_mul_counters_gfx1250(
+                A.shape[0], B.shape[0], A.shape[1]
+            ),
+            dtype=torch.int32,
+            device=A.device,
+        )
+        return _mm_a16w16_silu_and_mul_gfx1250_impl(A, B, counters, out=out)
 
     @register_kernel(
         "gemm",
@@ -2416,7 +2527,7 @@ def gluon_wmma_dense_gemv_gfx1250(
 
     Args:
         x: ``[M, K]`` contiguous bf16 activation, K a multiple of 128.
-        weight: ``[N, K]`` contiguous bf16 weight, N a multiple of 16.
+        weight: ``[N, K]`` contiguous bf16 weight, N a positive multiple of 8.
         out: optional ``[M, N]`` destination.
 
     Returns:

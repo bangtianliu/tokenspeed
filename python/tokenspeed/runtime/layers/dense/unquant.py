@@ -81,6 +81,27 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 batch_invariant=True,
             )
 
+    def may_run_plain_mm(self, bias: torch.Tensor | None) -> bool:
+        """Whether this layer may execute the plain ``kernel_mm(x, weight)`` path."""
+        return (
+            bias is None
+            and not self.batch_invariant
+            and resolve_kernel_override("gemm", "mm", None) is None
+        )
+
+    def runs_plain_mm(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> bool:
+        """Whether ``apply(layer, x, bias)`` executes plain ``kernel_mm(x, weight)``."""
+        if not self.may_run_plain_mm(bias):
+            return False
+        from tokenspeed_kernel.ops.gemm import gluon_largem_gfx1250_serves
+
+        return not gluon_largem_gfx1250_serves(x, layer.weight)
+
     def apply(
         self,
         layer: torch.nn.Module,
