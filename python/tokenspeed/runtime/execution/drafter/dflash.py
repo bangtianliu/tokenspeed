@@ -484,10 +484,10 @@ class DFlash(BaseDrafter):
                 f"{self.mask_token_id}."
             )
             # The row joins the first layer's input as _first_layer_embeds
-            # hands it in: whole on every rank ("full"), else whole on the
+            # hands it in: whole on every rank ("full" or "replicated"), else whole on the
             # dense group's first rank and zeros on the others.
             whole = (
-                self._first_layer_input == "full"
+                self._first_layer_input in ("full", "replicated")
                 or self.model.mapping.dense.tp_rank == 0
             )
             self.mask_embedding_partial = (
@@ -529,6 +529,8 @@ class DFlash(BaseDrafter):
         the whole rows on the group's first rank and zeros on the others when
         the embedding is not sharded ("first_rank"). A replicated draft (dense
         TP 1) reduces nothing, so the lookup sums its shards itself ("full").
+        With a replicated embedding, each dense rank already has whole rows
+        and layer zero skips the reduction ("replicated").
 
         Raises:
             ValueError: The embedding is sharded over another group than the
@@ -537,6 +539,24 @@ class DFlash(BaseDrafter):
         dense = self.model.mapping.dense
         if dense.tp_size == 1:
             return "full"
+        if (
+            isinstance(self.embed_tokens, VocabParallelEmbedding)
+            and self.embed_tokens.replicated_for_tp
+        ):
+            from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
+
+            if (
+                isinstance(self.model, DFlash2DraftModel)
+                and self.model.monokernel_state is not None
+            ):
+                raise ValueError(
+                    "--replicate-embed-tokens is not supported with packed "
+                    "DFlash2 draft monokernels"
+                )
+            # Replicated embedding table (--replicate-embed-tokens): every rank
+            # holds whole rows locally, so hand layer 0 whole rows directly and
+            # skip the L0 all-reduce.
+            return "replicated"
         if self.embed_tokens.tp_size == 1:
             return "first_rank"
         if tuple(self.embed_tokens.tp_group) != tuple(dense.tp_group):
@@ -1618,9 +1638,10 @@ class DFlash(BaseDrafter):
         ctx = self._block_context(bs, metadata_num_extends)
 
         flat_ids = block_ids.reshape(-1)
+        is_replicated = self._first_layer_input == "replicated"
         if (
             self.mask_embedding_partial is not None
-            and self._first_layer_input == "partial"
+            and self._first_layer_input in ("partial", "replicated")
             and isinstance(self.embed_tokens, VocabParallelEmbedding)
         ):
             input_embeds = self.embed_tokens.partial_block_mask_lookup(
@@ -1643,6 +1664,7 @@ class DFlash(BaseDrafter):
                 positions=block_positions.reshape(-1),
                 captured_hidden_states=None,
                 input_embeds=input_embeds,
+                input_embeds_reduced=is_replicated,
             )
 
         draft_hidden = logits_output.hidden_states

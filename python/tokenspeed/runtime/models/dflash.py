@@ -681,6 +681,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         positions: torch.Tensor,
         input_lengths: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
+        input_embeds_reduced: bool = False,
         **kwargs,
     ) -> LogitsProcessorOutput:
         if input_embeds is None:
@@ -690,7 +691,9 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             residual = None
         else:
             hidden_states = input_embeds
-            residual = self._zeroed_residual(input_embeds)
+            residual = (
+                None if input_embeds_reduced else self._zeroed_residual(input_embeds)
+            )
 
         hidden_states = self.run_decoder(positions, hidden_states, residual, ctx)
 

@@ -141,6 +141,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "engram_host_table_alloc": server_args.engram_host_table_alloc,
             "engram_host_table_numa": server_args.engram_host_table_numa,
             "decode_monokernel": server_args.decode_monokernel,
+            "replicate_embed_tokens": server_args.replicate_embed_tokens,
             "monokernel_stuck_record_dir": server_args.monokernel_stuck_record_dir,
             "kv_cache_dtype": server_args.kv_cache_dtype,
             "enable_nan_detection": server_args.enable_nan_detection,

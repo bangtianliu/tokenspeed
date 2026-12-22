@@ -276,8 +276,10 @@ class VocabParallelEmbedding(torch.nn.Module):
         tp_size: int | None = None,
         tp_group: tuple[int, ...] | None = None,
         use_presharded_weights: bool = False,
+        replicated_for_tp: bool = False,
     ):
         super().__init__()
+        self.replicated_for_tp: bool = replicated_for_tp
         self.quant_config = quant_config
 
         if tp_rank is None:
@@ -467,6 +469,11 @@ class VocabParallelEmbedding(torch.nn.Module):
         if not self.use_presharded_weights:
             loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
         param[: loaded_weight.shape[0]].data.copy_(loaded_weight)
+        if self.replicated_for_tp and param.is_floating_point():
+            # Sharded lookup sums 1 shard + (tp_size - 1) zero shards in FP32,
+            # turning -0.0 into +0.0. Canonicalize once at load time so
+            # replicated lookups match sharded + sum bit-for-bit.
+            param[: loaded_weight.shape[0]].data.add_(0.0)
         param[loaded_weight.shape[0] :].data.fill_(0)
 
     def _fused_shard_gather(self, input_: torch.Tensor) -> bool:
@@ -548,7 +555,9 @@ class VocabParallelEmbedding(torch.nn.Module):
         """This rank's partial embeddings for ``bs`` blocks of ``block_width``
         tokens whose row 0 is ``anchor_ids`` and rows ``1..block_width-1`` are
         ``mask_embedding``."""
-        if self.tp_size > 1 and self._fused_shard_gather(anchor_ids):
+        if (self.tp_size > 1 or self.replicated_for_tp) and self._fused_shard_gather(
+            anchor_ids
+        ):
             from tokenspeed_kernel.ops.embedding import (
                 vocab_shard_block_mask_embedding,
             )
@@ -603,11 +612,12 @@ class VocabParallelEmbedding(torch.nn.Module):
                     self.shard_indices.added_vocab_end_index,
                 ),
             )
-        if self.tp_size == 1:
+        if self.tp_size == 1 and not self.replicated_for_tp:
             # No shard mask here: clamp the out-of-range ids CUDA-graph capture warmup can feed.
             masked_input = input_.clamp(min=0, max=self.num_embeddings_padded - 1)
             return self.quant_method.embedding(self, masked_input)
-        # Build the mask.
+        # Build the mask (also masks out-of-range / padding ids to 0 when
+        # replicated_for_tp=True, matching GPU _fused_shard_gather and tp_size > 1 bit-for-bit).
         masked_input, input_mask = get_masked_input_and_mask(
             input_,
             self.shard_indices.org_vocab_start_index,

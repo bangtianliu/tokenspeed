@@ -982,7 +982,16 @@ class ShardedStateLoader(BaseModelLoader):
                     f"Could not find checkpoint files '{pattern}', only "
                     f"pre-sharded checkpoints are currently supported!"
                 )
+            from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+                VocabParallelEmbedding,
+            )
+
             state_dict = self._filter_subtensors(model.state_dict())
+            replicated_embed_rows = {
+                f"{name}.weight" if name else "weight": int(mod.org_vocab_size)
+                for name, mod in model.named_modules()
+                if isinstance(mod, VocabParallelEmbedding) and mod.replicated_for_tp
+            }
             for path in filepaths:
                 with safe_open(path, framework="pt") as f:
                     for key in f.keys():  # noqa: SIM118
@@ -990,8 +999,18 @@ class ShardedStateLoader(BaseModelLoader):
                         # If loading with LoRA enabled, additional padding may
                         # be added to certain parameters. We only load into a
                         # narrowed view of the parameter data.
-                        param_data = state_dict[key].data
-                        param_shape = state_dict[key].shape
+                        param = state_dict[key]
+                        min_rows = replicated_embed_rows.get(key)
+                        if min_rows is not None and (
+                            tensor.dim() < 1 or tensor.shape[0] < min_rows
+                        ):
+                            raise ValueError(
+                                f"--replicate-embed-tokens requires at least {min_rows} "
+                                f"rows for '{key}', got pre-sharded tensor shape "
+                                f"{tuple(tensor.shape)}"
+                            )
+                        param_data = param.data
+                        param_shape = param.shape
                         for dim, size in enumerate(tensor.shape):
                             if size < param_shape[dim]:
                                 param_data = param_data.narrow(dim, 0, size)
@@ -1001,6 +1020,8 @@ class ShardedStateLoader(BaseModelLoader):
                                 f"parameter '{key!s}' of shape {param_shape!s}",
                             )
                         param_data.copy_(tensor)
+                        if min_rows is not None and param_data.is_floating_point():
+                            param_data.add_(0.0)
                         state_dict.pop(key)
             if state_dict:
                 raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")

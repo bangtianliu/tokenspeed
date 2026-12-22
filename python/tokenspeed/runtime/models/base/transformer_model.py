@@ -90,6 +90,22 @@ class BaseTransformerModel(nn.Module):
         self._dflash_capture_idx_map: dict[int, int] = {}
 
     def resolve_embed(self, config: PretrainedConfig, prefix: str) -> nn.Module:
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        if global_server_args_dict.get("replicate_embed_tokens", False):
+            if config.tie_word_embeddings:
+                raise ValueError(
+                    "--replicate-embed-tokens does not support tied word embeddings"
+                )
+            return VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                tp_rank=0,
+                tp_size=1,
+                tp_group=(self.mapping.rank,),
+                prefix=add_prefix("embed_tokens", prefix),
+                replicated_for_tp=True,
+            )
         return VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,

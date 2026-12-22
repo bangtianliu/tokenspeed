@@ -864,6 +864,10 @@ class ServerArgs:
     # Run each decoder layer's small decode steps as one persistent
     # monokernel launch (DECODE_MONOKERNEL_ARCHITECTURES). Off by default.
     decode_monokernel: bool = False
+    # Replicate the target's input token embedding table (embed_tokens) on
+    # every rank while keeping lm_head vocab-sharded, eliminating both the
+    # target and drafter embedding all-reduces.
+    replicate_embed_tokens: bool = False
     # The most token rows a decode monokernel launch serves
     # (DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES): required with
     # --decode-monokernel for those, refused otherwise.
@@ -5492,6 +5496,16 @@ class ServerArgs:
                 "use on that host. writer: keep them on the NUMA node of the "
                 "GPU of the rank that loads them. A single rank's table stays "
                 "on its own GPU's node either way."
+            ),
+        )
+        parser.add_argument(
+            "--replicate-embed-tokens",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.replicate_embed_tokens,
+            help=(
+                "Replicate embed_tokens across TP ranks while keeping lm_head "
+                "vocab-sharded, eliminating the target and drafter embedding "
+                "all-reduces (untied embeddings only)."
             ),
         )
         parser.add_argument(
