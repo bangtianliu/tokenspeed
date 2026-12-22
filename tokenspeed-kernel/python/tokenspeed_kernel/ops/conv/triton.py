@@ -47,7 +47,10 @@ from tokenspeed_kernel.ops.conv._triton.causal_conv1d import (
     _causal_conv1d_tree_update,
     _causal_conv1d_update_kernel,
 )
-from tokenspeed_kernel.ops.conv._triton.grouped import dflash2_grouped_conv
+from tokenspeed_kernel.ops.conv._triton.grouped import (
+    dflash2_grouped_conv,
+    dflash2_grouped_conv_prepare,
+)
 from tokenspeed_kernel.ops.conv._triton.sconv import (
     _inkling_ring_commit_kernel,
     _inkling_ring_sconv_decode_kernel,

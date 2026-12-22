@@ -47,7 +47,11 @@ from tokenspeed.runtime.layers.linear import (
     RowParallelLinear,
 )
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
-from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
+from tokenspeed.runtime.layers.mlp import (
+    GatedMLP,
+    GatedMLPFusion,
+    gated_activation,
+)
 from tokenspeed.runtime.layers.paged_attention import (
     PagedAttention,
     hf_sliding_window_to_window_left,
@@ -261,6 +265,15 @@ def prepare_reduce_norm_fusion(mapping: Mapping, hidden_size: int) -> bool:
     )
 
 
+def _takes_fused_norm(
+    fused: LamportResidualRMSNorm | None,
+    rows: int,
+    norm: RMSNorm,
+) -> bool:
+    """Whether ``rows`` fits the prepared Lamport reduce-norm state for ``norm``."""
+    return fused is not None and 0 < rows <= fused.max_rows and norm.weight_offset == 0
+
+
 def reduce_norm(
     norm: RMSNorm,
     hidden_states: torch.Tensor,
@@ -281,7 +294,7 @@ def reduce_norm(
     if group.tp_size <= 1:
         return norm(hidden_states, residual)
     rows = hidden_states.shape[0]
-    if fused is not None and 0 < rows <= fused.max_rows and norm.weight_offset == 0:
+    if _takes_fused_norm(fused, rows, norm):
         from tokenspeed_kernel.ops.communication.iris import (
             iris_lamport_residual_rmsnorm,
         )
@@ -354,7 +367,7 @@ class DFlashDecoderLayer(nn.Module):
             tp_size=mapping.dense.tp_size,
             tp_group=mapping.dense.tp_group,
             reduce_results=False,
-            fusions=(),
+            fusions=(GatedMLPFusion.BF16_GEMM_SWIGLU,),
             quant_config=self.quant_config,
             prefix=prefix,
         )
@@ -584,6 +597,17 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             width = columns.shape[1]
             rank = self.fc.tp_rank
             workspace[:rows, rank * width : (rank + 1) * width].copy_(columns)
+            if _takes_fused_norm(self.fused_reduce_norm, rows, self.hidden_norm):
+                from tokenspeed_kernel.ops.communication.iris import (
+                    iris_lamport_rmsnorm,
+                )
+
+                return iris_lamport_rmsnorm(
+                    self.fused_reduce_norm,
+                    workspace[:rows],
+                    self.hidden_norm.weight,
+                    self.hidden_norm.variance_epsilon,
+                )
             columns = all_reduce_out_of_place(workspace[:rows], self.fc.tp_group)
         elif self.fc.tp_size > 1 and rows > 0:
             columns = all_gather(columns, self.fc.tp_group, dim=-1)
@@ -740,7 +764,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         """Prepare the fused reduce + norm of the draft's layer boundaries.
 
         Collective: every rank prepares or declines alike, before cache
-        sizing and graph capture. Taken on gfx950 at TP4/TP8 for a BF16 draft
+        sizing and graph capture. Taken on gfx950 and gfx1250 at TP4/TP8 for a BF16 draft
         when the attention and dense groups are one group whose performance
         route is Iris and whose all-reduce is already prepared (the
         target's): the mailboxes come out of the headroom of the heap that
@@ -758,11 +782,12 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         if self.fused_reduce_norm is not None:
             return True
         # Iris needs Gluon at import time, before its support check can run.
-        if not current_platform().is_cdna4:
+        platform = current_platform()
+        if not (platform.is_cdna4 or platform.is_cdna5):
             return False
 
         from tokenspeed_kernel.ops.communication.iris import (
-            iris_lamport_residual_rmsnorm_supported,
+            iris_lamport_residual_rmsnorm_supported_for_draft,
             prepare_iris_lamport_residual_rmsnorm,
         )
 
@@ -774,7 +799,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         hidden_size = int(self.config.hidden_size)
         # The kernel's predicate decides the device, group size and width.
         if (
-            not iris_lamport_residual_rmsnorm_supported(
+            not iris_lamport_residual_rmsnorm_supported_for_draft(
                 mapping.attn.tp_size, hidden_size, torch.bfloat16
             )
             or mapping.dense.tp_group != group

@@ -22,13 +22,16 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.conv import dflash2_grouped_conv
+from tokenspeed_kernel.ops.conv import (
+    dflash2_grouped_conv,
+)
 from torch import nn
 
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -65,6 +68,8 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
     )
+
+logger = logging.getLogger(__name__)
 
 
 def _dflash2_config_value(config: Any, key: str, default: Any = None) -> Any:
@@ -216,6 +221,29 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
+    if (
+        predecessor_table.is_cuda
+        and predecessor_table.dtype == torch.bfloat16
+        and successor_table.dtype == torch.bfloat16
+        and hidden.dtype == torch.bfloat16
+        and predecessor_table.stride(1) == 1
+        and successor_table.stride(1) == 1
+        and candidate_ids.stride(2) == 1
+        and unary_logits.stride(2) == 1
+        and hidden.stride(2) == 1
+    ):
+        from tokenspeed_kernel.ops.sampling.triton.spec_path import (
+            dflash2_score_edges,
+        )
+
+        return dflash2_score_edges(
+            predecessor_table,
+            successor_table,
+            candidate_ids,
+            unary_logits,
+            hidden,
+            anchor_token_ids,
+        )
     successors = successor_table[candidate_ids]
     predecessor_ids = torch.cat(
         (
@@ -312,6 +340,45 @@ def _reduce_norm(
     return norm(all_reduce(hidden_states, tp.tp_group), residual)
 
 
+def _reduce_norm_conv(
+    norm: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    tp: MappingBase,
+    fused: LamportResidualRMSNorm | None,
+    fused_conv_ar: bool,
+    conv: DFlashGroupedConv,
+    coefficients: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse ``conv.finish(hidden_states, coefficients)`` into ``_reduce_norm``
+    when the Lamport conv+reduce+norm path was prepared for this model."""
+    rows = hidden_states.shape[0]
+    if (
+        fused_conv_ar
+        and tp.tp_size > 1
+        and fused is not None
+        and 0 < rows <= fused.max_rows
+        and norm.weight_offset == 0
+    ):
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_lamport_grouped_conv_residual_rmsnorm,
+        )
+
+        return iris_lamport_grouped_conv_residual_rmsnorm(
+            fused,
+            hidden_states,
+            coefficients,
+            conv.base_kernel[1],
+            conv.block_size,
+            conv.group_size,
+            residual,
+            norm.weight,
+            norm.variance_epsilon,
+        )
+    hidden_states = conv.finish(hidden_states, coefficients)
+    return _reduce_norm(norm, hidden_states, residual, tp, fused)
+
+
 class DFlash2DecoderLayer(DFlashDecoderLayer):
     """DFlash layer with dynamic convolutions around attention and the MLP."""
 
@@ -356,6 +423,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         self.mlp_conv = DFlashGroupedConv(
             **conv_args, prefix=add_prefix("mlp_conv", prefix)
         )
+        self.fused_conv_ar: bool = False
 
     def resolve_attn(self, prefix: str) -> nn.Module:
         if not self._uses_mla:
@@ -398,12 +466,70 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         ctx: ForwardContext,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states, residual, pending = self._forward_impl(
+            positions,
+            hidden_states,
+            ctx,
+            residual,
+            pending_conv=None,
+            defer_mlp_conv=False,
+        )
+        assert pending is None
+        return hidden_states, residual
+
+    def forward_deferred_conv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        residual: torch.Tensor | None,
+        pending_conv: tuple[DFlashGroupedConv, torch.Tensor] | None,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, tuple[DFlashGroupedConv, torch.Tensor] | None
+    ]:
+        """Run the layer, fusing any ``pending_conv`` from the preceding layer's
+        MLP into ``input_layernorm`` and deferring this layer's MLP finish conv
+        to the next layer or ``final_norm``."""
+        return self._forward_impl(
+            positions,
+            hidden_states,
+            ctx,
+            residual,
+            pending_conv=pending_conv,
+            defer_mlp_conv=True,
+        )
+
+    def _forward_impl(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        residual: torch.Tensor | None,
+        *,
+        pending_conv: tuple[DFlashGroupedConv, torch.Tensor] | None,
+        defer_mlp_conv: bool,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, tuple[DFlashGroupedConv, torch.Tensor] | None
+    ]:
         if ctx.forward_mode.is_idle():
-            return super().forward(positions, hidden_states, ctx, residual)
+            out, res = super().forward(positions, hidden_states, ctx, residual)
+            return out, res, None
 
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+        elif pending_conv is not None:
+            conv, coeff = pending_conv
+            hidden_states, residual = _reduce_norm_conv(
+                self.input_layernorm,
+                hidden_states,
+                residual,
+                self.mapping.dense,
+                self.fused_reduce_norm,
+                self.fused_conv_ar,
+                conv,
+                coeff,
+            )
         else:
             # Every layer is handed a shard-local partial: borrowed
             # vocab-parallel embeddings at layer 0, the preceding MLP conv
@@ -427,19 +553,23 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         if self.comm_manager is not None:
             attention_kwargs["comm_manager"] = self.comm_manager
         hidden_states = self.self_attn(**attention_kwargs)
-        hidden_states = self.attention_conv.finish(hidden_states, coefficients)
-        hidden_states, residual = _reduce_norm(
+        hidden_states, residual = _reduce_norm_conv(
             self.post_attention_layernorm,
             hidden_states,
             residual,
             self.mapping.attn,
             self.fused_reduce_norm,
+            self.fused_conv_ar,
+            self.attention_conv,
+            coefficients,
         )
 
         hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
         hidden_states = self.mlp(hidden_states)
+        if defer_mlp_conv:
+            return hidden_states, residual, (self.mlp_conv, coefficients)
         hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
-        return hidden_states, residual
+        return hidden_states, residual, None
 
 
 class DFlash2MonokernelDecoderLayer(DFlash2MonokernelLayer, DFlash2DecoderLayer):
@@ -505,6 +635,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # set when enable_draft_monokernels packs them after loading. None
         # runs every forward on the regular code.
         self.monokernel_state: DFlash2MonokernelState | None = None
+        self.fused_conv_ar: bool = False
 
     def run_decoder(
         self,
@@ -518,7 +649,32 @@ class DFlash2DraftModel(DFlashDraftModel):
         the final norm (``finish_step`` returns its output)."""
         state = self.monokernel_state
         if state is None:
-            return super().run_decoder(positions, hidden_states, residual, ctx)
+            pending_conv: tuple[DFlashGroupedConv, torch.Tensor] | None = None
+            for layer in self.layers:
+                hidden_states, residual, pending_conv = layer.forward_deferred_conv(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    ctx=ctx,
+                    residual=residual,
+                    pending_conv=pending_conv,
+                )
+            if pending_conv is not None:
+                conv, coeff = pending_conv
+                if residual is None:
+                    hidden_states = conv.finish(hidden_states, coeff)
+                    return self.norm(hidden_states)
+                hidden_states, _ = _reduce_norm_conv(
+                    self.norm,
+                    hidden_states,
+                    residual,
+                    self.mapping.dense,
+                    self.fused_reduce_norm,
+                    self.fused_conv_ar,
+                    conv,
+                    coeff,
+                )
+                return hidden_states
+            return self.final_norm(hidden_states, residual, ctx)
         state.start_step()
         for layer in self.layers:
             hidden_states, residual = layer(
@@ -600,6 +756,25 @@ class DFlash2DraftModel(DFlashDraftModel):
             Whether the draft prepared anything.
         """
         prepared = self._prepare_fused_reduce_norm(max_num_tokens)
+        self.fused_conv_ar = (
+            self.fused_reduce_norm is not None
+            and all(
+                conv.group_size % 2 == 0
+                and conv.base_kernel.dtype == torch.bfloat16
+                for layer in self.layers
+                for conv in (layer.attention_conv, layer.mlp_conv)
+            )
+        )
+        for layer in self.layers:
+            layer.fused_conv_ar = self.fused_conv_ar
+        if self.fused_conv_ar:
+            conv0 = self.layers[0].attention_conv
+            logger.info(
+                f"DFlash2 fused grouped_conv + iris_lamport_residual_rmsnorm "
+                f"prepared (max_rows={self.fused_reduce_norm.max_rows}, "
+                f"block_size={conv0.block_size}, group_size={conv0.group_size}, "
+                f"taps={conv0.base_kernel.shape[1]})"
+            )
         if self.monokernel_state is None:
             return prepared
         group = self.mapping.attn.tp_group

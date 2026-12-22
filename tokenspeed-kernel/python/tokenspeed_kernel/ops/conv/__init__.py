@@ -76,6 +76,7 @@ from tokenspeed_kernel.ops.conv.triton import (
     _inkling_ring_sconv_decode_kernel,
     _inkling_ring_sconv_prefill_kernel,
     dflash2_grouped_conv,
+    dflash2_grouped_conv_prepare,
     select_decode_config,
     select_prefill_config,
 )
@@ -94,6 +95,7 @@ __all__ = [
     "causal_conv1d_qkv_l2norm_supported",
     "causal_conv1d_update",
     "dflash2_grouped_conv",
+    "dflash2_grouped_conv_prepare",
     "inkling_commit_tables",
     "inkling_ring_commit",
     "inkling_ring_sconv",

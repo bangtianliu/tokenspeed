@@ -341,3 +341,143 @@ def dflash2_sample_path(
         DRAFT_SALT=DRAFT_SAMPLE_OFFSET_SALT,
     )
     return tokens
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_steps",
+        "pred_stride",
+        "succ_stride",
+        "cand_stride_b",
+        "cand_stride_l",
+        "unary_stride_b",
+        "unary_stride_l",
+        "hidden_stride_b",
+        "hidden_stride_l",
+        "anchor_stride",
+    ]
+)
+def _dflash2_score_edges_kernel(
+    pred_table_ptr,
+    succ_table_ptr,
+    cand_ids_ptr,
+    unary_logits_ptr,
+    hidden_ptr,
+    anchor_ids_ptr,
+    out_ptr,
+    num_steps,
+    pred_stride,
+    succ_stride,
+    cand_stride_b,
+    cand_stride_l,
+    unary_stride_b,
+    unary_stride_l,
+    hidden_stride_b,
+    hidden_stride_l,
+    anchor_stride,
+    TOP_K: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid // num_steps
+    l = pid % num_steps
+
+    p_offs = tl.arange(0, BLOCK_K)
+    c_offs = tl.arange(0, BLOCK_K)
+    mask_p = p_offs < TOP_K
+    mask_c = c_offs < TOP_K
+
+    anchor_id = tl.load(anchor_ids_ptr + b * anchor_stride).to(tl.int64)
+    prev_cand_base = b * cand_stride_b + tl.maximum(l - 1, 0) * cand_stride_l
+    prev_ids = tl.load(
+        cand_ids_ptr + prev_cand_base + p_offs, mask=mask_p & (l > 0), other=0
+    ).to(tl.int64)
+    pred_ids = tl.where(l == 0, anchor_id, prev_ids)
+
+    curr_cand_base = b * cand_stride_b + l * cand_stride_l
+    succ_ids = tl.load(cand_ids_ptr + curr_cand_base + c_offs, mask=mask_c, other=0).to(
+        tl.int64
+    )
+
+    hidden_base = b * hidden_stride_b + l * hidden_stride_l
+    acc = tl.zeros((BLOCK_K, BLOCK_K), dtype=tl.float32)
+    for r0 in tl.static_range(0, RANK, BLOCK_R):
+        r_offs = r0 + tl.arange(0, BLOCK_R)
+        mask_r = r_offs < RANK
+        h = tl.load(hidden_ptr + hidden_base + r_offs, mask=mask_r, other=0.0)
+        pred = tl.load(
+            pred_table_ptr + pred_ids[:, None] * pred_stride + r_offs[None, :],
+            mask=mask_p[:, None] & mask_r[None, :],
+            other=0.0,
+        )
+        ph = (pred.to(tl.float32) * h[None, :].to(tl.float32)).to(tl.bfloat16)
+        succ = tl.load(
+            succ_table_ptr + succ_ids[:, None] * succ_stride + r_offs[None, :],
+            mask=mask_c[:, None] & mask_r[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(ph, tl.trans(succ), acc)
+
+    unary_base = b * unary_stride_b + l * unary_stride_l
+    unary = tl.load(
+        unary_logits_ptr + unary_base + c_offs, mask=mask_c, other=0.0
+    ).to(tl.float32)
+    scores = unary[None, :] + acc.to(tl.bfloat16).to(tl.float32)
+
+    out_base = pid * (TOP_K * TOP_K)
+    tl.store(
+        out_ptr + out_base + p_offs[:, None] * TOP_K + c_offs[None, :],
+        scores,
+        mask=mask_p[:, None] & mask_c[None, :],
+    )
+
+
+def dflash2_score_edges(
+    predecessor_table: torch.Tensor,
+    successor_table: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Fused DFlash2 lattice edge scorer (replaces 2 gathers + cat + mul +
+    einsum + add with one launch). Matches PyTorch BF16 einsum within 1 BF16
+    ulp (summation-order class)."""
+    batch_size, num_steps, top_k = candidate_ids.shape
+    rank = predecessor_table.shape[1]
+    out_dtype = torch.promote_types(unary_logits.dtype, predecessor_table.dtype)
+    out = torch.empty(
+        (batch_size, num_steps, top_k, top_k),
+        dtype=out_dtype,
+        device=candidate_ids.device,
+    )
+    if batch_size == 0 or num_steps == 0:
+        return out
+    block_k = max(16, triton.next_power_of_2(top_k))
+    block_r = 64 if rank >= 64 else max(16, triton.next_power_of_2(rank))
+    _dflash2_score_edges_kernel[(batch_size * num_steps,)](
+        predecessor_table,
+        successor_table,
+        candidate_ids,
+        unary_logits,
+        hidden,
+        anchor_token_ids,
+        out,
+        num_steps,
+        predecessor_table.stride(0),
+        successor_table.stride(0),
+        candidate_ids.stride(0),
+        candidate_ids.stride(1),
+        unary_logits.stride(0),
+        unary_logits.stride(1),
+        hidden.stride(0),
+        hidden.stride(1),
+        anchor_token_ids.stride(0),
+        TOP_K=top_k,
+        RANK=rank,
+        BLOCK_K=block_k,
+        BLOCK_R=block_r,
+    )
+    return out
