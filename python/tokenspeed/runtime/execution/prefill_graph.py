@@ -1419,6 +1419,9 @@ class PrefillGraph:
                 num_requests=bs,
                 validate_page_ids=True,
                 host_tables=True,
+                # Capture time, outside the event loop: no forward commits
+                # these tables, so a fresh pinned stage fences the upload.
+                upload_staging=None,
             )
             group_tables = dict(
                 cache_metadata.tables(active_forward_op=dummy_forward_op)

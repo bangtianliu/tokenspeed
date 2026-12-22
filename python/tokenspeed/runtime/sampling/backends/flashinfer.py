@@ -428,7 +428,9 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         # DP padding may need more verify rows than max_bs.
         if max_pad_bs != config.max_bs:
-            self._allocate_verify_outputs(max_pad_bs, max_n)
+            self._allocate_verify_outputs(
+                max_pad_bs, max_n, accept_index_in_pack=True
+            )
             self._allocate_pool_index_buffer(max_pad_bs)
 
         self._predict_local_buf: torch.Tensor | None = None

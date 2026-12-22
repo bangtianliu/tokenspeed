@@ -325,28 +325,53 @@ class SamplingBackend(ABC):
         self._predict_buf: torch.Tensor = self._output_pack_buf
         self._accept_length_buf: torch.Tensor = self._output_pack_buf
         self._accept_index_buf: torch.Tensor = self._output_pack_buf
-        self._allocate_verify_outputs(config.max_bs, config.max_draft_tokens_per_req)
+        self._request_ends_buf: torch.Tensor = self._output_pack_buf
+        # The one allocation the pack and the request ends are views of.
+        self._output_buffer: torch.Tensor = self._output_pack_buf
+        self._allocate_verify_outputs(
+            config.max_bs,
+            config.max_draft_tokens_per_req,
+            accept_index_in_pack=True,
+        )
 
-    def _allocate_verify_outputs(self, max_rows: int, max_n: int) -> None:
-        """Carve predict / accept_length / accept_index out of one buffer.
+    def _allocate_verify_outputs(
+        self, max_rows: int, max_n: int, *, accept_index_in_pack: bool
+    ) -> None:
+        """Carve the verify outputs and the request ends out of one buffer.
 
         Layout: ``[0, max_rows * max_n)`` predict, then ``max_rows``
-        accept_length entries, then ``max_rows * max_n`` accept_index entries.
-        Each region is flat so ``[:bs * n].view(bs, n)`` is contiguous for
-        any bs/n, and the whole buffer is what ``broadcast_verify_outputs``
-        sends.
+        accept_length entries, then (``accept_index_in_pack``)
+        ``max_rows * max_n`` accept_index entries; together these are
+        ``_output_pack_buf``, what ``broadcast_verify_outputs`` sends. Then
+        ``max_rows`` request ends (``request_ends_buffer``), outside the
+        broadcast: every rank computes its own, from the same outputs. They
+        follow the pack so ``get_packed_output_d2h`` lands all of the
+        forward's outputs in one D2H. Each region is flat so
+        ``[:bs * n].view(bs, n)`` is contiguous for any bs/n.
+
+        A backend that keeps accept_index outside the pack allocates
+        ``_accept_index_buf`` itself after this call.
         """
         self._predict_max = max_rows * max_n
-        self._output_pack_buf = torch.zeros(
-            (2 * self._predict_max + max_rows,),
+        pack_numel = self._predict_max + max_rows
+        if accept_index_in_pack:
+            pack_numel += self._predict_max
+        buffer = torch.zeros(
+            (pack_numel + max_rows,),
             dtype=torch.int32,
             device=self.config.device,
         )
+        self._output_buffer = buffer
+        self._output_pack_buf = buffer[:pack_numel]
+        self._request_ends_buf = buffer[pack_numel:]
         self._predict_buf = self._output_pack_buf[: self._predict_max]
         self._accept_length_buf = self._output_pack_buf[
             self._predict_max : self._predict_max + max_rows
         ]
-        self._accept_index_buf = self._output_pack_buf[self._predict_max + max_rows :]
+        if accept_index_in_pack:
+            self._accept_index_buf = self._output_pack_buf[
+                self._predict_max + max_rows :
+            ]
 
     def _allocate_pool_index_buffer(self, max_rows: int) -> None:
         """Size the int32 pool-index staging buffer for up to ``max_rows`` rows."""
@@ -786,33 +811,90 @@ class SamplingBackend(ABC):
             # request's own SamplingParams, as it would have unretracted.
             self._last_admission_per_slot[slot] = None
 
+    def request_ends_buffer(self, rows: int) -> torch.Tensor:
+        """The device int32 request-end verdicts of ``rows`` forward rows.
+
+        The executor's stop conditions and commit write them; they sit after
+        the output pack so ``get_packed_output_d2h`` copies them out with the
+        tokens and lengths in one D2H.
+
+        Raises:
+            ValueError: If the backend was sized for fewer rows.
+        """
+        if rows > self._request_ends_buf.numel():
+            raise ValueError(
+                f"request ends for {rows} rows; the sampling backend holds "
+                f"{self._request_ends_buf.numel()}"
+            )
+        return self._request_ends_buf[:rows]
+
+    def _request_ends_offset(self) -> int:
+        """int32 elements from the pack's start to the request ends."""
+        return self._output_pack_buf.numel()
+
+    def packed_output_host_numel(self) -> int:
+        """int32 elements of the largest ``get_packed_output_d2h`` destination:
+        the pack through the last request-end row."""
+        return self._request_ends_offset() + self._request_ends_buf.numel()
+
     def get_packed_output_d2h(
         self,
         output_tokens: torch.Tensor,
         output_lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """One D2H of the packed predict+accept_length region.
+        request_ends: torch.Tensor,
+        destination: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """One D2H of the packed predict, accept_length and request-end rows.
 
-        Applies when both outputs alias into ``_output_pack_buf``, where
-        ``verify()`` lands them (and a backend's ``sample()`` may). Otherwise
-        returns None and the caller falls back to two D2Hs.
+        Applies when the outputs alias into ``_output_pack_buf``, where
+        ``verify()`` lands them (and a backend's ``sample()`` may), and the
+        request ends are ``request_ends_buffer``'s. Otherwise returns None and
+        the caller falls back to one D2H each.
+
+        Args:
+            output_tokens: The sampled tokens.
+            output_lengths: Each row's accepted length.
+            request_ends: Each row's request-end verdict, complete on the
+                stream when this is called.
+            destination: Contiguous int32 host tensor of at least
+                ``packed_output_host_numel()`` elements, pinned for a
+                non-blocking copy. Its owner keeps it unwritten and unfreed
+                until the copy lands (the executor's staging ring holds it
+                until the forward commits).
+
+        Returns:
+            Views of ``destination`` holding the tokens, the lengths and the
+            request ends once the copy lands, or None when they are not packed.
         """
         if (
             output_tokens.data_ptr() != self._output_pack_buf.data_ptr()
             or output_lengths.data_ptr() != self._accept_length_buf.data_ptr()
+            or request_ends.data_ptr() != self._request_ends_buf.data_ptr()
         ):
             return None
         n_t = output_tokens.numel()
         n_l = output_lengths.numel()
-        # Copy the whole [0, predict_max + n_l). The gap [n_t, predict_max)
-        # is stale padding (max_bs * max_n  vs.  bs * n) — small enough that
-        # the saved launch beats the wasted bandwidth.
-        size = self._predict_max + n_l
-        cpu_pack = torch.empty(size, dtype=torch.int32, pin_memory=True)
-        cpu_pack.copy_(self._output_pack_buf[:size], non_blocking=True)
+        n_r = request_ends.numel()
+        request_ends_offset = self._request_ends_offset()
+        # Copy the whole [0, request_ends_offset + n_r). The gaps (stale
+        # predict padding past bs * n, accept-length rows past bs, and the
+        # accept_index region when it is in the pack) are a few KiB: small
+        # enough that the saved copies beat the wasted bandwidth.
+        size = request_ends_offset + n_r
+        if (
+            destination.dtype != torch.int32
+            or destination.device.type != "cpu"
+            or destination.numel() < size
+        ):
+            raise ValueError(
+                f"packed output destination must be host int32 of >= {size} elements"
+            )
+        cpu_pack = destination[:size]
+        cpu_pack.copy_(self._output_buffer[:size], non_blocking=True)
         return (
             cpu_pack[:n_t].view(output_tokens.shape),
             cpu_pack[self._predict_max : self._predict_max + n_l],
+            cpu_pack[request_ends_offset:size],
         )
 
     @abstractmethod

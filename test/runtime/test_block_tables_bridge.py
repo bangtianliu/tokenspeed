@@ -301,16 +301,168 @@ def test_packed_tables_keep_independent_host_staging(device_type):
             return whole_row_spans(self.arrays)
 
     first = packed_block_tables_from_forward_op(
-        ForwardTables(7), device_type, host_tables=True, num_reqs=2
+        ForwardTables(7),
+        device_type,
+        host_tables=True,
+        num_reqs=2,
+        upload_staging=None,
     )
     second = packed_block_tables_from_forward_op(
-        ForwardTables(19), device_type, host_tables=True, num_reqs=2
+        ForwardTables(19),
+        device_type,
+        host_tables=True,
+        num_reqs=2,
+        upload_staging=None,
     )
     for result, value in ((first, 7), (second, 19)):
         assert result.tables_cpu["state"].is_pinned() == (device_type != "cpu")
         assert result.tables["state"].cpu().tolist() == [[value, -1], [0, value + 1]]
         assert result.tables_cpu["state"].tolist() == [[value, -1], [0, value + 1]]
     assert first.tables_cpu["state"].data_ptr() != second.tables_cpu["state"].data_ptr()
+
+
+class _CompactWindowsOp:
+    """The forward op surface the packer reads: compact windows and spans."""
+
+    def __init__(self, windows, spans):
+        self._windows = windows
+        self._spans = spans
+
+    def block_table_windows(self):
+        return self._windows
+
+    def block_table_spans(self):
+        return self._spans
+
+
+def _upload_stage_tables(seed: int) -> dict:
+    """Full block tables: null holes (0), page IDs, then padding (-1)."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    tables = {}
+    for group_id, (rows, columns) in (("full", (5, 37)), ("swa", (5, 2100))):
+        table = np.full((rows, columns), -1, dtype=np.int32)
+        for row in range(rows):
+            start = int(rng.integers(0, columns // 2))
+            end = start + int(rng.integers(0, columns // 2))
+            table[row, :start] = 0
+            table[row, start:end] = rng.integers(1, 1 << 20, size=end - start)
+        tables[group_id] = table
+    return tables
+
+
+def _upload_stage_op(tables: dict) -> _CompactWindowsOp:
+    """The scheduler's compact export of ``tables``: each row's span
+    (leading holes, page end) and a window right-aligned at its end."""
+    import numpy as np
+
+    spans = _exact_spans(tables)
+    windows = {}
+    for group_id, table in tables.items():
+        released, pages = spans[group_id][:, 0], spans[group_id][:, 1]
+        width = int((pages - released).max())
+        first = np.maximum(pages - width, 0)
+        windows[group_id] = (
+            np.stack([table[row, f : f + width] for row, f in enumerate(first)]),
+            table.shape[1],
+        )
+    return _CompactWindowsOp(windows, spans)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_upload_on_its_own_stream_matches_the_current_stream_copy(seed):
+    """The block-table upload copied on its own stream expands to the same
+    tables as the copy on the current stream, while the current stream is
+    still busy with earlier work the copy no longer waits for."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("cuda device unavailable")
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        BlockTableUploadStage,
+        packed_block_tables_from_forward_op,
+    )
+    from tokenspeed.runtime.execution.staging_ring import (
+        StagingRing,
+        StepStagingLayout,
+    )
+
+    ring = StagingRing(
+        layout=StepStagingLayout(max_bs=8, tape_regs=4, output_pack_numel=8),
+        # One block, so the timed forward reuses the block the first grew.
+        depth=1,
+        pin_memory=True,
+    )
+    op = _upload_stage_op(_upload_stage_tables(seed))
+    reference = packed_block_tables_from_forward_op(
+        op, "cuda", host_tables=False, upload_staging=None
+    ).tables
+    upload_stream = torch.cuda.Stream()
+    execution_stream = torch.cuda.Stream()
+
+    def pack(lease):
+        return packed_block_tables_from_forward_op(
+            op,
+            "cuda",
+            host_tables=False,
+            upload_staging=BlockTableUploadStage(
+                host=lease.staging.block_table_upload, stream=upload_stream
+            ),
+        ).tables
+
+    with torch.cuda.stream(execution_stream):
+        # A first forward grows the ring's pinned upload region and the copy
+        # stream's device pool, as serving's first steps do; either
+        # allocation may synchronize the device, so it runs before the sleep.
+        lease = ring.acquire()
+        pack(lease)
+        torch.cuda.synchronize()
+        ring.release(lease)
+        lease = ring.acquire()
+        # Earlier work on the current stream: the step in flight.
+        torch.cuda._sleep(50_000_000)
+        staged = pack(lease)
+        done = execution_stream.record_event()
+    # The copy has landed while the current stream still sleeps.
+    upload_stream.synchronize()
+    assert not done.query()
+    done.synchronize()
+    ring.release(lease)
+    assert staged.keys() == reference.keys()
+    for group_id, table in reference.items():
+        assert torch.equal(staged[group_id], table), group_id
+
+
+def test_upload_stage_without_a_stream_copies_in_place_on_the_host():
+    """A host-device stage (no stream) fills the tables from the ring block."""
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        BlockTableUploadStage,
+        packed_block_tables_from_forward_op,
+    )
+    from tokenspeed.runtime.execution.staging_ring import (
+        StagingRing,
+        StepStagingLayout,
+    )
+
+    ring = StagingRing(
+        layout=StepStagingLayout(max_bs=8, tape_regs=4, output_pack_numel=8),
+        depth=1,
+        pin_memory=False,
+    )
+    tables = _upload_stage_tables(3)
+    lease = ring.acquire()
+    staged = packed_block_tables_from_forward_op(
+        _upload_stage_op(tables),
+        "cpu",
+        host_tables=False,
+        upload_staging=BlockTableUploadStage(
+            host=lease.staging.block_table_upload, stream=None
+        ),
+    ).tables
+    for group_id, table in tables.items():
+        assert staged[group_id].tolist() == table.tolist(), group_id
+    ring.release(lease)
 
 
 def test_packed_tables_host_tables_false_copies_nothing():
@@ -328,7 +480,11 @@ def test_packed_tables_host_tables_false_copies_nothing():
         block_table_spans=lambda: whole_row_spans(arrays),
     )
     result = packed_block_tables_from_forward_op(
-        op, "cpu", host_tables=False, num_reqs=2
+        op,
+        "cpu",
+        host_tables=False,
+        num_reqs=2,
+        upload_staging=None,
     )
     assert result.tables["full"].tolist() == [[1, 2], [3, 4]]
     assert result.tables_cpu == {}
@@ -387,6 +543,7 @@ def test_cache_batch_metadata_tables_cpu_raises_without_host_tables():
         num_requests=1,
         validate_page_ids=True,
         host_tables=False,
+        upload_staging=None,
     )
     assert metadata.tables(active_forward_op=forward_op)["full"].tolist() == [[1, 2]]
     with pytest.raises(RuntimeError, match="without host tables"):
@@ -414,6 +571,7 @@ def test_cache_batch_metadata_tables_cpu_available_with_host_tables():
         num_requests=1,
         validate_page_ids=True,
         host_tables=True,
+        upload_staging=None,
     )
     assert metadata.tables_cpu(active_forward_op=forward_op)["full"].tolist() == [
         [1, 2]
@@ -505,7 +663,10 @@ def test_packed_tables_fuzz_malformed_rows(device_type, spans_kind, seed):
     groups = _malformed_fuzz_arrays(seed)
     spans = (whole_row_spans if spans_kind == "whole" else _exact_spans)(groups)
     result = packed_block_tables_from_forward_op(
-        _MalformedForwardOp(groups, spans), device_type, host_tables=True
+        _MalformedForwardOp(groups, spans),
+        device_type,
+        host_tables=True,
+        upload_staging=None,
     )
     for key, arr in groups.items():
         assert result.tables[key].cpu().numpy().tolist() == arr.tolist(), key
@@ -542,7 +703,10 @@ def test_packed_tables_malformed_rows_fixed_cases_cpu(spans_kind):
     }
     spans = (whole_row_spans if spans_kind == "whole" else _exact_spans)(groups)
     result = packed_block_tables_from_forward_op(
-        _MalformedForwardOp(groups, spans), torch.device("cpu"), host_tables=True
+        _MalformedForwardOp(groups, spans),
+        torch.device("cpu"),
+        host_tables=True,
+        upload_staging=None,
     )
     for key, arr in groups.items():
         assert result.tables[key].tolist() == arr.tolist(), key
@@ -592,7 +756,12 @@ def test_malformed_spans_are_rejected_without_bounds(spans, match):
         }
     )
     with pytest.raises(ValueError, match=match):
-        packed_block_tables_from_forward_op(op, "cpu", host_tables=False)
+        packed_block_tables_from_forward_op(
+            op,
+            "cpu",
+            host_tables=False,
+            upload_staging=None,
+        )
 
 
 @pytest.mark.parametrize("rows", [[[1, 3]], [[0, 1]]])
@@ -608,7 +777,13 @@ def test_spans_disagreeing_with_their_rows_fail_the_page_id_scan(rows):
 
     op = _span_op({"g": np.array(rows, dtype=np.int32)})
     with pytest.raises(ValueError, match="holds entries outside its row spans"):
-        packed_block_tables_from_forward_op(op, "cpu", host_tables=False, max_page_id=8)
+        packed_block_tables_from_forward_op(
+            op,
+            "cpu",
+            host_tables=False,
+            max_page_id=8,
+            upload_staging=None,
+        )
 
 
 def _real_scheduler_module():
@@ -758,7 +933,12 @@ def test_forward_tables_match_through_chunking_prefix_hit_and_sliding_holes():
         arrays = batch.block_tables_arrays()
         spans = batch.block_table_spans()
         _assert_spans_agree_with_arrays(arrays, spans)
-        packed = packed_block_tables_from_forward_op(batch, device, host_tables=True)
+        packed = packed_block_tables_from_forward_op(
+            batch,
+            device,
+            host_tables=True,
+            upload_staging=None,
+        )
         for key, arr in arrays.items():
             assert packed.tables[key].cpu().numpy().tolist() == arr.tolist(), (
                 key,
@@ -880,7 +1060,12 @@ def test_forward_tables_match_through_retraction():
         arrays = batch.block_tables_arrays()
         spans = batch.block_table_spans()
         _assert_spans_agree_with_arrays(arrays, spans)
-        packed = packed_block_tables_from_forward_op(batch, device, host_tables=True)
+        packed = packed_block_tables_from_forward_op(
+            batch,
+            device,
+            host_tables=True,
+            upload_staging=None,
+        )
         for key, arr in arrays.items():
             assert packed.tables[key].cpu().numpy().tolist() == arr.tolist(), key
             assert packed.tables_cpu[key].numpy().tolist() == arr.tolist(), key

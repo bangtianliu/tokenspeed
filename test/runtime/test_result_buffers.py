@@ -25,6 +25,11 @@ import pytest
 import torch
 
 from tokenspeed.runtime.engine.result_buffers import completed_result, result_buffer
+from tokenspeed.runtime.execution.staging_ring import (
+    StagingLease,
+    StagingRing,
+    StepStagingLayout,
+)
 from tokenspeed.runtime.execution.types import ForwardLogprobs, ModelExecutionResult
 
 
@@ -88,9 +93,20 @@ class _CopyEvent:
         self.waits += 1
 
 
+def _staging_lease() -> StagingLease:
+    """A launched forward's hold on its host staging block; the export
+    never reads it."""
+    return StagingRing(
+        layout=StepStagingLayout(max_bs=2, tape_regs=1, output_pack_numel=1),
+        depth=1,
+        pin_memory=False,
+    ).acquire()
+
+
 def test_completed_result_exports_every_column_after_the_copy_lands():
     event = _CopyEvent()
     result = ModelExecutionResult(
+        staging_lease=_staging_lease(),
         output_tokens=torch.tensor([7], dtype=torch.int32, device="cpu"),
         output_lengths=torch.tensor([1], dtype=torch.int32, device="cpu"),
         output_logprobs=torch.tensor([-0.5], dtype=torch.float32, device="cpu"),
@@ -138,6 +154,7 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
 
 def test_completed_result_keeps_absent_columns_absent():
     result = ModelExecutionResult(
+        staging_lease=_staging_lease(),
         output_tokens=torch.tensor([7], dtype=torch.int32, device="cpu"),
         output_lengths=torch.tensor([1], dtype=torch.int32, device="cpu"),
     )
@@ -151,6 +168,7 @@ def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
     packed = torch.arange(12, dtype=torch.int32).reshape(2, 6)
     sampled = torch.tensor([-0.5, -1.25], dtype=torch.float32)
     result = ModelExecutionResult(
+        staging_lease=_staging_lease(),
         output_tokens=torch.tensor([3, 4], dtype=torch.int32),
         output_lengths=torch.tensor([1, 1], dtype=torch.int32),
         full_vocab_topk=packed,
@@ -169,6 +187,7 @@ def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
 @pytest.mark.parametrize("score_rows,packed_rows", [(1, 2), (2, 1)])
 def test_completed_result_rejects_mismatched_binary_columns(score_rows, packed_rows):
     result = ModelExecutionResult(
+        staging_lease=_staging_lease(),
         output_tokens=torch.tensor([3, 4], dtype=torch.int32),
         output_lengths=torch.tensor([1, 1], dtype=torch.int32),
         full_vocab_topk=torch.zeros((packed_rows, 6), dtype=torch.int32),

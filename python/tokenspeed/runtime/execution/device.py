@@ -831,6 +831,12 @@ class DeviceHandle:
                 admission_ids=planned.admission_ids,
             )
 
+    def note_committed(self, result: ModelExecutionResult) -> None:
+        """A forward committed: the control plane waited on its copy event
+        and read its outputs, so its host staging block may be reused
+        (``ModelExecutor.note_committed``). Forward thread only."""
+        self._executor.note_committed(result)
+
     def poll_cache_results(self) -> list:
         """Collect completed cache ops; never blocks.
 

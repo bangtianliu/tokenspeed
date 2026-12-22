@@ -205,6 +205,7 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         num_requests=1,
         validate_page_ids=True,
         host_tables=False,
+        upload_staging=None,
     )
     tables = metadata.tables(active_forward_op=forward_op)
     assert tables[FULL_ATTENTION].shape == (1, 1)

@@ -166,6 +166,7 @@ class _CPUInputGraph(PrefillGraph):
             enforce_eager=True,
             prefix_granularity=1,
             max_num_seqs=1,
+            in_flight_depth=1,
             chunked_prefill_size=4,
             input_vocab_size=32,
             vocab_size=32,

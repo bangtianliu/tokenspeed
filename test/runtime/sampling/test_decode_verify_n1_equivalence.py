@@ -145,7 +145,14 @@ def test_verify_n1_matches_sample(backend_name, greedy):
     torch.testing.assert_close(accept.cpu(), torch.ones(bs, dtype=torch.int32))
     torch.testing.assert_close(ones.cpu(), torch.ones(bs, dtype=torch.int32))
     # Verify lands both outputs in the packed buffer: one D2H returns them.
-    packed = backend2.get_packed_output_d2h(predict, accept)
+    packed = backend2.get_packed_output_d2h(
+        predict,
+        accept,
+        backend2.request_ends_buffer(accept.numel()),
+        torch.empty(
+            backend2.packed_output_host_numel(), dtype=torch.int32, pin_memory=True
+        ),
+    )
     assert packed is not None
     torch.cuda.synchronize()
     assert torch.equal(packed[0], predict.cpu())

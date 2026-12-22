@@ -308,6 +308,7 @@ def cache_metadata_for(contract, tables, device, *, filler_page: int = 1):
         num_requests=bs,
         validate_page_ids=True,
         host_tables=True,
+        upload_staging=None,
     )
     return metadata, forward_op
 

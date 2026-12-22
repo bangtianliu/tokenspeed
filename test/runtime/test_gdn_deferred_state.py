@@ -346,6 +346,10 @@ def test_runtime_release_materializes_replay_on_the_execution_stream():
     )
 
     from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.staging_ring import (
+        StagingRing,
+        StepStagingLayout,
+    )
     from tokenspeed.runtime.execution.types import ModelExecutionResult
     from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
 
@@ -404,6 +408,13 @@ def test_runtime_release_materializes_replay_on_the_execution_stream():
     accepted = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
     refresh(reference, request_slots)
     run(reference, slots, frontier, stopped, accepted)
+    execution_stream = torch.cuda.Stream()
+    # The one forward's host staging; the test never commits it.
+    staging_ring = StagingRing(
+        layout=StepStagingLayout(max_bs=2, tape_regs=1, output_pack_numel=1),
+        depth=1,
+        pin_memory=True,
+    )
 
     @dataclass
     class Executor:
@@ -428,9 +439,12 @@ def test_runtime_release_materializes_replay_on_the_execution_stream():
             with torch.cuda.stream(self.execution_stream):
                 refresh(value, request_slots)
                 run(value, slots, frontier, stopped, accepted)
-            return ModelExecutionResult(torch.ones(2, dtype=torch.int32))
+            return ModelExecutionResult(
+                torch.ones(2, dtype=torch.int32),
+                staging_lease=staging_ring.acquire(),
+            )
 
-    executor = Executor(value.backend, torch.cuda.Stream(), torch.cuda.current_stream())
+    executor = Executor(value.backend, execution_stream, torch.cuda.current_stream())
     executor.execution_stream.wait_stream(executor.default_stream)
     handle = DeviceHandle(executor)
     plane = _data_plane(handle, defer_recurrent_state=True)

@@ -147,7 +147,14 @@ def test_sample_top_k1_equals_argmax(backend_name):
     if backend_name == "flashinfer":
         # sample() must land its outputs in the packed region so the
         # single-D2H fast path fires on the eager path too.
-        packed = backend.get_packed_output_d2h(sampled, lengths)
+        packed = backend.get_packed_output_d2h(
+            sampled,
+            lengths,
+            backend.request_ends_buffer(lengths.numel()),
+            torch.empty(
+                backend.packed_output_host_numel(), dtype=torch.int32, pin_memory=True
+            ),
+        )
         assert packed is not None, "sample() outputs must alias _output_pack_buf"
         torch.testing.assert_close(packed[0], expected.cpu())
 

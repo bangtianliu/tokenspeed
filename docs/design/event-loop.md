@@ -601,7 +601,26 @@ behind the current step's completion and `in_flight_depth` degrades to 0
 however it is configured. Results cross back through pinned non-blocking
 copies and an event the commit waits on; host-built metadata goes the other
 way through `host_to_device` (`utils/host_sync.py`), a non-blocking copy from
-contiguous pinned memory. Torch's sync-debug mode enforces this
+contiguous pinned memory. A forward's fixed per-step staging (row slots, input
+lengths, prep-tape registers, the block-table upload, the packed outputs and
+request ends) uses a persistent pinned block from the executor's staging ring
+(`execution/staging_ring.py`) instead of a fresh one, whose free would record
+a host-allocator event on the stream. The row slots, state-write rows, input
+lengths and pad-tape registers upload in one copy (`StepInputsLayout`), and
+the packed outputs and request ends, adjacent on the device, land in one
+copy. The block-table upload's copy runs on
+its own stream as the forward is prepared (its data is complete then), and the
+execution stream waits for its event before the expansion: on the execution
+stream the copy would wait for the step in flight and then delay the
+expansion behind the copy engine. `in_flight_depth + 1` blocks, each
+held by a lease on its forward's result and returned by the forward thread's
+committed note, which runs behind the commit's copy-event wait. Ordinary
+serving, retraction and abort always commit (`commit_down_to`). A failed
+forward is terminal; the ring is not reused after it: a data-plane failure is
+never cleared and later `Execute` ops are skipped, and at shutdown
+`PythonDataPlane::drop` discards uncommitted forwards (`ts-host`
+`data_plane.rs`). Torch's
+sync-debug mode enforces this
 rule, and `HostBootstrap.enter_serving` always arms it once the rank finished
 startup and the frontend handshake (weight loading, tuning, capture, the
 transfer and L2 builders all synchronize on purpose); there is no switch to

@@ -153,7 +153,11 @@ def test_cpu_packing_expands_real_scheduler_windows_for_full_swa_and_state():
     assert op.block_table_spans()["swa"].tolist() == [[0, 3], [6, 8]]
 
     result = packed_block_tables_from_forward_op(
-        op, "cpu", host_tables=True, num_reqs=len(op.request_ids)
+        op,
+        "cpu",
+        host_tables=True,
+        num_reqs=len(op.request_ids),
+        upload_staging=None,
     )
     _assert_packed_matches_absolute(op, result)
 
@@ -178,7 +182,11 @@ def test_device_packing_keeps_absolute_rows_and_host_mirror(device_type):
     assert swa_columns == 8
     assert op.block_table_spans()["swa"].tolist() == [[0, 3], [6, 8]]
     result = packed_block_tables_from_forward_op(
-        op, device_type, host_tables=True, num_reqs=len(op.request_ids)
+        op,
+        device_type,
+        host_tables=True,
+        num_reqs=len(op.request_ids),
+        upload_staging=None,
     )
     _assert_packed_matches_absolute(op, result)
 
@@ -200,7 +208,11 @@ def test_decode_window_compacts_long_reclaimed_prefix():
     assert not legacy.flags.writeable
     assert legacy.ctypes.data == op.block_tables_arrays()["swa"].ctypes.data
     result = packed_block_tables_from_forward_op(
-        op, "cpu", host_tables=True, num_reqs=1
+        op,
+        "cpu",
+        host_tables=True,
+        num_reqs=1,
+        upload_staging=None,
     )
     _assert_packed_matches_absolute(op, result)
     del op
@@ -219,7 +231,11 @@ def test_packed_views_keep_cpu_mirror_alive_after_plan_release():
     op = _forward_op(plan)
     expected = {key: value.copy() for key, value in op.block_tables_arrays().items()}
     packed = packed_block_tables_from_forward_op(
-        op, "cpu", host_tables=True, num_reqs=1
+        op,
+        "cpu",
+        host_tables=True,
+        num_reqs=1,
+        upload_staging=None,
     )
     del plan, op
     gc.collect()
@@ -243,6 +259,7 @@ def test_fully_reclaimed_nonzero_width_row_accepts_zero_width_window():
         host_tables=True,
         num_reqs=1,
         expected_group_ids=("full",),
+        upload_staging=None,
     )
     assert result.tables["full"].tolist() == [[0, 0, 0, 0]]
     assert result.tables_cpu["full"].tolist() == [[0, 0, 0, 0]]
@@ -266,6 +283,7 @@ def test_page_bound_rejects_implicit_zero_in_fully_reclaimed_row():
             num_reqs=1,
             expected_group_ids=("full",),
             max_page_id=-1,
+            upload_staging=None,
         )
 
 
@@ -287,6 +305,7 @@ def test_strict_validation_rejects_negative_page_id():
             num_reqs=1,
             expected_group_ids=("full",),
             max_page_id=8,
+            upload_staging=None,
         )
 
 
@@ -308,6 +327,7 @@ def test_strict_validation_rejects_entries_outside_row_span():
             num_reqs=1,
             expected_group_ids=("full",),
             max_page_id=8,
+            upload_staging=None,
         )
 
 
@@ -328,6 +348,7 @@ def test_invalid_logical_columns_are_rejected():
             host_tables=True,
             num_reqs=1,
             expected_group_ids=("full",),
+            upload_staging=None,
         )
 
 
@@ -348,6 +369,7 @@ def test_logical_columns_must_fit_int32_before_allocation():
             host_tables=True,
             num_reqs=1,
             expected_group_ids=("full",),
+            upload_staging=None,
         )
 
 
@@ -372,6 +394,7 @@ def test_total_table_elements_must_fit_int32_before_allocation():
             host_tables=True,
             num_reqs=1,
             expected_group_ids=("first", "second"),
+            upload_staging=None,
         )
 
 
@@ -392,6 +415,7 @@ def test_ragged_windows_rebuild_absolute_padding():
         num_reqs=2,
         expected_group_ids=("full",),
         max_page_id=8,
+        upload_staging=None,
     )
     expected = [[0, 4, 5], [6, -1, -1]]
     assert result.tables["full"].tolist() == expected
@@ -409,7 +433,12 @@ def test_window_cannot_omit_a_live_slot():
         np.array([[0, 3]], dtype=np.int32),
     )
     with pytest.raises(ValueError, match="omits live entries"):
-        packed_block_tables_from_forward_op(op, "cpu", host_tables=False)
+        packed_block_tables_from_forward_op(
+            op,
+            "cpu",
+            host_tables=False,
+            upload_staging=None,
+        )
 
 
 def test_legacy_and_window_views_are_read_only_and_outlive_the_batch():

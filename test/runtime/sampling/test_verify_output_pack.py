@@ -72,7 +72,7 @@ def test_verify_outputs_are_carved_from_one_packed_buffer() -> None:
     ):
         assert view.data_ptr() == region.data_ptr() and view.shape == region.shape
     # Re-carving for a padded batch keeps the layout and the aliases.
-    backend._allocate_verify_outputs(2 * MAX_BS, MAX_N)
+    backend._allocate_verify_outputs(2 * MAX_BS, MAX_N, accept_index_in_pack=True)
     assert backend._output_pack_buf.shape == (4 * MAX_BS * MAX_N + 2 * MAX_BS,)
     assert backend._accept_index_buf.shape == (2 * MAX_BS * MAX_N,)
     assert (
@@ -128,3 +128,73 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     # accept_index is an offset table into the flat predict rows.
     assert index[: bs * n].view(bs, n).tolist() == [[0, 1, 2], [3, 4, -1]]
     assert len(sent) == 1 and sent[0].data_ptr() == backend._output_pack_buf.data_ptr()
+
+
+def test_one_copy_lands_the_tokens_lengths_and_request_ends() -> None:
+    """The request ends follow the pack, so the forward's outputs reach the
+    host in one D2H and each view reads back its own rows."""
+    backend = _backend("cpu")
+    bs, n = 3, 2
+    predict, lengths, index = _pack_regions(backend)
+    predict.copy_(torch.arange(predict.numel(), dtype=torch.int32) + 100)
+    lengths.copy_(torch.arange(MAX_BS, dtype=torch.int32) + 1)
+    index.fill_(-5)
+    request_ends = backend.request_ends_buffer(MAX_BS)
+    request_ends.copy_(torch.tensor([1, 0, 1, 1], dtype=torch.int32))
+    destination = torch.full(
+        (backend.packed_output_host_numel(),), -1, dtype=torch.int32
+    )
+    packed = backend.get_packed_output_d2h(
+        backend._predict_buf[: bs * n].view(bs, n),
+        backend._accept_length_buf[:bs],
+        request_ends[:bs],
+        destination,
+    )
+    assert packed is not None
+    tokens, accepted, ends = packed
+    assert tokens.tolist() == [[100, 101], [102, 103], [104, 105]]
+    assert accepted.tolist() == [1, 2, 3]
+    assert ends.tolist() == [1, 0, 1]
+    for view in packed:
+        assert destination.data_ptr() <= view.data_ptr()
+        assert view.data_ptr() < destination.data_ptr() + destination.nbytes
+
+
+def test_request_ends_outside_the_backend_buffer_take_their_own_copy() -> None:
+    backend = _backend("cpu")
+    destination = torch.empty((backend.packed_output_host_numel(),), dtype=torch.int32)
+    elsewhere = torch.zeros(2, dtype=torch.int32)
+    assert (
+        backend.get_packed_output_d2h(
+            backend._predict_buf[:2].view(2, 1),
+            backend._accept_length_buf[:2],
+            elsewhere,
+            destination,
+        )
+        is None
+    )
+
+
+def test_the_broadcast_leaves_each_ranks_request_ends(monkeypatch) -> None:
+    """Rank 0's pack overwrites every rank's verify outputs; the request ends
+    each rank computed stay its own."""
+    backend = _backend("cpu")
+
+    def rank0_wins(tensor, src, group):
+        tensor.fill_(7)
+
+    monkeypatch.setattr(base.dist, "broadcast", rank0_wins)
+    backend._tp_pg = SimpleNamespace()
+    backend._tp_src_global_rank = 0
+    request_ends = backend.request_ends_buffer(MAX_BS)
+    request_ends.copy_(torch.tensor([0, 1, 0, 1], dtype=torch.int32))
+    backend.broadcast_verify_outputs()
+    assert backend._output_pack_buf.unique().tolist() == [7]
+    assert request_ends.tolist() == [0, 1, 0, 1]
+
+
+def test_more_request_end_rows_than_the_backend_holds_are_refused() -> None:
+    backend = _backend("cpu")
+    assert backend.request_ends_buffer(MAX_BS).numel() == MAX_BS
+    with pytest.raises(ValueError, match="request ends"):
+        backend.request_ends_buffer(MAX_BS + 1)

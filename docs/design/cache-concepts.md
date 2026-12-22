@@ -2888,8 +2888,10 @@ because every path keeps three invariants:
    copies -- gathered history rows, query heads, attention partials -- never
    a peer's cache.
 2. Off the execution stream, a read of a page the plan grants again forks
-   from it after the forward's prologue, which waits on the default stream
-   and with it on the plan's store fence and zeroing. The history gather's
+   from it after the forward's prologue, which orders it after the default
+   stream and with it after the plan's store fence and zeroing: a wait while
+   that stream's queued work may still run, nothing once it has all
+   completed (`execution/stream_order.py`). The history gather's
    NCCL all-gather, for one, reads rows the execution stream copied out; its
    fused all-gather reads the owner's pages in place, from a kernel forked
    through an event the execution stream records after the prologue and the

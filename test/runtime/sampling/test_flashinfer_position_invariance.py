@@ -318,7 +318,14 @@ def test_single_verify_publishes_one_token_and_updates_counts_once(backend):
         if addresses is not None:
             assert current_addresses == addresses
         addresses = current_addresses
-        packed = backend.get_packed_output_d2h(tokens, lengths)
+        packed = backend.get_packed_output_d2h(
+            tokens,
+            lengths,
+            backend.request_ends_buffer(lengths.numel()),
+            torch.empty(
+                backend.packed_output_host_numel(), dtype=torch.int32, pin_memory=True
+            ),
+        )
         assert packed is not None
         torch.cuda.synchronize()
         assert packed[0].tolist() == expected

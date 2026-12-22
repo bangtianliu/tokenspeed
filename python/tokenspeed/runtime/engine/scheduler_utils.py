@@ -845,6 +845,53 @@ def cache_ops_from_plan(
     return CacheOperations(tuple(device), tuple(storage))
 
 
+@dataclass(frozen=True)
+class BlockTableUploadStage:
+    """A caller-fenced host stage for the packed block-table upload, and the
+    stream its copy runs on (``packed_block_tables_from_forward_op``).
+
+    The upload's host data is complete when the forward is prepared, long
+    before the step in flight ends. A copy enqueued on the execution stream
+    would still wait for that step (and on GPUs runs on a copy engine whose
+    completion the next kernel then waits on), so a stage with its own
+    ``stream`` starts the copy at once and the current stream waits for its
+    event, which has long fired, before the expansion reads the upload.
+
+    Attributes:
+        host: Returns the contiguous int32 host tensor of the given element
+            count that the upload is staged in, whose owner fences its reuse
+            (``StepStaging.block_table_upload``: the forward's commit, behind
+            its copy event, which the current stream records after it waited
+            for this copy).
+        stream: The copy's stream; None copies on the current stream.
+    """
+
+    host: Callable[[int], torch.Tensor]
+    stream: torch.Stream | None
+
+
+def _upload_to_device(
+    host: torch.Tensor, device: torch.device, stream: torch.Stream | None
+) -> torch.Tensor:
+    """Copy the pinned ``host`` upload to ``device`` without blocking, on
+    ``stream`` (None: the current stream), and order the current stream
+    after the copy."""
+    if stream is None:
+        return host.to(device, non_blocking=True)
+    device_module = torch.get_device_module(device)
+    current = device_module.current_stream(device)
+    # Allocated on the copy's stream: a block the current stream freed may
+    # still be read by work queued on it, which this copy does not wait for.
+    with device_module.stream(stream):
+        uploaded = host.to(device, non_blocking=True)
+        copied = stream.record_event()
+    current.wait_event(copied)
+    # The current stream reads it (the expansion): its block is not reused
+    # before that read.
+    uploaded.record_stream(current)
+    return uploaded
+
+
 class PackedBlockTables(NamedTuple):
     """One batch's per-group block tables, uploaded once.
 
@@ -867,7 +914,11 @@ def block_tables_from_forward_op(
     max_page_id: int | None = None,
     max_page_ids: Mapping[str, int] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """The device tables of :func:`packed_block_tables_from_forward_op`."""
+    """The device tables of :func:`packed_block_tables_from_forward_op`.
+
+    Outside a forward (no staging ring block): the upload stages in a fresh
+    pinned tensor, which the caching host allocator fences.
+    """
     return packed_block_tables_from_forward_op(
         forward_op,
         device,
@@ -876,6 +927,7 @@ def block_tables_from_forward_op(
         expected_group_ids=expected_group_ids,
         max_page_id=max_page_id,
         max_page_ids=max_page_ids,
+        upload_staging=None,
     ).tables
 
 
@@ -884,6 +936,7 @@ def packed_block_tables_from_forward_op(
     device: "torch.device | str",
     *,
     host_tables: bool,
+    upload_staging: BlockTableUploadStage | None,
     num_reqs: int | None = None,
     expected_group_ids: tuple[str, ...] | None = None,
     max_page_id: int | None = None,
@@ -915,6 +968,10 @@ def packed_block_tables_from_forward_op(
             absolute column counts, and row spans.
         device: Destination device for the packed tensor.
         host_tables: Also return the tables in host memory (``tables_cpu``).
+        upload_staging: The caller-fenced host stage of the upload and its
+            copy stream (:class:`BlockTableUploadStage`); None stages in a
+            fresh tensor, which the caching host allocator fences, copied on
+            the current stream.
         num_reqs: Optional expected row count for every group.
         expected_group_ids: Optional pack order and exact key set; the
             packed buffer and the returned views follow it.
@@ -1077,11 +1134,19 @@ def packed_block_tables_from_forward_op(
     num_rows = sum(arr.shape[0] for _, arr, _, _, _ in packable)
     fields = num_rows * BLOCK_TABLE_ROW_FIELDS
     num_values = sum(arr.size for _, arr, _, _, _ in packable)
-    # Fresh pinned stages per step (event-fenced; reuse races overlap).
-    # arr is a read-only zero-copy view over the C++ buffer; np.copyto
-    # reads it into our own writable pinned tensors (never writes back).
+    # The upload's host stage must not be rewritten while its copy may be
+    # pending: a fresh pinned tensor is fenced by the caching host allocator,
+    # a caller's staging by the caller (the executor's ring releases it at
+    # the forward's commit). arr is a read-only zero-copy view over the C++
+    # buffer; np.copyto reads it into our own writable pinned tensors (never
+    # writes back).
     pin_memory = device.type in ("cuda", "npu")
-    upload = torch.empty(fields + num_values, dtype=torch.int32, pin_memory=pin_memory)
+    if upload_staging is not None:
+        upload = upload_staging.host(fields + num_values)
+    else:
+        upload = torch.empty(
+            fields + num_values, dtype=torch.int32, pin_memory=pin_memory
+        )
     upload_np = upload.numpy()
     row_fields = upload_np[:fields].reshape(num_rows, BLOCK_TABLE_ROW_FIELDS)
     values = upload_np[fields:]
@@ -1099,7 +1164,11 @@ def packed_block_tables_from_forward_op(
         np.copyto(windows, arr)
         row_at += rows
         value_at += rows * width
-    upload = upload.to(device, non_blocking=True)
+    upload = _upload_to_device(
+        upload,
+        torch.device(device),
+        None if upload_staging is None else upload_staging.stream,
+    )
     packed = torch.empty(total, dtype=torch.int32, device=device)
     expand_block_table_rows(
         upload[:fields].view(num_rows, BLOCK_TABLE_ROW_FIELDS), upload[fields:], packed

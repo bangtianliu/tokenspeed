@@ -825,6 +825,29 @@ class InklingAttnBackend(AttentionBackend):
     def draft_write_locations_uniform(self, out, cache_start, num_tokens):
         return self.inner.draft_write_locations_uniform(out, cache_start, num_tokens)
 
+    def draft_decode_cache_prep(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        valid_cache_lengths: torch.Tensor,
+        accept_lengths: torch.Tensor,
+        positions: torch.Tensor,
+        draft_seq_lens: torch.Tensor,
+        starts_buf: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        return self.inner.draft_decode_cache_prep(
+            req_pool_indices=req_pool_indices,
+            valid_cache_lengths=valid_cache_lengths,
+            accept_lengths=accept_lengths,
+            positions=positions,
+            draft_seq_lens=draft_seq_lens,
+            starts_buf=starts_buf,
+            out_cache_loc=out_cache_loc,
+            num_tokens=num_tokens,
+        )
+
     def decode_window_locations(self):
         return self.inner.decode_window_locations()
 

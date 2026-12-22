@@ -38,10 +38,12 @@ from tokenspeed_engine.scheduler import (
     Scheduler,
     SchedulerConfig,
 )
+from tokenspeed_kernel.ops.metadata import PrepTape
 
 from tokenspeed.runtime.execution import input_buffer
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+from tokenspeed.runtime.execution.staging_ring import StepStaging, StepStagingLayout
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -136,6 +138,18 @@ def _submit(scheduler: Scheduler, rid: str, tokens: list[int]) -> None:
     scheduler.submit_requests([spec])
 
 
+def _staging(ib: InputBuffers) -> StepStaging:
+    """One forward's host staging, outside a ring: dropped after the call,
+    the caching host allocator fences its pinned block like any fresh one."""
+    return StepStaging(
+        slot=0,
+        layout=StepStagingLayout(
+            max_bs=ib.max_bs, tape_regs=PrepTape.NUM_REGS, output_pack_numel=1
+        ),
+        pin_memory=torch.device(ib.device).type == "cuda",
+    )
+
+
 def _fill(ib, runtime, op):
     n = op.num_extends()
     runtime.reset_states(
@@ -143,7 +157,7 @@ def _fill(ib, runtime, op):
         torch.tensor(op.extend_prefix_lens, dtype=torch.int32, device=ib.device),
     )
     total = sum(op.input_lengths)
-    ib.fill_input_buffers(op, runtime, total)
+    ib.fill_input_buffers(op, runtime, total, staging=_staging(ib))
     return total
 
 
@@ -259,3 +273,105 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
     assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
     assert ib.fresh_execution_slots().numel() == 0
+
+
+def _decode_op(scheduler: Scheduler, ib, runtime, rids: tuple[str, ...]):
+    for rid in rids:
+        _submit(scheduler, rid, [300, 301, 302, 303])
+    _fill(ib, runtime, scheduler.next_execution_plan().forward[0])
+    op = scheduler.next_execution_plan().forward[0]
+    assert op.num_extends() == 0 and len(op.request_ids) == len(rids)
+    return op
+
+
+def test_one_step_input_upload_lands_every_region_in_place(buffers):
+    """Row slots, state-write rows, input lengths and the pad tape's
+    registers share one upload; each lands in its own buffer, padded, and
+    the buffers keep the addresses a captured graph baked in."""
+    ib, runtime = buffers
+    names = (
+        "execution_slots_buf",
+        "req_pool_indices_buf",
+        "state_write_req_pool_indices_buf",
+        "input_lengths_buf",
+        "seq_lens_buf",
+    )
+    addresses = {name: getattr(ib, name).data_ptr() for name in names}
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    op = _decode_op(scheduler, ib, runtime, ("a", "b", "c"))
+    for name in names:
+        getattr(ib, name).fill_(-99)
+    total = _fill(ib, runtime, op)
+    bs = len(op.request_ids)
+    rows = list(op.request_pool_indices)
+
+    assert {name: getattr(ib, name).data_ptr() for name in names} == addresses
+    assert ib.execution_slots_buf.tolist() == list(op.execution_slots) + [
+        ib.execution_slot_padding
+    ] * (MAX_BS - bs)
+    assert ib.req_pool_indices_buf.tolist() == rows + [0] * (MAX_BS - bs)
+    assert ib.state_write_req_pool_indices_buf.tolist() == rows + [PAD_POOL] * (
+        MAX_BS - bs
+    )
+    assert ib.input_lengths_buf.tolist() == list(op.input_lengths) + [0] * (
+        MAX_TOKENS - bs
+    )
+    assert sum(op.input_lengths) == total
+    # Padded rows still read the safe seq len the pad tape scrubs in.
+    assert ib.seq_lens_buf[bs:].tolist() == [1] * (MAX_BS - bs)
+
+
+def test_staging_for_another_batch_width_is_refused(buffers):
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    op = _decode_op(scheduler, ib, runtime, ("a",))
+    wrong = StepStaging(
+        slot=0,
+        layout=StepStagingLayout(
+            max_bs=MAX_BS * 2, tape_regs=PrepTape.NUM_REGS, output_pack_numel=1
+        ),
+        pin_memory=False,
+    )
+    with pytest.raises(ValueError, match="step-input bytes"):
+        ib.fill_input_buffers(op, runtime, sum(op.input_lengths), staging=wrong)
+
+
+def test_a_decode_fill_uploads_its_step_inputs_in_one_copy():
+    """Row slots, state-write rows, input lengths and the tape registers were
+    four host-to-device copies per step; one is the point of the shared
+    layout."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    ib = InputBuffers(
+        max_bs=MAX_BS,
+        max_num_tokens=MAX_TOKENS,
+        state_write_padding_pool_index=PAD_POOL,
+        device="cuda",
+        reads_state_checkpoints=False,
+    )
+    runtime = RuntimeStates(
+        req_pool_size=8,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=VOCAB_SIZE,
+        output_length=1,
+        device="cuda",
+    )
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    op = _decode_op(scheduler, ib, runtime, ("a", "b"))
+    total = sum(op.input_lengths)
+    staging = _staging(ib)
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        ib.fill_input_buffers(op, runtime, total, staging=staging)
+        torch.cuda.synchronize()
+    # The runtime call names each copy on CUDA and ROCm alike (ROCm traces a
+    # copy as a blit kernel, without a direction). A fill copies nothing back
+    # to the host, so every call here is an upload.
+    uploads = [
+        e.name
+        for e in prof.events()
+        if e.name in ("cudaMemcpyAsync", "hipMemcpyAsync")
+    ]
+    assert len(uploads) == 1, uploads

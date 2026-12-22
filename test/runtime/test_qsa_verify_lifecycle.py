@@ -467,6 +467,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         enforce_eager=False,
         prefix_granularity=128,
         max_num_seqs=32,
+        in_flight_depth=1,
         chunked_prefill_size=4096,
         input_vocab_size=32,
         vocab_size=32,

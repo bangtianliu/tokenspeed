@@ -29,6 +29,7 @@ import torch
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution._draft_overlap import RoundFence
+    from tokenspeed.runtime.execution.staging_ring import StagingLease
     from tokenspeed.runtime.grammar.capturable_grammar import (
         GrammarStepCompletion,
     )
@@ -397,6 +398,11 @@ class ModelExecutionResult:
     output_top_logprobs_idx: torch.Tensor | None = None
     full_vocab_topk: torch.Tensor | None = None
     full_vocab_logprobs: torch.Tensor | None = None
+    # The forward's hold on its host staging block (``StagingRing``): its
+    # H2D sources and the output tensors above that land in it. The forward
+    # thread returns it to the ring when the forward commits, after
+    # ``sync``. Every launched forward has one: required, keyword-only.
+    staging_lease: StagingLease = field(kw_only=True)
     _synced: bool = field(default=False, init=False, repr=False, compare=False)
 
     def sync(self) -> None:

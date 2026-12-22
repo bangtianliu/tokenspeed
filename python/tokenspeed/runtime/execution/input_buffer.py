@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+from tokenspeed.runtime.execution.staging_ring import StepInputsLayout
 from tokenspeed.runtime.execution.types import NGramInputs
 from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -38,6 +39,7 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.staging_ring import StepStaging
 
 
 logger = get_colorful_logger(__name__)
@@ -96,7 +98,25 @@ class InputBuffers:
             self.input_ids_buf = torch.ones((max_num_tokens,), dtype=torch.int32)
             # Used in draft prefill
             self.shifted_prefill_ids_buf = torch.ones_like(self.input_ids_buf)
-            self.input_lengths_buf = torch.ones((max_num_tokens,), dtype=torch.int32)
+            # The per-step inputs one H2D copy uploads (StepInputsLayout): the
+            # row slots, the state-write rows, the pad tape's registers and the
+            # input lengths are views of one block, so a step uploads them all
+            # from its host staging in a single copy.
+            self.step_inputs_layout = StepInputsLayout(
+                max_bs=max_bs, tape_regs=PrepTape.NUM_REGS
+            )
+            input_lengths_numel = max(max_num_tokens, max_bs)
+            self._step_inputs = torch.zeros(
+                self.step_inputs_layout.nbytes
+                + (input_lengths_numel - max_bs) * torch.int32.itemsize,
+                dtype=torch.uint8,
+            )
+            step_inputs = self.step_inputs_layout.views(
+                self._step_inputs, input_lengths_numel=input_lengths_numel
+            )
+            self.input_lengths_buf = step_inputs["input_lengths"][:max_num_tokens]
+            self.input_lengths_buf.fill_(1)
+            self._tape_regs = step_inputs["tape_regs"]
             # Packed request layout read by request-token history; see
             # prepare_request_token_history_inputs.
             self.request_token_history_input_lengths_buf = torch.ones(
@@ -114,15 +134,14 @@ class InputBuffers:
             # [0]=fresh execution slots, [1]=execution slots (tail padded to
             # max_bs + 1), [2]=request-pool rows (tail 0).
             self.execution_slot_padding = RequestSlotLayout(max_bs).padding
-            self._row_slots = torch.zeros((3, max_bs), dtype=torch.int64)
+            self._row_slots = step_inputs["row_slots"].view(3, max_bs)
             self._row_slots[1].fill_(self.execution_slot_padding)
             self._fresh_execution_slots = self._row_slots[0, :0]
             self.execution_slots_buf = self._row_slots[1]
             self.req_pool_indices_buf = self._row_slots[2]
             self._dummy_row_slots = self._row_slots[1:].clone()
-            self.state_write_req_pool_indices_buf = torch.full(
-                (max_bs,), state_write_padding_pool_index, dtype=torch.int64
-            )
+            self.state_write_req_pool_indices_buf = step_inputs["state_write_rows"]
+            self.state_write_req_pool_indices_buf.fill_(state_write_padding_pool_index)
             self.seq_lens_buf = torch.ones((max_bs,), dtype=torch.int32)
             self.force_single_token_verify_buf = torch.zeros(max_bs, dtype=torch.bool)
             self.extend_prefix_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
@@ -355,7 +374,8 @@ class InputBuffers:
         """
         if torch.device(self.device).type != "cuda":
             return None
-        tape = PrepTape(self.device)
+        # The registers upload with the other step inputs (fill_input_buffers).
+        tape = PrepTape(self.device, regs_dev=self._tape_regs)
         tape.filltail(self.input_ids_buf, Reg.TOKENS, self.max_num_tokens, 1)
         tape.filltail(self.positions_buf, Reg.TOKENS, self.max_num_tokens, 0)
         for row in self.mrope_positions_buf:
@@ -375,11 +395,15 @@ class InputBuffers:
     def _bulk_pinned(self, *specs):
         """One pinned allocation for this step, sliced per (numel, dtype).
 
-        NEVER persistent: a reused pinned buffer races with overlap
+        For staging the forward's ``StepStaging`` has no region for (the
+        extend rows, the prompt tokens, the n-gram seeds). Never a buffer of
+        this object's own: a reused pinned buffer races with overlap
         scheduling (the CPU preps step N+1 while step N's async H2D from
         the same buffer may still be in flight). A fresh allocation per
         step is event-fenced by the caching host allocator; bulking keeps
-        it to ONE allocation instead of one per field.
+        it to ONE allocation instead of one per field. The staging ring is
+        the persistent alternative: its blocks are reused only after their
+        forward commits.
         """
         align = 8
         offsets, off = [], 0
@@ -390,26 +414,52 @@ class InputBuffers:
         bulk = torch.empty(off, dtype=torch.int8, pin_memory=True)
         return [bulk[o : o + n * dt.itemsize].view(dt) for o, n, dt in offsets]
 
-    def _stage_row_slots(
+    def _upload_step_inputs(
         self,
-        staging: torch.Tensor,
+        staging: StepStaging,
+        *,
         fresh_execution_slots: list[int],
         execution_slots: list[int],
         req_pool_indices: list[int],
-    ) -> torch.Tensor:
-        """Pack [fresh slots, execution slots + pad, req rows + 0] and upload in one H2D."""
+        input_lengths: list[int],
+        total_tokens: int,
+    ) -> None:
+        """Stage this step's row slots, state-write rows, input lengths and
+        pad-tape registers, padded to ``max_bs``, and upload them in one H2D.
+
+        Row slots are [fresh slots, execution slots + pad, req rows + 0];
+        state-write rows are the req rows + the state-write padding row; input
+        lengths are 0 past the batch. The pad tape, launched by the padding-tail
+        refresh at the end of ``fill_input_buffers``, reads the registers
+        uploaded here.
+        """
+        if staging.step_inputs.numel() != self.step_inputs_layout.nbytes:
+            raise ValueError(
+                f"staging holds {staging.step_inputs.numel()} step-input bytes; "
+                f"these input buffers upload {self.step_inputs_layout.nbytes}"
+            )
         num_fresh = len(fresh_execution_slots)
         batch_size = len(req_pool_indices)
-        staged = staging.view(3, self.max_bs)
-        rows = staged.numpy()
+        rows = staging.row_slots.view(3, self.max_bs).numpy()
         rows[0, :num_fresh] = fresh_execution_slots
         rows[1, :batch_size] = execution_slots
         rows[1, batch_size:] = self.execution_slot_padding
         rows[2, :batch_size] = req_pool_indices
         rows[2, batch_size:] = 0
-        self._row_slots.copy_(staged, non_blocking=True)
+        state_write_rows = staging.state_write_rows.numpy()
+        state_write_rows[:batch_size] = req_pool_indices
+        state_write_rows[batch_size:] = self.state_write_padding_pool_index
+        lengths = staging.input_lengths.numpy()
+        lengths[:batch_size] = input_lengths
+        lengths[batch_size:] = 0
+        if self._pad_tape is not None:
+            self._pad_tape.stage(
+                {Reg.TOKENS: total_tokens, Reg.BS: batch_size}, staging.tape_regs
+            )
+        self._step_inputs[: self.step_inputs_layout.nbytes].copy_(
+            staging.step_inputs, non_blocking=True
+        )
         self._fresh_execution_slots = self._row_slots[0, :num_fresh]
-        return staged[2, :batch_size]
 
     def reset_row_slots(self) -> None:
         """Restore execution slots to padding, request rows to 0, and clear fresh slots."""
@@ -447,9 +497,15 @@ class InputBuffers:
         forward_op,
         runtime_states: RuntimeStates,
         total_tokens: int,
+        *,
+        staging: StepStaging,
     ):
         """The inputs the batch fixes on its own; a pending draft round reads
-        and writes none of them (see ``load_round_inputs``)."""
+        and writes none of them (see ``load_round_inputs``).
+
+        ``staging`` is the forward's host staging (``StagingRing``): the row
+        slots, input lengths and prep-tape registers upload from it, and its
+        owner keeps it unwritten until this forward commits."""
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         # Request metadata still casts C++ vectors to lists on each read.
@@ -466,25 +522,13 @@ class InputBuffers:
         fresh_execution_slots = list(
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
-        row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
-            (3 * self.max_bs, torch.int64),
-            (len(input_lengths), torch.int32),
-        )
-        req_pool_indices_cpu = self._stage_row_slots(
-            row_slots_cpu,
-            fresh_execution_slots,
-            execution_slots,
-            req_pool_indices,
-        )
-        input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
-        self.state_write_req_pool_indices_buf[:batch_size].copy_(
-            req_pool_indices_cpu,
-            non_blocking=True,
-        )
-
-        self.input_lengths_buf[:batch_size].copy_(
-            input_lengths_cpu,
-            non_blocking=True,
+        self._upload_step_inputs(
+            staging,
+            fresh_execution_slots=fresh_execution_slots,
+            execution_slots=execution_slots,
+            req_pool_indices=req_pool_indices,
+            input_lengths=input_lengths,
+            total_tokens=total_tokens,
         )
         if runtime_states.has_request_token_history:
             self.prepare_request_token_history_inputs(
@@ -629,7 +673,8 @@ class InputBuffers:
         # tail-only fills; the active prefix was written above). The
         # execution-slot tail needs none: _stage_row_slots uploads it.
         if self._pad_tape is not None:
-            self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
+            # Its registers uploaded with the step inputs (_upload_step_inputs).
+            self._pad_tape.launch()
         else:
             if total_tokens < self.max_num_tokens:
                 self.input_ids_buf[total_tokens:].fill_(1)

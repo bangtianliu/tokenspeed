@@ -35,6 +35,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel.ops.metadata import PrepTape
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -51,6 +52,7 @@ from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+from tokenspeed.runtime.execution.staging_ring import StepStaging, StepStagingLayout
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
     NGramInputs,
@@ -215,6 +217,18 @@ def _ngram_inputs(forward_op, rid_to_state, context_len: int) -> NGramInputs:
     return NGramInputs(tokens=tuple(tokens), positions=tuple(positions))
 
 
+def _staging(ib: InputBuffers) -> StepStaging:
+    """One forward's host staging, outside a ring: dropped after the call,
+    the caching host allocator fences its pinned block like any fresh one."""
+    return StepStaging(
+        slot=0,
+        layout=StepStagingLayout(
+            max_bs=ib.max_bs, tape_regs=PrepTape.NUM_REGS, output_pack_numel=1
+        ),
+        pin_memory=torch.device(ib.device).type == "cuda",
+    )
+
+
 def _fill(ib, runtime, op, snapshot):
     n = op.num_extends()
     runtime.reset_states(
@@ -222,7 +236,7 @@ def _fill(ib, runtime, op, snapshot):
         torch.tensor(op.extend_prefix_lens, dtype=torch.int32, device=ib.device),
     )
     total = sum(op.input_lengths)
-    ids = ib.fill_input_buffers(op, runtime, total)
+    ids = ib.fill_input_buffers(op, runtime, total, staging=_staging(ib))
     ib.load_round_inputs(op, runtime, total, ids, ngram_inputs=snapshot)
 
 
@@ -239,7 +253,7 @@ def test_decode_override_clears_only_consumed_flags_without_host_sync(buffers):
     try:
         if on_cuda:
             torch.cuda.set_sync_debug_mode("error")
-        ids = ib.fill_input_buffers(op, runtime, 2)
+        ids = ib.fill_input_buffers(op, runtime, 2, staging=_staging(ib))
         ib.load_round_inputs(op, runtime, 2, ids, ngram_inputs=snapshot)
     finally:
         if on_cuda:
@@ -818,6 +832,7 @@ def test_executor_input_capacity_covers_decode_capture(
     config = ModelExecutorConfig(
         device="cpu",
         max_num_seqs=4,
+        in_flight_depth=1,
         data_parallel_size=1,
         enable_memory_saver=False,
         spec_algo="DSPARK" if width > 1 else None,

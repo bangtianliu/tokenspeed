@@ -79,6 +79,10 @@ from tokenspeed.runtime.engine.scheduler_utils import (  # noqa: E402
 from tokenspeed.runtime.execution.device import DeviceHandle  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
+from tokenspeed.runtime.execution.staging_ring import (  # noqa: E402
+    StagingRing,
+    StepStagingLayout,
+)
 from tokenspeed.runtime.execution.types import (  # noqa: E402
     InputLogprobPlan,
     ModelExecutionResult,
@@ -503,9 +507,17 @@ class _CpuExecutor:
         self.idle_forwards: list = []
         self.logprob_plans: list = []
         self.history_seeds: list = []
+        # The real ring, sized for the overlap schedule's one forward ahead;
+        # each forward holds a block until its committed note.
+        self.staging_ring = StagingRing(
+            layout=StepStagingLayout(max_bs=4, tape_regs=32, output_pack_numel=8),
+            depth=2,
+            pin_memory=False,
+        )
 
     def execute_forward_op(self, forward_op, sampling_params_list, **kwargs):
         rows = len(forward_op.request_ids)
+        staging_lease = self.staging_ring.acquire()
         self.runtime_states.bind_stop_criteria(
             kwargs["admission_ids"],
             forward_op.request_pool_indices,
@@ -560,7 +572,11 @@ class _CpuExecutor:
             input_top_logprobs_idx=input_top[1] if input_top else None,
             output_top_logprobs_val=output_top[0] if output_top else None,
             output_top_logprobs_idx=output_top[1] if output_top else None,
+            staging_lease=staging_lease,
         )
+
+    def note_committed(self, result: ModelExecutionResult) -> None:
+        self.staging_ring.release(result.staging_lease)
 
     def execute_idle_forward(self, dp_metadata) -> None:
         self.idle_forwards.append(dp_metadata)
@@ -929,12 +945,23 @@ def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
     with pytest.raises(RuntimeError, match="exactly once"):
         profiled.complete(launched)
     assert profiled._profiler.forward_ct == 0
+    # The forward's host staging stays held through the landing and returns
+    # to the ring only at the committed note.
+    assert executor.staging_ring.num_held() == 1
     profiled.note_committed(launched)
     assert profiled._profiler.forward_ct == 1
+    assert executor.staging_ring.num_held() == 0
 
 
 def test_a_result_without_a_copy_event_cannot_land():
-    results = ModelExecutionResult(output_tokens=torch.tensor([7], dtype=torch.int32))
+    results = ModelExecutionResult(
+        output_tokens=torch.tensor([7], dtype=torch.int32),
+        staging_lease=StagingRing(
+            layout=StepStagingLayout(max_bs=1, tape_regs=1, output_pack_numel=1),
+            depth=1,
+            pin_memory=False,
+        ).acquire(),
+    )
     with pytest.raises(RuntimeError, match="copy_event is required"):
         results.sync()
 

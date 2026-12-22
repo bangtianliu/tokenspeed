@@ -34,7 +34,7 @@ from tokenspeed_kernel.ops.gemm.hipblaslt import (
     hipblaslt_online_tuning,
     load_hipblaslt_tuned_solutions,
 )
-from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
+from tokenspeed_kernel.ops.metadata import PrepTape, advance_accepted_frontier
 from tokenspeed_kernel.ops.metadata.ngram import commit_ngram_inputs
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.tuning import (
@@ -60,7 +60,11 @@ from tokenspeed.runtime.configs.utils import get_rope_parameters
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
-from tokenspeed.runtime.engine.scheduler_utils import engram_context_len
+from tokenspeed.runtime.engine.scheduler_utils import (
+    BlockTableUploadStage,
+    engram_context_len,
+    resolve_in_flight_depth,
+)
 from tokenspeed.runtime.execution.accept_simulation import (
     ACCEPT_LENGTH_SCALE,
     parse_simulated_accept_length,
@@ -100,6 +104,8 @@ from tokenspeed.runtime.execution.prefill_graph import (
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter
+from tokenspeed.runtime.execution.staging_ring import StagingRing, StepStagingLayout
+from tokenspeed.runtime.execution.stream_order import wait_for_pending_work
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
@@ -443,6 +449,11 @@ class ModelExecutorConfig:
     enable_dp_local_cuda_graph: bool
     prefix_granularity: int
     max_num_seqs: int
+    # The event loop's in-flight depth (``resolve_in_flight_depth``): how
+    # many dispatched forwards may await commit when the next one launches.
+    # Sizes the host staging ring, which fails a forward that finds every
+    # block held.
+    in_flight_depth: int
     chunked_prefill_size: int
     vocab_size: int
     input_vocab_size: int
@@ -600,6 +611,13 @@ class ModelExecutorConfig:
             enable_dp_local_cuda_graph=server_args.enable_dp_local_cuda_graph,
             prefix_granularity=prefix_granularity,
             max_num_seqs=server_args.max_num_seqs,
+            # The control plane's own depth: HostConfig.in_flight_depth is
+            # resolved by the same call (rust_host.host_in_flight_depth).
+            in_flight_depth=resolve_in_flight_depth(
+                disable_overlap_schedule=server_args.disable_overlap_schedule,
+                disaggregation_mode=server_args.disaggregation_mode,
+                pp_size=server_args.mapping.pp_size,
+            ),
             chunked_prefill_size=server_args.chunked_prefill_size,
             vocab_size=model_config.vocab_size,
             input_vocab_size=model_config.input_vocab_size,
@@ -792,15 +810,30 @@ class ModelExecutor:
             )
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
-            # the control plane's word for publishing a request's state.
-            self.request_ends = torch.zeros(
-                max_bs, dtype=torch.int32, device=self.device
-            )
+            # the control plane's word for publishing a request's state. The
+            # sampling backend holds it right after its output pack, so one
+            # D2H carries tokens, lengths and request ends; it was allocated
+            # in this same memory-saver region (factory.py).
+            self.request_ends = sampling_backend.request_ends_buffer(max_bs)
         # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
         self.nan_guard = NanGuard.create(
             config.enable_nan_detection,
             max_bs,
             self.device,
+        )
+        # Host (not GPU) staging for each forward's non-blocking copies, one
+        # persistent pinned block per forward that may await commit plus the
+        # one launching (staging_ring.py derives the depth and why a block's
+        # reuse after its forward's commit fences every copy). Pinned host
+        # memory is outside the memory saver's GPU regions.
+        self.staging_ring = StagingRing(
+            layout=StepStagingLayout(
+                max_bs=self.input_buffers.max_bs,
+                tape_regs=PrepTape.NUM_REGS,
+                output_pack_numel=sampling_backend.packed_output_host_numel(),
+            ),
+            depth=config.in_flight_depth + 1,
+            pin_memory=torch.device(self.device).type in ("cuda", "npu"),
         )
         self.dspark_context_producer = select_dspark_context_producer(
             spec_algo=config.spec_algo,
@@ -965,11 +998,20 @@ class ModelExecutor:
         # own: page zeroing runs here, and the cache ops take it by name for
         # their fences and start events. `execution_stream` carries the model
         # launches and the runtime-state writes. Dependencies between them are
-        # placed by the consumer: each forward waits on the default stream in
-        # its prologue; zeroing and write-back wait on the execution stream
-        # themselves.
+        # placed by the consumer: each forward orders itself after the default
+        # stream in its prologue (stream_order.wait_for_pending_work); zeroing
+        # and write-back wait on the execution stream themselves.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
+        # The packed block-table upload's copy (BlockTableUploadStage): it
+        # starts as the forward is prepared instead of behind the step in
+        # flight on the execution stream, which waits for it only before the
+        # expansion. Host devices copy in place, on no stream.
+        self.block_table_upload_stream = (
+            self.device_module.Stream()
+            if torch.device(self.device).type in ("cuda", "npu")
+            else None
+        )
         # Throttles the mm_timing line inside execute_forward_op; the
         # per-round batch lines have their own counter on the control plane.
         self.log_step = 0
@@ -2954,9 +2996,12 @@ class ModelExecutor:
         with nvtx_range("pre_fill_setup", color="orange"):
             # Behind the default-stream work the plan enqueued ahead of this
             # forward: the page zeroing, the retraction write-back's fence,
-            # the multimodal features. The runtime-state reads below need no
-            # cross-stream wait -- their writers ran on execution_stream too.
-            self.execution_stream.wait_stream(self.default_stream)
+            # the multimodal features. A steady decode step queues none, and
+            # once that work has completed the wait orders nothing, so it is
+            # placed only while some may still run. The runtime-state reads
+            # below need no cross-stream wait -- their writers ran on
+            # execution_stream too.
+            wait_for_pending_work(self.execution_stream, self.default_stream)
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
             # Outside the graph: in-graph sites only OR into the flag buffer.
@@ -2970,6 +3015,11 @@ class ModelExecutor:
                 self.attn_backend.reset_request_workspace(
                     rebound_slots, stream=self.execution_stream
                 )
+            # This forward's host staging, held until it commits
+            # (note_committed); the uploads below and the output copies at
+            # the end stage through it. The lease rides on the result.
+            staging_lease = self.staging_ring.acquire()
+            staging = staging_lease.staging
             cache_metadata = None
             block_tables = {}
             block_tables_cpu = {}
@@ -2985,6 +3035,10 @@ class ModelExecutor:
                     validate_page_ids=self._validate_page_ids,
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
+                    upload_staging=BlockTableUploadStage(
+                        host=staging.block_table_upload,
+                        stream=self.block_table_upload_stream,
+                    ),
                 )
                 block_tables = dict(cache_metadata.tables(active_forward_op=forward_op))
                 if num_extends > 0:
@@ -2996,6 +3050,7 @@ class ModelExecutor:
                 forward_op=forward_op,
                 runtime_states=self.runtime_states,
                 total_tokens=total_tokens,
+                staging=staging,
             )
             fresh_execution_slots = self.input_buffers.fresh_execution_slots()
             if fresh_execution_slots.numel():
@@ -3320,14 +3375,25 @@ class ModelExecutor:
                 with maybe_inference_mode():
                     output_tokens.clamp_(0, vocab_size - 1)
 
+                # The request ends are complete here: the stop conditions and
+                # the decode commit wrote them before the output copies.
                 packed = self.sampling_backend.get_packed_output_d2h(
-                    output_tokens, output_lengths
+                    output_tokens,
+                    output_lengths,
+                    self.request_ends[:bs],
+                    staging.output_pack,
                 )
                 if packed is not None:
-                    output_tokens, output_lengths = packed
+                    output_tokens, output_lengths, output_request_ends = packed
                 else:
                     output_tokens = output_tokens.to("cpu", non_blocking=True)
                     output_lengths = output_lengths.to("cpu", non_blocking=True)
+                    # Every row as the stop conditions and the commit left it,
+                    # into the same staging block as the outputs.
+                    output_request_ends = staging.request_ends[:bs]
+                    output_request_ends.copy_(
+                        self.request_ends[:bs], non_blocking=True
+                    )
 
                 if output_logprobs is not None:
                     output_logprobs = output_logprobs.to("cpu", non_blocking=True)
@@ -3341,10 +3407,6 @@ class ModelExecutor:
                     forward_logprobs = ForwardLogprobs()
 
                 output_nan_flags = self.nan_guard.flags_cpu
-                # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
-                )
 
                 copy_event = self.device_module.Event()
                 copy_event.record()
@@ -3399,7 +3461,18 @@ class ModelExecutor:
             full_vocab_topk=forward_logprobs.full_vocab_topk,
             full_vocab_logprobs=forward_logprobs.full_vocab_logprobs,
             output_token_cumulative_probs=output_cumulative_probs,
+            staging_lease=staging_lease,
         )
+
+    def note_committed(self, result: ModelExecutionResult) -> None:
+        """Return a committed forward's staging block to the ring.
+
+        The forward thread runs this behind the commit's ``complete``, which
+        waited on the forward's copy event (behind every copy that reads or
+        writes the block) and copied its outputs out, so the next forward
+        may rewrite the block.
+        """
+        self.staging_ring.release(result.staging_lease)
 
     def _input_logprob_rows(
         self,

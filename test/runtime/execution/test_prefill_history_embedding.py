@@ -189,6 +189,7 @@ def _config():
         enforce_eager=False,
         prefix_granularity=16,
         max_num_seqs=2,
+        in_flight_depth=1,
         chunked_prefill_size=32,
         vocab_size=32,
         input_vocab_size=32,

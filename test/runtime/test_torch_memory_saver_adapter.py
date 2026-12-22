@@ -541,6 +541,7 @@ def _check_managed_metadata_on_cuda():
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            upload_staging=None,
         )
         packed = dict(metadata.tables(active_forward_op=forward_op))
         with saver.named_region("executor_inputs"):
@@ -1403,6 +1404,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            upload_staging=None,
         )
         table = metadata.tables(active_forward_op=op)["full"]
         tensor = tensors[-1]

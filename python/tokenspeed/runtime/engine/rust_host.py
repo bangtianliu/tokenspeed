@@ -1048,9 +1048,12 @@ class HostDataPlane:
         )
 
     def note_committed(self, dispatched: _Dispatched) -> None:
-        """A committed forward counts toward a profile's steps. The forward
-        thread runs this, after the commit's ``complete``: the profiler
-        starts and stops on the thread whose launches it traces."""
+        """A committed forward returns its host staging block and counts
+        toward a profile's steps. The forward thread runs this, after the
+        commit's ``complete``: the next forward that takes the block runs
+        behind it, and the profiler starts and stops on the thread whose
+        launches it traces."""
+        self._device.note_committed(dispatched.results)
         self._profiler.note_forward(dispatched.forward_mode)
 
     def poll_cache_events(self) -> list[tuple[str, int]]:

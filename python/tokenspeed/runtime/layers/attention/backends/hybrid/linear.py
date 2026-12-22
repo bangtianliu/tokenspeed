@@ -156,6 +156,29 @@ class HybridLinearAttnBackend(AttentionBackend):
             out, cache_start, num_tokens
         )
 
+    def draft_decode_cache_prep(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        valid_cache_lengths: torch.Tensor,
+        accept_lengths: torch.Tensor,
+        positions: torch.Tensor,
+        draft_seq_lens: torch.Tensor,
+        starts_buf: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        return self.full_attn_backend.draft_decode_cache_prep(
+            req_pool_indices=req_pool_indices,
+            valid_cache_lengths=valid_cache_lengths,
+            accept_lengths=accept_lengths,
+            positions=positions,
+            draft_seq_lens=draft_seq_lens,
+            starts_buf=starts_buf,
+            out_cache_loc=out_cache_loc,
+            num_tokens=num_tokens,
+        )
+
     def publish_draft_step_locations(self, cache_start, num_tokens):
         return self.full_attn_backend.publish_draft_step_locations(
             cache_start, num_tokens

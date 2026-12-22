@@ -329,6 +329,7 @@ def _target_prefill_graph() -> prefill_graph_module.PrefillGraph:
         enforce_eager=False,
         prefix_granularity=128,
         max_num_seqs=MAX_BS,
+        in_flight_depth=1,
         chunked_prefill_size=MAX_TOKENS,
         input_vocab_size=VOCAB,
         vocab_size=VOCAB,

@@ -80,6 +80,7 @@ def test_metadata_scans_page_ids_only_when_asked() -> None:
         num_requests=1,
         validate_page_ids=False,
         host_tables=False,
+        upload_staging=None,
     )
     tables = metadata.tables(active_forward_op=forward_op)
     assert tables["linear_attention_0"].item() == 3
@@ -92,6 +93,7 @@ def test_metadata_scans_page_ids_only_when_asked() -> None:
             num_requests=1,
             validate_page_ids=True,
             host_tables=False,
+            upload_staging=None,
         )
     # The structural checks run either way.
     with pytest.raises(ValueError, match="rows"):
@@ -102,4 +104,5 @@ def test_metadata_scans_page_ids_only_when_asked() -> None:
             num_requests=2,
             validate_page_ids=False,
             host_tables=False,
+            upload_staging=None,
         )

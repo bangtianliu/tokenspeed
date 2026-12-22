@@ -380,6 +380,7 @@ def _executor_config(spec_algo: str) -> ModelExecutorConfig:
         enforce_eager=True,
         prefix_granularity=1,
         max_num_seqs=MAX_BS,
+        in_flight_depth=1,
         chunked_prefill_size=MAX_BS * N,
         input_vocab_size=VOCAB,
         vocab_size=VOCAB,

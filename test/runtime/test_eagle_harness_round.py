@@ -44,6 +44,7 @@ import pytest  # noqa: E402
 import tokenspeed_engine.scheduler as ts  # noqa: E402
 import torch  # noqa: E402
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from tokenspeed_kernel.ops.metadata import PrepTape  # noqa: E402
 from tokenspeed_kernel.ops.sampling.eagle_harness import (  # noqa: E402
     eagle_harness_device_chain_available,
 )
@@ -90,6 +91,10 @@ from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
+from tokenspeed.runtime.execution.staging_ring import (  # noqa: E402
+    StepStaging,
+    StepStagingLayout,
+)
 from tokenspeed.runtime.execution.tree_spec import (  # noqa: E402
     TreeSpec,
     TreeSpecConfig,
@@ -514,6 +519,18 @@ def _decode_batch(bs: int, width: int):
     return decode
 
 
+def _staging(ib: InputBuffers) -> StepStaging:
+    """One forward's host staging, outside a ring: dropped after the call,
+    the caching host allocator fences its pinned block like any fresh one."""
+    return StepStaging(
+        slot=0,
+        layout=StepStagingLayout(
+            max_bs=ib.max_bs, tape_regs=PrepTape.NUM_REGS, output_pack_numel=1
+        ),
+        pin_memory=torch.device(ib.device).type == "cuda",
+    )
+
+
 def _depths(parents: torch.Tensor) -> list[int]:
     """Each node's depth in a verify tree (its parents' row)."""
     depths = []
@@ -589,7 +606,9 @@ def test_a_round_drafts_beside_the_next_forwards_staging(tmp_path, graphs) -> No
         slots = rounds.draft(4, rng, order[::-1])
         rounds.finish_round(4)
         total = len(order) * NODES
-        decode_input_ids = buffers.fill_input_buffers(op, states, total)
+        decode_input_ids = buffers.fill_input_buffers(
+            op, states, total, staging=_staging(buffers)
+        )
         if staging:
             torch.cuda._sleep(_STAGING_CYCLES)
         rounds.drafter.complete_round()

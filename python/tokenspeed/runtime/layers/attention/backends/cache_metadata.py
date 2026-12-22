@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tokenspeed.runtime.engine.scheduler_utils import (
+    BlockTableUploadStage,
     packed_block_tables_from_forward_op,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
@@ -50,8 +51,15 @@ def build_managed_cache_metadata(
     num_requests: int,
     validate_page_ids: bool,
     host_tables: bool,
+    upload_staging: BlockTableUploadStage | None,
 ) -> CacheBatchMetadata:
-    """Build forward tables in the pool that preserves them across weights sleep."""
+    """Build forward tables in the pool that preserves them across weights sleep.
+
+    ``upload_staging`` is the packer's host stage for the one upload and its
+    copy stream (``BlockTableUploadStage``): a forward passes its staging
+    ring block's region and the executor's upload stream; None stages in a
+    fresh pinned tensor copied on the current stream.
+    """
     with memory_saver_adapter.named_region("attention_state"):
         return CacheBatchMetadata.from_forward_op(
             forward_op,
@@ -60,6 +68,7 @@ def build_managed_cache_metadata(
             num_requests=num_requests,
             validate_page_ids=validate_page_ids,
             host_tables=host_tables,
+            upload_staging=upload_staging,
         )
 
 
@@ -92,6 +101,7 @@ class CacheBatchMetadata:
         num_requests: int,
         validate_page_ids: bool,
         host_tables: bool,
+        upload_staging: BlockTableUploadStage | None,
     ) -> CacheBatchMetadata:
         """Check the tables against the contract, pack once, and retain
         operation provenance.
@@ -102,7 +112,9 @@ class CacheBatchMetadata:
         (prefill-graph capture) always ask for it, scheduler-built ones under
         ``TOKENSPEED_VALIDATE_PAGE_IDS``. ``host_tables`` also keeps a host
         copy for ``tables_cpu``: a forward with extends plans from it, a pure
-        decode never reads it.
+        decode never reads it. ``upload_staging`` is the packer's host stage
+        and copy stream for the upload (``BlockTableUploadStage``); None
+        stages in a fresh pinned tensor.
         """
         if forward_op is None:
             raise ValueError("forward_op must not be None")
@@ -140,6 +152,7 @@ class CacheBatchMetadata:
             ),
             # The packer scans every page ID against bounds it is given.
             max_page_ids=max_page_ids if validate_page_ids else None,
+            upload_staging=upload_staging,
         )
         return cls._from_validated_tables(
             group_ids=group_ids,
