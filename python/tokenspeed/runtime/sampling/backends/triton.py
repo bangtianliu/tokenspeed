@@ -404,6 +404,8 @@ class TritonSamplingBackend(SamplingBackend):
             ids,
             values,
             logprob_values,
+            # The whole-row top-k routes order NaN as torch.topk does.
+            nan_policy="largest",
         )
         return ids, values, logprob_values
 

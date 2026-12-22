@@ -81,6 +81,7 @@ def test_shard_topk_keeps_the_best_values_lowest_column_first(
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        nan_policy="largest",
     )
 
     expected = torch.empty_like(out)
@@ -95,6 +96,7 @@ def test_shard_topk_keeps_the_best_values_lowest_column_first(
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        nan_policy="largest",
     )
     assert torch.equal(out, expected)
 
@@ -121,6 +123,7 @@ def test_shard_topk_splits_a_shard_wider_than_one_program(
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        nan_policy="largest",
     )
 
     expected = torch.empty_like(out)
@@ -135,6 +138,7 @@ def test_shard_topk_splits_a_shard_wider_than_one_program(
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        nan_policy="largest",
     )
     assert torch.equal(out, expected)
 
@@ -163,6 +167,7 @@ def test_shard_topk_handles_a_shard_narrower_than_its_block(device: str) -> None
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        nan_policy="largest",
     )
     expected = torch.empty_like(out)
     torch_vocab_shard_topk(
@@ -176,6 +181,7 @@ def test_shard_topk_handles_a_shard_narrower_than_its_block(device: str) -> None
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        nan_policy="largest",
     )
     assert torch.equal(out, expected)
 
@@ -198,11 +204,13 @@ def test_merge_sorts_every_rank_candidates_lowest_slot_first(
     ids_out = torch.empty(rows, k, dtype=torch.int64, device=device)
     values_out = torch.empty(rows, k, device=device)
 
-    vocab_topk_merge(pairs, k, softcap, ids_out, values_out)
+    vocab_topk_merge(pairs, k, softcap, ids_out, values_out, nan_policy="largest")
 
     expected_ids = torch.empty_like(ids_out)
     expected_values = torch.empty_like(values_out)
-    torch_vocab_topk_merge(pairs, k, softcap, expected_ids, expected_values)
+    torch_vocab_topk_merge(
+        pairs, k, softcap, expected_ids, expected_values, nan_policy="largest"
+    )
     assert torch.equal(ids_out, expected_ids)
     if softcap is None:
         assert torch.equal(values_out, expected_values)
@@ -232,8 +240,16 @@ def test_row_counts_and_shard_offsets_never_recompile(device: str) -> None:
             vocab_mask=None,
             values_out=None,
             halo_out=None,
+            nan_policy="largest",
         )
-        vocab_topk_merge(pairs[:, :rows], k, 20.0, ids_out[:rows], values_out[:rows])
+        vocab_topk_merge(
+            pairs[:, :rows],
+            k,
+            20.0,
+            ids_out[:rows],
+            values_out[:rows],
+            nan_policy="largest",
+        )
     with assert_no_triton_compile(_vocab_shard_topk_kernel, _vocab_topk_merge_kernel):
         for rows, start in ((1, 7 * _SHARD), (14, _SHARD), (24, 0)):
             vocab_shard_topk(
@@ -247,7 +263,82 @@ def test_row_counts_and_shard_offsets_never_recompile(device: str) -> None:
                 vocab_mask=None,
                 values_out=None,
                 halo_out=None,
+                nan_policy="largest",
             )
             vocab_topk_merge(
-                pairs[:, :rows], k, 30.0, ids_out[:rows], values_out[:rows]
+                pairs[:, :rows],
+                k,
+                30.0,
+                ids_out[:rows],
+                values_out[:rows],
+                nan_policy="largest",
             )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("ranks", [4, 8])
+def test_ignore_nan_top1_is_the_whole_row_argmax(ranks, dtype, device: str) -> None:
+    """With ``nan_policy="ignore"`` the merged top-1 of every rank's shard is
+    the whole row's ``argmax``: NaN never beats a number (``-inf``
+    included), the lowest id wins among equal maxima, and an all-NaN row
+    yields -1. ``"largest"`` keeps NaN first, as ``torch.topk``."""
+    from tokenspeed_kernel.ops.sampling import argmax
+
+    rows = 8
+    shard = _SHARD
+    logits = _logits(rows, 13, device, 2, ranks * shard, dtype)
+    # Row 0: scattered NaN. Row 1: rank 0's whole shard NaN. Row 2: all NaN.
+    # Row 3: all -inf but one NaN. Row 4: the maximum repeated across ranks.
+    logits[0, [5, shard + 7, (ranks - 1) * shard]] = float("nan")
+    logits[1, :shard] = float("nan")
+    logits[2] = float("nan")
+    logits[3] = float("-inf")
+    logits[3, shard + 3] = float("nan")
+    logits[4, [(ranks - 1) * shard + 2, shard + 9, 2 * shard]] = 100.0
+    expected = argmax(logits)
+    assert expected[2].item() == -1 and expected[4].item() == shard + 9
+    for policy in ("ignore", "largest"):
+        pairs = torch.empty(ranks, rows, 2, dtype=torch.float32, device=device)
+        for rank in range(ranks):
+            vocab_shard_topk(
+                logits[:, rank * shard : (rank + 1) * shard],
+                1,
+                None,
+                rank * shard,
+                pairs[rank],
+                softcap=None,
+                softcap_form=None,
+                vocab_mask=None,
+                values_out=None,
+                halo_out=None,
+                nan_policy=policy,
+            )
+        ids = torch.empty(rows, 1, dtype=torch.int64, device=device)
+        values = torch.empty(rows, 1, dtype=torch.float32, device=device)
+        vocab_topk_merge(pairs, 1, None, ids, values, nan_policy=policy)
+        ref_ids = torch.empty_like(ids)
+        ref_values = torch.empty_like(values)
+        ref_pairs = torch.empty_like(pairs)
+        for rank in range(ranks):
+            torch_vocab_shard_topk(
+                logits[:, rank * shard : (rank + 1) * shard],
+                1,
+                None,
+                rank * shard,
+                ref_pairs[rank],
+                softcap=None,
+                softcap_form=None,
+                vocab_mask=None,
+                values_out=None,
+                halo_out=None,
+                nan_policy=policy,
+            )
+        torch_vocab_topk_merge(ref_pairs, 1, None, ref_ids, ref_values, policy)
+        assert torch.equal(ids, ref_ids), policy
+        same = (values == ref_values) | (values.isnan() & ref_values.isnan())
+        assert bool(same.all()), policy
+        if policy == "ignore":
+            assert torch.equal(ids[:, 0], expected)
+        else:
+            # NaN first: rows 0-3 keep a NaN at its lowest id.
+            assert ids[:4, 0].tolist() == [5, 0, 0, shard + 3]

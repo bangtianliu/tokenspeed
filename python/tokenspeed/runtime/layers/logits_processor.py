@@ -442,6 +442,28 @@ class LogitsProcessor(nn.Module):
         """
         self.do_argmax = False
 
+    def reduces_argmax_across_shards(self, lm_head: VocabParallelEmbedding) -> bool:
+        """Whether a fused argmax (:meth:`fuse_argmax`) reduces each row's
+        argmax across the vocabulary shards rather than gathering whole rows.
+
+        It gathers under a final softcap (the argmax reads the softcapped
+        rows), where the vocabulary is padded past the shards (a pad column
+        could win), and where the group is not eligible for the reduce.
+
+        Where it does not, the fused argmax is ``sampling_argmax`` over the
+        rows the sampler would read, so leaving it off changes no token.
+
+        Args:
+            lm_head: The head the processor projects through.
+        """
+        return (
+            isinstance(lm_head, VocabParallelEmbedding)
+            and self._dist_argmax_eligible()
+            and not self.final_logit_softcapping
+            and lm_head.num_embeddings_per_partition * self.tp_size
+            == self.config.vocab_size
+        )
+
     def fuse_argmax(self) -> None:
         """Emit ``next_token_ids`` from every forward, as draft models do.
 

@@ -2338,3 +2338,47 @@ def test_packed_key_argmax_reduces_through_a_prepared_word_max(monkeypatch, redu
 
     ids = VocabParallelArgmax((0, 1), 8)(torch.zeros((2, 4)))
     assert ids.tolist() == ([107, 103] if reduced else [207, 203])
+
+
+@pytest.mark.parametrize(
+    "vocab,softcap,parallel_head,reduces",
+    [
+        (8, None, True, True),
+        # The fused argmax reads softcapped whole rows.
+        (8, 20.0, True, False),
+        # A pad column could win a sharded argmax.
+        (7, None, True, False),
+        # A replicated head has no shards to reduce over.
+        (8, None, False, False),
+    ],
+    ids=["plain", "softcap", "padded", "replicated"],
+)
+def test_fused_argmax_reduces_across_shards_only_where_it_gathers_nothing(
+    vocab, softcap, parallel_head, reduces
+):
+    """Whether the fused argmax reduces across vocabulary shards, or gathers
+    whole rows; the executor keeps a shard-selecting sampler's rows sharded
+    where it would gather (a greedy target without a grammar included)."""
+    from transformers import PretrainedConfig
+
+    processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=vocab, final_logit_softcapping=softcap),
+        tp_rank=0,
+        tp_size=2,
+        tp_group=(0, 1),
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    if parallel_head:
+        head = ParallelLMHead(
+            8,
+            2,
+            params_dtype=torch.bfloat16,
+            padding_size=1,
+            tp_rank=0,
+            tp_size=2,
+            tp_group=(0, 1),
+        )
+    else:
+        head = torch.nn.Linear(2, 8, bias=False)
+    assert processor.reduces_argmax_across_shards(head) is reduces

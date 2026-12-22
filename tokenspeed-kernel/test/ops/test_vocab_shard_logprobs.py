@@ -83,12 +83,15 @@ class _Shards:
                 vocab_mask=mask,
                 values_out=self.values[r],
                 halo_out=out[:, 2 * K :],
+                nan_policy="largest",
             )
             staged.append(out)
         gathered = torch.stack(staged)
         self.ids = torch.empty(rows, K, dtype=torch.int32, device=raw.device)
         self.top = torch.empty(rows, K, device=raw.device)
-        vocab_topk_merge(gathered[:, :, : 2 * K], K, None, self.ids, self.top)
+        vocab_topk_merge(
+            gathered[:, :, : 2 * K], K, None, self.ids, self.top, nan_policy="largest"
+        )
         for r in range(ranks - 1):
             nxt = (r + 1) * columns
             reach = min(nxt + self.halo, vocab)

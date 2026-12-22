@@ -846,16 +846,25 @@ class ModelExecutor:
             )
         else:
             self.drafter = None
+        logits_processor = self.model_runner.model.logits_processor
+        shard_top_k = self.sampling_backend.vocab_shard_top_k()
         if (
             self._pp_is_last_stage
             and self.full_vocab_topk is None
             and self.sampling_backend.reads_only_argmax()
             and config.grammar_backend == "none"
+            # A sampler taking shards selects there unless the fused argmax
+            # reduces across them; otherwise the fused one gathers whole rows.
+            and (
+                shard_top_k is None
+                or logits_processor.reduces_argmax_across_shards(
+                    self.model_runner.model.lm_head
+                )
+            )
         ):
             # The sampler reads only each row's argmax, so the target head can
             # reduce it across vocabulary shards instead of gathering logits.
-            self.model_runner.model.logits_processor.fuse_argmax()
-        shard_top_k = self.sampling_backend.vocab_shard_top_k()
+            logits_processor.fuse_argmax()
         self._samples_from_vocab_shard: bool = (
             self._pp_is_last_stage
             and self.full_vocab_topk is None

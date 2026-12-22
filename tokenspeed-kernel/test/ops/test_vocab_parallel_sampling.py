@@ -76,10 +76,11 @@ def _shard_candidates(
             vocab_mask=vocab_mask,
             values_out=None,
             halo_out=None,
+            nan_policy="largest",
         )
     ids = torch.empty(rows, k, dtype=torch.int32, device=logits.device)
     values = torch.empty(rows, k, device=logits.device)
-    vocab_topk_merge(pairs, k, None, ids, values)
+    vocab_topk_merge(pairs, k, None, ids, values, nan_policy="largest")
     return ids, values
 
 

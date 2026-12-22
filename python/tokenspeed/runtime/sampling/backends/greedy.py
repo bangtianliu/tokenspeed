@@ -33,10 +33,12 @@ from tokenspeed_kernel.ops.sampling.triton import (
 )
 from tokenspeed_kernel.registry import error_fn
 
+from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SamplingBackendConfig,
 )
+from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
 )
@@ -47,9 +49,8 @@ from tokenspeed.runtime.sampling.utils import (
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
-    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
-    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
-    from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+    from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
 
 
 def _verify_chain_greedy_torch(
@@ -250,6 +251,133 @@ class GreedySamplingBackend(SamplingBackend):
         self._sample_token_buf = torch.empty(
             (config.max_bs,), dtype=torch.int32, device=config.device
         )
+        self._init_vocab_shard_buffers(config)
+
+    def _init_vocab_shard_buffers(self, config: SamplingBackendConfig) -> None:
+        """Scratch of the argmax over vocabulary shards.
+
+        Under TP, sample and verify read only each row's argmax, so they take
+        it per vocabulary shard and gather one (value, id) pair per rank
+        (``SampledVocabShard.top_k`` at k=1) instead of the whole rows.
+        Output logprobs and cumulative probabilities read whole rows, and NaN
+        detection checks them, so the shard argmax is off with any of them.
+        """
+        tp_size = 1 if config.tp_group is None else len(config.tp_group)
+        self._vocab_shard_top_k: int | None = None
+        self._vocab_shard_staged: torch.Tensor | None = None
+        self._vocab_shard_landing: torch.Tensor | None = None
+        self._vocab_shard_values: torch.Tensor | None = None
+        # int64, the dtype ``sampling_argmax`` hands verify.
+        self._vocab_shard_predict: torch.Tensor | None = None
+        # Logprobs and cumulative probabilities read the whole distribution, and
+        # NaN detection scans whole rows, so those keep the gathered rows.
+        if (
+            tp_size <= 1
+            or config.enable_output_logprobs
+            or config.enable_output_cumulative_probs
+            or config.enable_nan_detection
+        ):
+            return
+        rows = max(config.max_bs * config.max_draft_tokens_per_req, config.max_bs, 1)
+        self._vocab_shard_top_k = 1
+        self._vocab_shard_staged = torch.empty(
+            (rows * 2,), dtype=torch.float32, device=config.device
+        )
+        self._vocab_shard_landing = torch.empty(
+            (tp_size * rows * 2,), dtype=torch.float32, device=config.device
+        )
+        self._vocab_shard_values = torch.empty(
+            (rows,), dtype=torch.float32, device=config.device
+        )
+        self._vocab_shard_predict = torch.empty(
+            (rows,), dtype=torch.int64, device=config.device
+        )
+
+    def vocab_shard_top_k(self) -> int | None:
+        return self._vocab_shard_top_k
+
+    def _vocab_shard_argmax(
+        self,
+        shard: SampledVocabShard,
+        vocab_mask: torch.Tensor | None,
+        ids_out: torch.Tensor,
+    ) -> None:
+        """Each row's argmax over the whole vocabulary into ``ids_out``
+        (``[rows]``, int32 or int64), from this rank's vocabulary shard.
+
+        ``vocab_shard_topk`` keeps the lowest column among equal values and
+        ``vocab_topk_merge`` the lowest rank, whose shard starts lowest, so
+        the id is the lowest among the row's maxima, as ``sampling_argmax``
+        picks from the gathered row. NaN is ignored as there too.
+        """
+        assert self._vocab_shard_staged is not None
+        assert self._vocab_shard_landing is not None
+        assert self._vocab_shard_values is not None
+        rows = shard.logits.shape[0]
+        shard.top_k(
+            1,
+            None if vocab_mask is None else vocab_mask[:rows],
+            self._vocab_shard_staged[: rows * 2].view(rows, 2),
+            self._vocab_shard_landing[: shard.tp_size * rows * 2].view(
+                shard.tp_size * rows, 2
+            ),
+            ids_out.view(rows, 1),
+            self._vocab_shard_values[:rows].view(rows, 1),
+            None,
+            # As sampling_argmax: NaN never beats a number; an all-NaN row is -1.
+            nan_policy="ignore",
+        )
+
+    def warmup_vocab_shard_sampling(
+        self,
+        shard: SampledVocabShard,
+        candidates: torch.Tensor,
+        *,
+        draft_q: DraftTreeQ | None,
+        with_vocab_mask: bool,
+        draft_probs: torch.Tensor | None,
+    ) -> None:
+        """Compile ``sample`` and ``verify`` from vocabulary shards before
+        serving, with and without a vocabulary mask when the server applies
+        one. Greedy verification reads neither draft input."""
+        del draft_q, draft_probs
+        device = shard.logits.device
+        num_tokens_per_req = candidates.shape[1]
+        masks: list[torch.Tensor | None] = [None]
+        if with_vocab_mask:
+            # Every token allowed, in the int32 bitmask layout of the grammar.
+            words = (self.config.vocab_size + 31) // 32
+            masks.append(
+                torch.full(
+                    (num_tokens_per_req, words), -1, dtype=torch.int32, device=device
+                )
+            )
+        valid_cache_lengths = torch.zeros(
+            (self.config.max_req_pool_size + 1,), dtype=torch.int32, device=device
+        )
+
+        def info(mask: torch.Tensor | None, rows: int) -> SamplingBatchInfo:
+            return SamplingBatchInfo(
+                req_pool_indices=torch.zeros((1,), dtype=torch.int64, device=device),
+                valid_cache_lengths=valid_cache_lengths,
+                vocab_mask=None if mask is None else mask[:rows],
+                vocab_size=self.config.vocab_size,
+                device=device,
+            )
+
+        for mask in masks:
+            self.sample(
+                LogitsProcessorOutput(
+                    next_token_logits=None, vocab_shard=shard.rows(slice(0, 1))
+                ),
+                info(mask, 1),
+            )
+            self.verify(
+                LogitsProcessorOutput(next_token_logits=None, vocab_shard=shard),
+                info(mask, num_tokens_per_req),
+                candidates,
+                tree=None,
+            )
 
     def reads_only_argmax(self) -> bool:
         # Logprobs read the full distribution.
@@ -261,6 +389,14 @@ class GreedySamplingBackend(SamplingBackend):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        shard = logits_output.vocab_shard
+        if shard is not None:
+            # Rows stayed vocab-sharded: the shard selection applies the mask.
+            bs = shard.logits.shape[0]
+            tokens = self._sample_token_buf[:bs]
+            self._vocab_shard_argmax(shard, sampling_info.vocab_mask, tokens)
+            self.maybe_broadcast(tokens)
+            return tokens, self._ones_buf[:bs]
         logits = logits_output.next_token_logits
         # Grammar bitmask apply — captured inside the CUDA graph. Buffer is
         # pre-bound by bind_grammar_mask_buf; non-grammar rows stay all-ones
@@ -314,19 +450,27 @@ class GreedySamplingBackend(SamplingBackend):
         accept_length = self._accept_length_buf[:bs]
 
         logits = logits_output.next_token_logits
-
-        # Per-draft-position grammar bitmask. Full-width masks are request-major;
-        # the executor has already gathered packed masks into target-logit order.
-        if sampling_info.vocab_mask is not None:
-            sampling_info.apply_vocab_mask(
-                logits=logits,
-                vocab_mask=sampling_info.vocab_mask,
+        shard = logits_output.vocab_shard
+        if shard is not None:
+            # Rows stayed vocab-sharded: the shard selection applies the
+            # per-draft-position mask (already in target-logit order).
+            assert self._vocab_shard_predict is not None
+            target_predict = self._vocab_shard_predict[: shard.logits.shape[0]]
+            self._vocab_shard_argmax(shard, sampling_info.vocab_mask, target_predict)
+        else:
+            # Per-draft-position grammar bitmask. Full-width masks are
+            # request-major; the executor has already gathered packed masks
+            # into target-logit order.
+            if sampling_info.vocab_mask is not None:
+                sampling_info.apply_vocab_mask(
+                    logits=logits,
+                    vocab_mask=sampling_info.vocab_mask,
+                )
+            target_predict = (
+                logits_output.next_token_ids
+                if logits_output.next_token_ids is not None
+                else sampling_argmax(logits)
             )
-        target_predict = (
-            logits_output.next_token_ids
-            if logits_output.next_token_ids is not None
-            else sampling_argmax(logits)
-        )
         if query_start_loc is None:
             target_predict = target_predict.reshape(bs, num_tokens_per_req)
 

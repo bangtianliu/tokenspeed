@@ -310,6 +310,7 @@ class VocabParallelTopK:
                 vocab_mask=None,
                 values_out=None,
                 halo_out=None,
+                nan_policy="largest",
             )
         else:
             if self.logit_scale is not None:
@@ -326,5 +327,7 @@ class VocabParallelTopK:
         # Sorted, so the surviving candidate order does not depend on which
         # rank happened to contribute a value; the softcap is monotone, so it
         # never changes which candidates survive.
-        vocab_topk_merge(pairs, top_k, self.softcapping, candidate_ids, values)
+        vocab_topk_merge(
+            pairs, top_k, self.softcapping, candidate_ids, values, nan_policy="largest"
+        )
         return candidate_ids, values

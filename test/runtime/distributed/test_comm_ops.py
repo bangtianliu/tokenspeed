@@ -315,6 +315,47 @@ class TestAutoBackendTopology:
             backend.acquire_all_reduce_outputs(((1,),), like, group) == "iris"
         ) is acquires
 
+    @pytest.mark.parametrize(
+        "cdna5, maps_world, group, expected",
+        [
+            (True, True, tuple(range(8)), True),
+            (True, False, tuple(range(8)), False),
+            (True, None, tuple(range(8)), False),
+            (False, True, tuple(range(8)), False),
+            (True, None, (0, 1, 2, 3), True),
+            (False, None, (0, 1, 2, 3), True),
+        ],
+        ids=[
+            "gfx1250-mapped-world-across-nodes",
+            "gfx1250-unmapped-world-across-nodes",
+            "gfx1250-undecided-across-nodes",
+            "gfx950-across-nodes",
+            "gfx1250-node-local",
+            "gfx950-node-local",
+        ],
+    )
+    def test_first_rank_broadcast_uses_iris_only_where_the_heap_maps_the_group(
+        self, backend, monkeypatch, cdna5, maps_world, group, expected
+    ):
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+
+        monkeypatch.setattr(
+            auto,
+            "current_platform",
+            lambda: SimpleNamespace(is_amd=True, is_cdna4=not cdna5, is_cdna5=cdna5),
+        )
+        monkeypatch.setattr(backend, "_iris_maps_world", lambda: maps_world)
+        backend._iris.broadcast_from_first_rank.return_value = True
+        tensor = torch.empty(4, dtype=torch.int32)
+
+        assert backend.broadcast_from_first_rank(tensor, group) is expected
+        if expected:
+            backend._iris.broadcast_from_first_rank.assert_called_once_with(
+                tensor, group
+            )
+        else:
+            backend._iris.broadcast_from_first_rank.assert_not_called()
+
     def test_routing_off_amd_leaves_the_iris_module_unloaded(
         self, backend, monkeypatch
     ):

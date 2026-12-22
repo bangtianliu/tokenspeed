@@ -377,6 +377,7 @@ def vocab_shard_topk(
     vocab_mask: _torch.Tensor | None,
     values_out: _torch.Tensor | None,
     halo_out: _torch.Tensor | None,
+    nan_policy: str,
 ) -> None:
     """One vocab shard's ``k`` best logits and their global ids, packed for
     the all-gather ``vocab_topk_merge`` reads.
@@ -411,6 +412,9 @@ def vocab_shard_topk(
             logits of the shard's first ``H`` columns (the halo of
             :func:`vocab_shard_logprob_layout`), or None. Given with
             ``values_out``.
+        nan_policy: How NaN orders: ``"largest"`` above every value, as
+            ``torch.topk`` orders it; ``"ignore"`` below every value, ``-inf``
+            included, as :func:`argmax` ignores it.
     """
     kernel = select_kernel(
         "sampling",
@@ -428,6 +432,7 @@ def vocab_shard_topk(
         vocab_mask=vocab_mask,
         values_out=values_out,
         halo_out=halo_out,
+        nan_policy=nan_policy,
     )
 
 
@@ -437,6 +442,8 @@ def vocab_topk_merge(
     softcap: float | None,
     ids_out: _torch.Tensor,
     values_out: _torch.Tensor,
+    *,
+    nan_policy: str,
 ) -> None:
     """Every rank's ``vocab_shard_topk`` pairs to each row's sorted ``k`` best.
 
@@ -449,13 +456,15 @@ def vocab_topk_merge(
         ids_out: Contiguous ``[M, k]`` int64 or int32 global ids, descending
             value order, lowest rank-major slot first among equal values.
         values_out: Contiguous ``[M, k]`` fp32 values, in the same order.
+        nan_policy: As ``vocab_shard_topk`` took it. With ``"ignore"`` a kept
+            NaN's id is -1, as :func:`argmax` returns for an all-NaN row.
     """
     kernel = select_kernel(
         "sampling",
         "vocab_topk_merge",
         format_signature(pairs=dense_tensor_format(pairs.dtype)),
     )
-    kernel(pairs, k, softcap, ids_out, values_out)
+    kernel(pairs, k, softcap, ids_out, values_out, nan_policy=nan_policy)
 
 
 # Columns of a shard each draft-stats block reduces, and the fp32 partials it writes.

@@ -558,6 +558,14 @@ block sums in block order. A block sum is the whole-row kernel's own
 reduction over rows of the same stride, so the logprob is the whole-row one
 bit for bit (`tokenspeed-kernel/test/ops/test_vocab_shard_logprobs.py`).
 
+The greedy sampler takes the same shards with one candidate per rank: each
+rank keeps its shard's argmax and the merge keeps the best of the gathered
+pairs. Both selections order equal values lowest id first and, with
+`nan_policy="ignore"`, NaN below every number (an all-NaN row yields -1), so
+the token is the whole-row `argmax`'s, mask, softcap and NaN rows included
+(`test/runtime/sampling/test_greedy_vocab_shard.py`). The top-k routes pass
+`nan_policy="largest"`, the `torch.topk` order of their whole-row kernels.
+
 This comparison requires identical logits. With an ordinary unplanned GEMM,
 changing the prompt chunk size can change projection rounding; selecting a
 logprob order alone does not make that GEMM batch invariant. Dispatch tests

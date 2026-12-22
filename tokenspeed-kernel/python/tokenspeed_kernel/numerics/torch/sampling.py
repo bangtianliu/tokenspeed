@@ -493,6 +493,21 @@ def torch_top_k_top_p_support(
     return set(top_ids[keep].int().cpu().tolist())
 
 
+def _descending_order(values: torch.Tensor, nan_policy: str) -> torch.Tensor:
+    """Stable descending order of each row: NaN first (``"largest"``, as
+    ``torch.sort`` orders it) or last (``"ignore"``)."""
+    order = torch.sort(values, dim=-1, descending=True, stable=True).indices
+    if nan_policy == "largest":
+        return order
+    if nan_policy != "ignore":
+        raise ValueError(f"unknown nan_policy {nan_policy!r}")
+    # A stable sort by NaN-ness keeps the numbers' order ahead of the NaNs.
+    nan_last = torch.sort(
+        torch.gather(values, 1, order).isnan().to(torch.int8), dim=-1, stable=True
+    ).indices
+    return torch.gather(order, 1, nan_last)
+
+
 @register_kernel(
     "sampling",
     "vocab_shard_topk",
@@ -515,6 +530,7 @@ def torch_vocab_shard_topk(
     vocab_mask: torch.Tensor | None,
     values_out: torch.Tensor | None,
     halo_out: torch.Tensor | None,
+    nan_policy: str,
 ) -> None:
     """Reference ``vocab_shard_topk``: a stable descending sort, so equal
     values keep the lowest column first. Both softcap forms compute
@@ -534,7 +550,7 @@ def torch_vocab_shard_topk(
     if values_out is not None:
         values_out[:, vocab_start : vocab_start + scaled.shape[1]] = scaled
         halo_out.copy_(scaled[:, : halo_out.shape[1]])
-    order = torch.sort(scaled, dim=-1, descending=True, stable=True).indices[:, :k]
+    order = _descending_order(scaled, nan_policy)[:, :k]
     out[:, :k] = torch.gather(scaled, 1, order)
     out[:, k:] = (order + vocab_start).float()
 
@@ -553,15 +569,19 @@ def torch_vocab_topk_merge(
     softcap: float | None,
     ids_out: torch.Tensor,
     values_out: torch.Tensor,
+    nan_policy: str,
 ) -> None:
     """Reference ``vocab_topk_merge``: a stable descending sort over the
     rank-major candidates, so equal values keep the lowest slot first."""
     ranks, rows, _ = pairs.shape
     values = pairs[:, :, :k].transpose(0, 1).reshape(rows, ranks * k)
     ids = pairs[:, :, k:].transpose(0, 1).reshape(rows, ranks * k)
-    order = torch.sort(values, dim=-1, descending=True, stable=True).indices[:, :k]
+    order = _descending_order(values, nan_policy)[:, :k]
     kept = torch.gather(values, 1, order)
+    kept_ids = torch.gather(ids, 1, order)
+    if nan_policy == "ignore":
+        kept_ids = kept_ids.masked_fill(kept.isnan(), -1)
     if softcap is not None:
         kept = softcap * torch.tanh(kept / softcap)
-    ids_out.copy_(torch.gather(ids, 1, order).to(ids_out.dtype))
+    ids_out.copy_(kept_ids.to(ids_out.dtype))
     values_out.copy_(kept)

@@ -208,6 +208,7 @@ class _Group:
                 vocab_mask=None if self.mask is None else self.mask[:rows],
                 values_out=None,
                 halo_out=None,
+                nan_policy="largest",
             )
 
 
@@ -376,6 +377,7 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
                 vocab_mask=None,
                 values_out=None,
                 halo_out=None,
+                nan_policy="largest",
             )
 
     monkeypatch.setattr(shard_module, "all_gather_single", all_gather_single)
