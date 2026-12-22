@@ -1284,15 +1284,25 @@ def attn_stage(
             # two waves a SIMD, one page's dependent chain left it idle).
             # The ring holds this page's V, the next page's K and V, and
             # the page loading after them.
+            # Design 2 (FP8 KV): load next page's V with its K after the
+            # pair-ready barrier, carry it in FP8 registers across QK, and
+            # widen to BF16 only at the next step's PV. BF16 KV keeps the
+            # uncarried schedule to avoid VGPR spills.
+            CARRY_V_FP8: gl.constexpr = kv_dtype.primitive_bitwidth == 8
             tdm.async_wait(2 * (RING - 2))
             gl.barrier()
-            scores3 = cdna5.wmma(
-                q_halves,
+            keys0 = (
                 k_ring.index(0)
                 .reshape([2, HK, HEAD])
                 .permute([0, 2, 1])
                 .load(k_op3)
-                .to(gl.bfloat16),
+                .to(gl.bfloat16)
+            )
+            if CARRY_V_FP8:
+                v_raw3 = v_ring.index(0).reshape([2, HK, HEAD]).load(v_op3)
+            scores3 = cdna5.wmma(
+                q_halves,
+                keys0,
                 gl.zeros([2, QP, HK], gl.float32, qk3),
             )
             physical = _physical_wait(_physical_issue(table, p0 + RING - 1, last))
@@ -1325,22 +1335,29 @@ def attn_stage(
                 # load + v_readfirstlane stall and address-VGPR xcnt stall);
                 # waited for at the end of the step.
                 entry = _physical_issue(table, page + RING, last)
-                # This page's p.v first, then the next page's q.k: the V and K
-                # operands are not live at once.
-                values3 = (
-                    v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(gl.bfloat16)
-                )
+                if CARRY_V_FP8:
+                    values3 = v_raw3.to(gl.bfloat16)
+                else:
+                    values3 = (
+                        v_ring.index(b)
+                        .reshape([2, HK, HEAD])
+                        .load(v_op3)
+                        .to(gl.bfloat16)
+                    )
                 p3 = gl.exp2(scores3 * QK_SCALE)
                 lp3 = lp3 + p3
                 acc3 = cdna5.wmma(
                     gl.convert_layout(p3.to(gl.bfloat16), p_op3), values3, acc3
                 )
+                next_b = (b + 1) % RING
                 keys3 = (
-                    k_ring.index((b + 1) % RING)
+                    k_ring.index(next_b)
                     .reshape([2, HK, HEAD])
                     .permute([0, 2, 1])
                     .load(k_op3)
                 ).to(gl.bfloat16)
+                if CARRY_V_FP8:
+                    v_raw3 = v_ring.index(next_b).reshape([2, HK, HEAD]).load(v_op3)
                 scores3 = cdna5.wmma(
                     q_halves, keys3, gl.zeros([2, QP, HK], gl.float32, qk3)
                 )
@@ -1351,9 +1368,15 @@ def attn_stage(
                 b = (full_p1 - p0) % RING
                 tdm.async_wait(0)
                 gl.barrier()
-                values3 = (
-                    v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(gl.bfloat16)
-                )
+                if CARRY_V_FP8:
+                    values3 = v_raw3.to(gl.bfloat16)
+                else:
+                    values3 = (
+                        v_ring.index(b)
+                        .reshape([2, HK, HEAD])
+                        .load(v_op3)
+                        .to(gl.bfloat16)
+                    )
                 p3 = gl.exp2(scores3 * QK_SCALE)
                 p3 = gl.where(full_p1 * PAGE + key3 < L0, p3, 0.0)
                 values3 = gl.where(full_p1 * PAGE + vkey3 < L0, values3, 0.0)
