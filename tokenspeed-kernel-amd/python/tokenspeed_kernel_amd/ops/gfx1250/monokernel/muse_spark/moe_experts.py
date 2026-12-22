@@ -50,13 +50,17 @@ that picked its expert, under that row's pick.
   ``h1`` (8 words of E2M1 bytes and a pair of scale bytes a block). The
   half-1 task replaces gfx950's separate exr stage: it streams its half
   while half 0 streams the other, so the combine costs one hop either way.
-* ex2, 256 tasks: lane ``l`` of 16 (slots ``l, l + 16, ...``), 256 of the
+* ex2, 256 tasks: lane ``l`` of 16 (slots ``l, l + 16, ...``; lanes in
+  reverse CTA order, so the CTAs of ex1's busiest lanes run ex2's least
+  busy ones), 256 of the
   4096 output columns over the rank's 1024 intermediate values (132 KiB a
   slot): twice ex1's lanes, so a lane runs half as many slots in series,
   each with its poll, barrier and puts. A task polls the slot's
   rows' intermediates into LDS, runs the slot, rounds to BF16 and puts the
   rows' partials to every rank (``rr``: [source rank][pick][column] a
-  row). Each rank then sums the 4 ranks' partials of all 4096 columns
+  row). A slot streams as two steps, a half of the columns each (128
+  whole w2 rows, one contiguous 64 KiB), each over all of K.
+  Each rank then sums the 4 ranks' partials of all 4096 columns
   itself, so the post-expert norm and the combined row need no exchange
   between ranks (:mod:`.moe_tail`): two fabric round trips traded for
   four times ex2's puts.
@@ -81,6 +85,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.quantize import (
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, mailbox, mxgemv, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
+    EXPERTS,
     INTER,
     POOLED,
     PRE_EPS,
@@ -92,24 +97,38 @@ LANES = gl.constexpr(8)  # slot lanes: the tasks of a column block
 BLOCK_N = gl.constexpr(128)
 W13_N = gl.constexpr(2 * INTER)  # interleaved gate / up columns
 NB1 = gl.constexpr(W13_N // BLOCK_N)  # 16
-KSPLIT = gl.constexpr(2)
+KSPLIT = gl.constexpr(2)  # xq's K halves (one task streams both)
 K_HALF = gl.constexpr(POOLED // KSPLIT)
-BK = gl.constexpr(512)
-EX1_STEPS = gl.constexpr(K_HALF // BK)  # 4
-EX2_STEPS = gl.constexpr(INTER // BK)  # 2
-EX1_BUFFERS = gl.constexpr(4)
-EX2_BUFFERS = gl.constexpr(3)
+# ex1's K step: 64 KiB of weights a step, so a slot takes half as many
+# waits and barriers as at ex2's 512.
+EX1_BK = gl.constexpr(1024)
+EX1_STEPS = gl.constexpr(POOLED // EX1_BK)  # 4
+EX1_BUFFERS = gl.constexpr(3)
+# ex1 half 1 combines a slot after this step of the next slot.
+COMBINE_STEP = gl.constexpr(EX1_STEPS // 2)
+EX2_BUFFERS = gl.constexpr(4)
 # ex2 runs twice ex1's lanes on blocks twice as wide: the same 256 tasks,
 # half the slots in series a lane.
 EX2_LANES = gl.constexpr(2 * LANES)
 EX2_N = gl.constexpr(2 * BLOCK_N)
 NB2 = gl.constexpr(POOLED // EX2_N)  # 16
-EX1_TASKS = gl.constexpr(LANES * NB1 * KSPLIT)
+# An ex2 step is half of the task's columns over all of K: 128 whole w2 rows
+# (INTER / 2 = 512 bytes each), one contiguous 64 KiB, and one contiguous
+# 4 KiB preshuffled scale row; ex1's step shape. A slot is its two halves.
+EX2_BN = gl.constexpr(EX2_N // 2)
+EX2_STEPS = gl.constexpr(EX2_N // EX2_BN)  # 2
+# ex1 runs twice the route's lanes on whole K: the 256 tasks, half the
+# slots in series a lane, and no K halves to combine across tasks.
+EX1_LANES = gl.constexpr(2 * LANES)
+EX1_TASKS = gl.constexpr(EX1_LANES * NB1)
 EX2_TASKS = gl.constexpr(EX2_LANES * NB2)
 MAX_ROWS = gl.constexpr(16)
 # The slot table: a word a slot, then [slot][row] row picks.
 SLT_PICKS = gl.constexpr(128)
 SLT_WORDS = gl.constexpr(128 + 128 * 16)
+# A lane's whole slots at most (picks entries 0 ..), then its remainder
+# unit (entry REM_AT).
+REM_AT = gl.constexpr(int(SLT_PICKS) // int(EX1_LANES))  # 8
 # A row's half of xq: 256 words of E2M1 bytes, then 16 of E8M0 scales.
 XQ_HALF_WORDS = gl.constexpr(K_HALF // 8 + K_HALF // 128)
 # A pick's intermediate in h1: 128 pairs of E2M1 words, then a pair a
@@ -138,6 +157,10 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     if not 1 <= rows <= int(MAX_ROWS):
         raise ValueError(f"rows: 1 to {int(MAX_ROWS)}, got {rows}")
     slt, xq, ex1, ex2 = placement(bases, ("slt", "xq", "ex1", "ex2"))
+    # ex2 reads the slot table without polling its flag: task t of ex2 runs
+    # after task t of ex1 on the same CTA, which polled it (ex2_stage).
+    if ex1 != ex2 or int(EX1_TASKS) != int(EX2_TASKS):
+        raise ValueError(f"ex1 and ex2 must share their CTAs: bases {ex1}, {ex2}")
     return (
         Stage("slt", 1, slt, reads=("route",), writes=("slt", "sltf")),
         Stage("xq", int(KSPLIT) * rows, xq, reads=("cg",), writes=("xq", "xqf")),
@@ -190,46 +213,61 @@ def _words(packed):
 
 @gluon.jit
 def slot_table_stage(mb, STAGE: gl.constexpr):
-    """The launch's slots, once, in ``slt`` under flag ``sltf``."""
+    """The launch's slots, once, in ``slt`` under flag ``sltf``.
+
+    A pick owns its expert unless an earlier row picked it (a row's picks
+    are distinct); the owners in pick order are the slots. Three LDS tables
+    over the experts and slots find them in a few passes over the picks (an
+    all-pairs compare of the 128 picks of 16 rows took ~1.5 us): each
+    expert's first row (an atomic min), each expert's slot (the owner's, an
+    atomic max over -1), and each slot's row picks (an atomic max over -1:
+    a row picks an expert at most once)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     NP: gl.constexpr = RP * TOP_K
     nw: gl.constexpr = gl.num_warps()
-    # [pick p, pick q]: a pick p a thread along axis 0, every pick q in each
-    # thread along axis 1.
-    L2: gl.constexpr = gl.BlockedLayout([1, NP], [32, 1], [nw, 1], [1, 0])
     lanes: gl.constexpr = mailbox.lane_layout(nw)
     pk = gl.arange(0, NP, lanes)
-    # Rows past the launch's repeat its last row: they own nothing.
-    ids = mb.poll("route", mb.row_offset(gl.minimum(pk // TOP_K, R - 1)) + pk % TOP_K)
+    # Rows past the launch's repeat its last row: their picks own nothing
+    # (the last row picked the same experts first) and fill no table cell.
+    row = pk // TOP_K
+    ids = mb.poll("route", mb.row_offset(gl.minimum(row, R - 1)) + pk % TOP_K)
     mb.stamp(STAGE, trace.READY)
-    p = gl.arange(0, NP, gl.SliceLayout(1, L2))[:, None]
-    q = gl.arange(0, NP, gl.SliceLayout(0, L2))[None, :]
-    mine = gl.convert_layout(ids, gl.SliceLayout(1, L2))[:, None]
-    all_ids = gl.convert_layout(ids, gl.SliceLayout(0, L2))[None, :]
-    same = all_ids == mine
-    # A pick owns its expert unless an earlier row picked it (a row's picks
-    # are distinct).
-    seen = same & (q // TOP_K < p // TOP_K)
-    owner = gl.convert_layout(1 - gl.max(seen.to(gl.int32), axis=1), lanes)
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    first_row = gl.allocate_shared_memory(gl.int32, [EXPERTS], flat)
+    expert_slot = gl.allocate_shared_memory(gl.int32, [EXPERTS], flat)
+    slot_picks = gl.allocate_shared_memory(gl.int32, [NP * RP], flat)
+    el: gl.constexpr = gl.BlockedLayout([1], [32], [nw], [0])
+    first_row.store(gl.full([EXPERTS], RP, gl.int32, el))
+    expert_slot.store(gl.full([EXPERTS], -1, gl.int32, el))
+    sl: gl.constexpr = gl.BlockedLayout([1], [32], [nw], [0])
+    slot_picks.store(gl.full([NP * RP], -1, gl.int32, sl))
+    gemv.lds_barrier()
+    first_row.atomic_scatter_min(row, ids, 0)
+    gemv.lds_barrier()
+    owner = (first_row.gather(ids, 0) == row).to(gl.int32)
     slot = gl.cumsum(owner, axis=0) - owner
     count = gl.sum(owner, axis=0)
-    # Each pick's row picks: for row r, the pick of r that chose the same
-    # expert (or -1).
-    k = gl.where(same, q % TOP_K, -1)
-    table = gl.max(gl.reshape(k, [NP, RP, TOP_K]), axis=2)
+    expert_slot.atomic_scatter_max(gl.where(owner != 0, slot, -1), ids, 0)
+    gemv.lds_barrier()
+    pick_slot = expert_slot.gather(ids, 0)
+    slot_picks.atomic_scatter_max(
+        gl.where(row < R, pk % TOP_K, -1), pick_slot * RP + row, 0
+    )
+    gemv.lds_barrier()
     mb.stamp(STAGE, trace.COMPUTED)
     mb.store_words("slt", slot, ids | (count << 16), mask=owner != 0)
-    tl: gl.constexpr = table.type.layout
-    t_owner = gl.convert_layout(owner, gl.SliceLayout(1, tl))[:, None]
-    t_slot = gl.convert_layout(slot, gl.SliceLayout(1, tl))[:, None]
+    # Slot s's picks of every row r < RP (-1 past R), slots below count.
+    tl: gl.constexpr = gl.BlockedLayout([1, RP], [32, 1], [nw, 1], [1, 0])
+    table = slot_picks.reshape([NP, RP]).load(tl)
+    ts = gl.arange(0, NP, gl.SliceLayout(1, tl))[:, None]
     tr = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
     mb.store_words(
         "slt",
-        SLT_PICKS + t_slot * MAX_ROWS + tr,
-        gl.where(tr < R, table, -1),
-        mask=(t_owner != 0) & (tr >= 0),
+        SLT_PICKS + ts * MAX_ROWS + tr,
+        table,
+        mask=(ts < count) & (tr >= 0),
     )
     mb.raise_flag("sltf", 0)
     mb.stamp(STAGE, trace.END)
@@ -237,10 +275,16 @@ def slot_table_stage(mb, STAGE: gl.constexpr):
 
 @gluon.jit
 def _poll_slots(mb):
-    """Wait for the slot table and meet at a barrier."""
-    lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
-    mb.poll_flags("sltf", lanes * 0)
-    gemv.lds_barrier()
+    """Wait for the slot table (poll_flags meets at a barrier after it)."""
+    one: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
+    mb.poll_flags("sltf", gl.zeros([32], gl.int32, one))
+
+
+@gluon.constexpr_function
+def _xq_with_lane_table(rows):
+    """Whether ex1 polls the xq flags in the slot words' round trip (past
+    8 rows, where slt and xq land together) rather than after its ring fill."""
+    return rows > 8
 
 
 @gluon.jit
@@ -268,12 +312,19 @@ def _picks_buffer():
     )
 
 
+@gluon.constexpr_function
+def _picks_layout(slots, num_warps):
+    """``[slots, 16]`` row picks: a row's picks of every slot in each
+    thread, so a slot's row picks are a select within the thread."""
+    return gl.BlockedLayout([slots, 1], [1, 32], [1, num_warps], [0, 1])
+
+
 @gluon.jit
-def _lane_table(mb, lane, picks_smem, LANES_: gl.constexpr):
-    """After :func:`_poll_slots`: the experts of lane ``lane``'s slots
-    ``lane + LANES_ j`` (``[16]``, every thread holds all) and the slot
-    count; their row picks go to ``picks_smem``. Entries past the lane's
-    slots are stale, and nothing reads them."""
+def _lane_table_load(mb, lane, LANES_: gl.constexpr):
+    """After :func:`_poll_slots`: issue the loads of lane ``lane``'s slot
+    words, the slot count and the slots' row picks (one round trip; see
+    :func:`_lane_table`). Returns ``(words, count, picks)`` for
+    :func:`_lane_table_store`."""
     nw: gl.constexpr = gl.num_warps()
     SLOTS: gl.constexpr = SLT_PICKS // LANES_  # a lane's slots at most
     j = gl.arange(0, 16, _lane_layout(nw))
@@ -281,13 +332,37 @@ def _lane_table(mb, lane, picks_smem, LANES_: gl.constexpr):
     # Slot 0 always exists and carries the count (a slot past the count
     # holds a stale word).
     count = gl.max(mb.load_words("slt", j * 0), axis=0) >> 16
-    rl: gl.constexpr = mailbox.lane_layout(nw)
-    rr = gl.arange(0, MAX_ROWS, rl)
+    # Every slot's row picks in one load (a load a slot would wait a round
+    # trip each).
+    pl: gl.constexpr = _picks_layout(SLOTS, nw)
+    js = gl.arange(0, SLOTS, gl.SliceLayout(1, pl))[:, None]
+    rr = gl.arange(0, MAX_ROWS, gl.SliceLayout(0, pl))[None, :]
+    picks = mb.load_words("slt", SLT_PICKS + (lane + js * LANES_) * MAX_ROWS + rr)
+    return words, count, picks
+
+
+@gluon.jit
+def _lane_table_store(words, count, picks, picks_smem, LANES_: gl.constexpr):
+    """The second half of :func:`_lane_table`: the row picks of
+    :func:`_lane_table_load` go to ``picks_smem``; returns the experts and
+    the slot count."""
+    nw: gl.constexpr = gl.num_warps()
+    SLOTS: gl.constexpr = SLT_PICKS // LANES_
+    pl: gl.constexpr = _picks_layout(SLOTS, nw)
+    js = gl.arange(0, SLOTS, gl.SliceLayout(1, pl))[:, None]
     for jj in gl.static_range(SLOTS):
-        picks_smem.index(jj).store(
-            mb.load_words("slt", SLT_PICKS + (lane + jj * LANES_) * MAX_ROWS + rr)
-        )
+        picks_smem.index(jj).store(gl.sum(gl.where(js == jj, picks, 0), axis=0))
     return words & 0xFFFF, count
+
+
+@gluon.jit
+def _lane_table(mb, lane, picks_smem, LANES_: gl.constexpr):
+    """After :func:`_poll_slots`: the experts of lane ``lane``'s slots
+    ``lane + LANES_ j`` (``[16]``, every thread holds all) and the slot
+    count; their row picks go to ``picks_smem``. Entries past the lane's
+    slots are stale, and nothing reads them."""
+    words, count, picks = _lane_table_load(mb, lane, LANES_)
+    return _lane_table_store(words, count, picks, picks_smem, LANES_)
 
 
 @gluon.jit
@@ -325,7 +400,17 @@ def _rows_of(x, layout: gl.constexpr):
 
 @gluon.jit
 def _expert_descriptors(
-    w, s, e, N, K, stride_we, stride_wn, stride_se, stride_sn, BN: gl.constexpr
+    w,
+    s,
+    e,
+    N,
+    K,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    BN: gl.constexpr,
+    BK_: gl.constexpr,
 ):
     return mxgemv.weight_descriptors(
         w + e.to(gl.int64) * stride_we,
@@ -335,7 +420,7 @@ def _expert_descriptors(
         stride_wn,
         stride_sn,
         BN,
-        BK,
+        BK_,
     )
 
 
@@ -357,7 +442,10 @@ def xq_stage(mb, task, pre_gain, STAGE: gl.constexpr):
     j = gl.arange(0, 16, gl.SliceLayout(0, pl))[None, :]
     mine = half * (K_HALF // 2) + g * 16 + j
     other = (1 - half) * (K_HALF // 2) + g * 16 + j
-    vl: gl.constexpr = gl.BlockedLayout([1, 16], [16, 2], [nw, 1], [1, 0])
+    # [block, value]: a block's 32 values over 4 threads, 8 each, no thread
+    # holding another's (the poll's layout holds every pair twice), so the
+    # packed bytes land in _words's layout.
+    vl: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [nw, 1], [1, 0])
     gk = gl.arange(0, G, gl.SliceLayout(1, vl))[:, None]
     vk = gl.arange(0, 32, gl.SliceLayout(0, vl))[None, :]
     gain = gl.load(pre_gain + half * K_HALF + gk * 32 + vk)
@@ -368,13 +456,24 @@ def xq_stage(mb, task, pre_gain, STAGE: gl.constexpr):
     hi = (got & -65536).to(gl.float32, bitcast=True)
     lo2 = (got2 << 16).to(gl.float32, bitcast=True)
     hi2 = (got2 & -65536).to(gl.float32, bitcast=True)
-    ss = gl.sum(gl.sum(lo * lo + hi * hi, axis=1), axis=0) + gl.sum(
-        gl.sum(lo2 * lo2 + hi2 * hi2, axis=1), axis=0
+    # Both halves' sums of squares in one reduction (the same order each, so
+    # the same bits as two), then half ``half``'s plus the other's.
+    sq = gl.sum(
+        gl.sum(gl.join(lo * lo + hi * hi, lo2 * lo2 + hi2 * hi2), axis=1), axis=0
     )
+    mine_ss, other_ss = gl.split(sq)
+    ss = mine_ss + other_ss
     inv = gl.rsqrt(ss / POOLED + PRE_EPS)
+    # The half's BF16 pairs, a pair a word (half the bytes of its FP32
+    # values), into the quantize layout: 4 pairs a thread, so the values
+    # join into vl's 8.
+    pv: gl.constexpr = gl.BlockedLayout([1, 4], [8, 4], [nw, 1], [1, 0])
+    gv = gl.convert_layout(got, pv)
+    lo = (gv << 16).to(gl.float32, bitcast=True)
+    hi = (gv & -65536).to(gl.float32, bitcast=True)
     x = gl.convert_layout(gl.reshape(gl.join(lo, hi), [G, 32]), vl)
     x = (x * inv * gain).to(gl.bfloat16).to(gl.float32)
-    l3: gl.constexpr = gl.BlockedLayout([1, 1, 16], [16, 1, 2], [nw, 1, 1], [2, 1, 0])
+    l3: gl.constexpr = gl.BlockedLayout([1, 1, 8], [8, 1, 4], [nw, 1, 1], [2, 1, 0])
     packed, scales = mxfp4_codes_gfx1250(
         gl.convert_layout(gl.reshape(x, [G, 1, 32]), l3)
     )
@@ -385,34 +484,173 @@ def xq_stage(mb, task, pre_gain, STAGE: gl.constexpr):
     at = 2 * base + half * XQ_HALF_WORDS
     mb.stamp(STAGE, trace.COMPUTED)
     mb.store_words("xq", at + wg * 4 + ww, words)
-    sw = _words(gl.reshape(scales, [G // 16, 16]))  # [G / 16, 4]
-    sl: gl.constexpr = sw.type.layout
-    sg = gl.arange(0, G // 16, gl.SliceLayout(1, sl))[:, None]
-    sj = gl.arange(0, 4, gl.SliceLayout(0, sl))[None, :]
-    mb.store_words("xq", at + G * 4 + sg * 4 + sj, sw)
+    # A word of 4 blocks' scale bytes, little-endian: the 4 blocks sit in one
+    # wave, so the word is a sum within the wave.
+    sb = gl.reshape(scales, [G // 4, 4]).to(gl.int32)
+    sbl: gl.constexpr = sb.type.layout
+    sb4 = gl.arange(0, 4, gl.SliceLayout(0, sbl))[None, :]
+    sw = gl.sum(sb << (8 * sb4), axis=1)  # [G / 4]
+    si = gl.arange(0, G // 4, sw.type.layout)
+    mb.store_words("xq", at + G * 4 + si, sw)
     mb.raise_flag("xqf", base + half)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
 def _load_xq(mb, x_smem, xs_smem, half):
-    """Every row's K half ``half`` of xq into the A buffers (zeros past the
-    launch's rows). The caller polled xqf and met at a barrier."""
+    """Every row's K half ``half`` of xq into A buffers ``half * HALF ..``
+    (``HALF`` steps a half; zeros past the launch's rows). The caller polled
+    xqf and met at a barrier."""
+    HALF: gl.constexpr = EX1_STEPS // KSPLIT
     R: gl.constexpr = schedule.rows(mb.plan)
     nw: gl.constexpr = gl.num_warps()
     wl: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [nw, 1], [1, 0])
     r = gl.arange(0, 16, gl.SliceLayout(1, wl))[:, None]
-    c = gl.arange(0, BK // 8, gl.SliceLayout(0, wl))[None, :]
+    c = gl.arange(0, EX1_BK // 8, gl.SliceLayout(0, wl))[None, :]
     sl: gl.constexpr = gl.BlockedLayout([1, 1], [8, 4], [nw, 1], [1, 0])
     rs = gl.arange(0, 16, gl.SliceLayout(1, sl))[:, None]
-    cs = gl.arange(0, BK // 128, gl.SliceLayout(0, sl))[None, :]
+    cs = gl.arange(0, EX1_BK // 128, gl.SliceLayout(0, sl))[None, :]
     at = 2 * mb.row_offset(gl.minimum(r, R - 1)) + half * XQ_HALF_WORDS
     ats = 2 * mb.row_offset(gl.minimum(rs, R - 1)) + half * XQ_HALF_WORDS
-    for t in gl.static_range(EX1_STEPS):
-        w = gl.where(r < R, mb.load_words("xq", at + t * (BK // 8) + c), 0)
-        x_smem.index(t).store(_bytes(w))
-        s = mb.load_words("xq", ats + K_HALF // 8 + t * (BK // 128) + cs)
-        xs_smem.index(t).store(_bytes(gl.where(rs < R, s, 0)))
+    # Every load first, then the stores: one round trip, not one a step.
+    # Rows past the launch's load nothing (zeros).
+    ws = ()
+    ss = ()
+    for t in gl.static_range(HALF):
+        ws += (
+            mb.load_words("xq", at + t * (EX1_BK // 8) + c, mask=(r < R) & (c >= 0)),
+        )
+        ss += (
+            mb.load_words(
+                "xq",
+                ats + K_HALF // 8 + t * (EX1_BK // 128) + cs,
+                mask=(rs < R) & (cs >= 0),
+            ),
+        )
+    for t in gl.static_range(HALF):
+        x_smem.index(half * HALF + t).store(_bytes(ws[t]))
+        xs_smem.index(half * HALF + t).store(_bytes(ss[t]))
+
+
+@gluon.jit
+def _unit_start(whole, units, h):
+    """The lane's first remainder step: K-half-0 lanes stream their unit
+    first and K-half-1 lanes last, so half 0's sums are in ``p1`` long
+    before half 1 polls them. Returns the first unit step and the first
+    whole-slot step."""
+    HALF: gl.constexpr = EX1_STEPS // KSPLIT
+    if h == 0:
+        return 0, units * HALF
+    else:
+        return whole, 0
+
+
+@gluon.jit
+def _ex1_source(a, whole, units, h, experts):
+    """Expert and K offset (values) of the lane's step ``a``: its whole
+    slots' steps (``EX1_STEPS`` a slot over all of K) and its remainder
+    unit's (:func:`_remainder_table`; ``HALF`` steps of K half ``h``),
+    ordered by :func:`_unit_start`."""
+    HALF: gl.constexpr = EX1_STEPS // KSPLIT
+    u0, w0 = _unit_start(whole, units, h)
+    if (a >= u0) & (a < u0 + units * HALF):
+        e = _expert_of(experts, REM_AT)
+        k = h * K_HALF + (a - u0) * EX1_BK
+    else:
+        e = _expert_of(experts, (a - w0) // EX1_STEPS)
+        k = (a - w0) % EX1_STEPS * EX1_BK
+    return e, k
+
+
+@gluon.jit
+def _ex1_issue(
+    w13,
+    s13,
+    experts,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    w_ring,
+    s_ring,
+    n0,
+    a,
+    whole,
+    units,
+    h,
+):
+    """Issue the lane's step ``a`` (:func:`_ex1_source`) into ring buffer
+    ``a % EX1_BUFFERS``."""
+    e, k = _ex1_source(a, whole, units, h, experts)
+    w_desc, s_desc = _expert_descriptors(
+        w13,
+        s13,
+        e,
+        W13_N,
+        POOLED,
+        stride_we,
+        stride_wn,
+        stride_se,
+        stride_sn,
+        BLOCK_N,
+        EX1_BK,
+    )
+    mxgemv.issue_step(w_desc, s_desc, w_ring, s_ring, n0, k, a % EX1_BUFFERS)
+
+
+@gluon.jit
+def _splits_remainder(count):
+    """Whether ex1 deals the last ``r = count % EX1_LANES`` slots as K
+    halves (:func:`_remainder_table`): only for ``r <= EX1_LANES / 2``,
+    where each lane takes at most one half (2 steps) instead of some lanes
+    a whole slot (4 steps). Past that some lane takes two halves, the steps
+    of a whole slot plus a ``p1`` exchange, so the lanes keep whole
+    slots."""
+    return count % EX1_LANES <= EX1_LANES // 2
+
+
+@gluon.jit
+def _remainder_table(mb, lane, count, experts, picks_smem):
+    """The lane's remainder unit (:func:`_splits_remainder`): unit ``lane``
+    of the ``2 r`` is K half ``lane % 2`` of slot ``EX1_LANES F + lane //
+    2`` (``F = count // EX1_LANES``). Puts its expert at ``REM_AT`` of
+    ``experts`` and its row picks at ``picks_smem.index(REM_AT)``; returns
+    the lane's whole slots and units (0 or 1)."""
+    nw: gl.constexpr = gl.num_warps()
+    F = count // EX1_LANES
+    units = (lane < 2 * (count % EX1_LANES)).to(gl.int32)
+    slot = gl.minimum(EX1_LANES * F + lane // 2, SLT_PICKS - 1)
+    j = gl.arange(0, 16, _lane_layout(nw))
+    words = mb.load_words("slt", j * 0 + slot)
+    experts = gl.where(j == REM_AT, words & 0xFFFF, experts)
+    rl: gl.constexpr = gl.SliceLayout(0, _picks_layout(1, nw))
+    rr = gl.arange(0, MAX_ROWS, rl)
+    picks_smem.index(REM_AT).store(
+        mb.load_words("slt", SLT_PICKS + slot * MAX_ROWS + rr)
+    )
+    return experts, F, units
+
+
+@gluon.jit
+def _remainder_end(mb, acc, picks_smem, h, blk, rl: gl.constexpr):
+    """The end of the lane's remainder unit ``u`` (a K half ``h`` of a
+    slot): half 0 puts its sums (``p1``) for the slot's half-1 task, which
+    adds them to its own (half 0 first: the order of a whole slot's two
+    accumulators) and puts the slot's ``h1``. The only cross-task exchange
+    in ex1, and only for the remainder slots."""
+    k, pr, pk = _picked_rows(mb, picks_smem, REM_AT, rl)
+    r, c = mxgemv.result_indices(acc)
+    at = mb.row_offset(pr[:, None]) + (pk[:, None] * NB1 + blk) * BLOCK_N + c[None, :]
+    if h == 0:
+        mb.put(
+            "p1",
+            at,
+            acc.to(gl.int32, bitcast=True),
+            mask=(k[:, None] >= 0) & (c[None, :] >= 0),
+        )
+    else:
+        part = mb.poll("p1", at).to(gl.float32, bitcast=True)
+        _put_h1(mb, part + acc, k, pr, blk)
 
 
 @gluon.jit
@@ -427,8 +665,9 @@ def ex1_stage(
     stride_sn,
     STAGE: gl.constexpr,
 ):
-    """ex1 task ``task``: lane ``task // 32``, column block ``task // 2 %
-    16``, K half ``task % 2``, over the lane's slots in one weight stream.
+    """ex1 task ``task``: lane ``task // 16``, column block ``task % 16``,
+    over the whole K of the lane's slots in one weight stream, then its
+    remainder units (:func:`_remainder_table`).
 
     Args:
         w13, s13: The regular path's gfx1250 w13 bytes and scales (expert
@@ -439,82 +678,134 @@ def ex1_stage(
     R: gl.constexpr = schedule.rows(mb.plan)
     nw: gl.constexpr = gl.num_warps()
     STEPS: gl.constexpr = EX1_STEPS
-    BUFFERS: gl.constexpr = EX1_BUFFERS
-    AHEAD: gl.constexpr = mxgemv.in_flight(BUFFERS, STEPS)
-    lane = task // (NB1 * KSPLIT)
-    blk = task // KSPLIT % NB1
-    half = task % KSPLIT
+    HALF: gl.constexpr = EX1_STEPS // KSPLIT  # a K half's steps
+    AHEAD: gl.constexpr = EX1_BUFFERS - 1
+    lane = task // NB1
+    blk = task % NB1
     n0 = blk * BLOCK_N
-    k0 = half * K_HALF
+    # A remainder unit's K half: even lanes take half 0, odd lanes half 1.
+    h = lane % 2
+    w_ring, s_ring = mxgemv.rings(BLOCK_N, EX1_BK, EX1_BUFFERS)
+    picks_smem = _picks_buffer()
+    # Each row's two K halves: 2 R <= 32 flags, one a lane of wave 0.
+    gl.static_assert(2 * MAX_ROWS <= 32, "xq flags: one a lane of one wave")
+    fl: gl.constexpr = gl.BlockedLayout([1], [32], [nw], [0])
+    f = gl.arange(0, 32, fl)
+    _poll_slots(mb)
+    words, count, picks = _lane_table_load(mb, lane, EX1_LANES)
+    if _xq_with_lane_table(R):
+        # Past 8 rows slt and xq land together, and three serial round
+        # trips under load (slt flag, slot words, xq flags) were ex1's
+        # wait: the xq flags are polled in the slot words' round trip.
+        mb.poll_flags("xqf", mb.row_offset(gl.minimum(f // 2, R - 1)) + f % 2)
+        mb.stamp(STAGE, trace.READY)
+    experts, count = _lane_table_store(words, count, picks, picks_smem, EX1_LANES)
+    if _splits_remainder(count):
+        experts, slots, units = _remainder_table(mb, lane, count, experts, picks_smem)
+    else:
+        slots = _lane_slots(count, lane, EX1_LANES)
+        units = 0
+    whole = slots * STEPS
+    total = whole + units * HALF
+    u0, w0 = _unit_start(whole, units, h)
+    # The slot table usually lands well before xq: fill the ring meanwhile.
+    gemv.lds_barrier()
+    for a in gl.static_range(AHEAD):
+        if a < total:
+            _ex1_issue(
+                w13, s13, experts, stride_we, stride_wn, stride_se, stride_sn,
+                w_ring, s_ring, n0, a, whole, units, h,
+            )  # fmt: skip
+    if not _xq_with_lane_table(R):
+        # At 8 rows the slot table lands well before xq: the ring fills
+        # while ex1 waits for the xq flags.
+        mb.poll_flags("xqf", mb.row_offset(gl.minimum(f // 2, R - 1)) + f % 2)
+        mb.stamp(STAGE, trace.READY)
+    x_smem, xs_smem = mxgemv.row_buffers(EX1_BK, STEPS)
+    for hh in gl.static_range(KSPLIT):
+        _load_xq(mb, x_smem, xs_smem, hh)
+    rl: gl.constexpr = gl.SliceLayout(1, mxgemv.acc_layout(nw, BLOCK_N))
+    # Each K half sums in its own accumulator, and a slot's result is half
+    # 0's plus half 1's: the order and rounding of the remainder units'
+    # cross-task sum (and of the two-task K split this replaced), so every
+    # slot's result is the same bits whichever way it ran.
+    acc = mxgemv.zeros(w_ring)
+    acc0 = mxgemv.zeros(w_ring)
+    for g in range(total):
+        mxgemv.wait_step(gl.minimum(total - 1 - g, AHEAD - 1), AHEAD)
+        if g + AHEAD < total:
+            _ex1_issue(
+                w13, s13, experts, stride_we, stride_wn, stride_se, stride_sn,
+                w_ring, s_ring, n0, g + AHEAD, whole, units, h,
+            )  # fmt: skip
+        in_remainder = (g >= u0) & (g < u0 + units * HALF)
+        if in_remainder:
+            t = g - u0
+            xt = h * HALF + t
+        else:
+            t = (g - w0) % STEPS
+            xt = t
+        acc = mxgemv.mma_step(acc, x_smem, xs_smem, w_ring, s_ring, xt, g % EX1_BUFFERS)
+        if in_remainder:
+            if t == HALF - 1:
+                _remainder_end(mb, acc, picks_smem, h, blk, rl)
+                acc = mxgemv.zeros(w_ring)
+        else:
+            if t == HALF - 1:
+                acc0 = acc
+                acc = mxgemv.zeros(w_ring)
+            if t == STEPS - 1:
+                k, pr, pk = _picked_rows(mb, picks_smem, (g - w0) // STEPS, rl)
+                _put_h1(mb, acc0 + acc, k, pr, blk)
+                acc = mxgemv.zeros(w_ring)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _ex2_issue(
+    w2,
+    s2,
+    experts,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    w_ring,
+    s_ring,
+    n0,
+    a,
+    BUFFERS: gl.constexpr,
+):
+    """Issue the lane's step ``a``, half ``a % EX2_STEPS`` of its slot ``a //
+    EX2_STEPS``'s columns over all of K, into ring buffer ``a % BUFFERS``."""
     w_desc, s_desc = _expert_descriptors(
-        w13,
-        s13,
-        _first_expert(mb, lane),
-        W13_N,
+        w2,
+        s2,
+        _expert_of(experts, a // EX2_STEPS),
         POOLED,
+        INTER,
         stride_we,
         stride_wn,
         stride_se,
         stride_sn,
-        BLOCK_N,
+        EX2_BN,
+        INTER,
     )
-    w_ring, s_ring = mxgemv.rings(BLOCK_N, BK, BUFFERS)
-    mxgemv.prefetch(w_desc, s_desc, w_ring, s_ring, n0, k0, STEPS)
-    picks_smem = _picks_buffer()
-    _poll_slots(mb)
-    experts, count = _lane_table(mb, lane, picks_smem, LANES)
-    lanes = gl.arange(0, 32 * nw, mailbox.lane_layout(nw))
-    mb.poll_flags("xqf", mb.row_offset(gl.minimum(lanes, R - 1)) + half)
-    gemv.lds_barrier()
-    mb.stamp(STAGE, trace.READY)
-    x_smem, xs_smem = mxgemv.row_buffers(BK, STEPS)
-    _load_xq(mb, x_smem, xs_smem, half)
-    total = _lane_slots(count, lane, LANES) * STEPS
-    rl: gl.constexpr = gl.SliceLayout(1, mxgemv.acc_layout(nw, BLOCK_N))
-    acc = mxgemv.zeros(w_ring)
-    for g in range(total):
-        mxgemv.wait_step(gl.minimum(total - 1 - g, AHEAD - 1), AHEAD)
-        ahead = g + AHEAD
-        if ahead < total:
-            w_desc, s_desc = _expert_descriptors(
-                w13,
-                s13,
-                _expert_of(experts, ahead // STEPS),
-                W13_N,
-                POOLED,
-                stride_we,
-                stride_wn,
-                stride_se,
-                stride_sn,
-                BLOCK_N,
-            )
-            mxgemv.issue_step(
-                w_desc,
-                s_desc,
-                w_ring,
-                s_ring,
-                n0,
-                k0 + ahead % STEPS * BK,
-                ahead % BUFFERS,
-            )
-        t = g % STEPS
-        acc = mxgemv.mma_step(acc, x_smem, xs_smem, w_ring, s_ring, t, g % BUFFERS)
-        if t == STEPS - 1:
-            k, pr, pk = _picked_rows(mb, picks_smem, g // STEPS, rl)
-            r, c = mxgemv.result_indices(acc)
-            at = mb.row_offset(pr[:, None]) + (pk[:, None] * NB1 + blk) * BLOCK_N
-            if half == 0:
-                mb.put(
-                    "p1",
-                    at + c[None, :],
-                    acc.to(gl.int32, bitcast=True),
-                    mask=(k[:, None] >= 0) & (c[None, :] >= 0),
-                )
-            else:
-                part = mb.poll("p1", at + c[None, :]).to(gl.float32, bitcast=True)
-                _put_h1(mb, part + acc, k, pr, blk)
-            acc = mxgemv.zeros(w_ring)
-    mb.stamp(STAGE, trace.END)
+    mxgemv.issue_step(
+        w_desc, s_desc, w_ring, s_ring, n0 + a % EX2_STEPS * EX2_BN, 0, a % BUFFERS
+    )
+
+
+@gluon.jit
+def _combine(mb, own, picks_smem, j, blk):
+    """Half 1's end of the lane's slot ``j``: half 0's sums (``p1``) plus
+    its own ``own``, SwiGLU, into ``h1`` (:func:`_put_h1`)."""
+    rl: gl.constexpr = gl.SliceLayout(1, own.type.layout)
+    k, pr, pk = _picked_rows(mb, picks_smem, j, rl)
+    r, c = mxgemv.result_indices(own)
+    at = mb.row_offset(pr[:, None]) + (pk[:, None] * NB1 + blk) * BLOCK_N
+    part = mb.poll("p1", at + c[None, :]).to(gl.float32, bitcast=True)
+    _put_h1(mb, part + own, k, pr, blk)
 
 
 @gluon.jit
@@ -563,34 +854,47 @@ def _scale_bytes(pairs):
 
 
 @gluon.jit
-def _gather_h1(mb, picks_smem, j, x_smem, xs_smem):
-    """Poll every row's intermediate of the lane's slot ``j`` (from ``h1``)
-    into the A buffers, zeros for rows that did not pick its expert."""
+def _h1_at(mb, picks_smem, j):
+    """The ``h1`` pairs of every row's intermediate of the lane's slot
+    ``j``: its 128 E2M1 words (all of K), then its 16 scale pairs; and each
+    row's pick (-1: the row did not pick the slot's expert)."""
     nw: gl.constexpr = gl.num_warps()
-    wl: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [nw, 1], [1, 0])
-    sl: gl.constexpr = gl.BlockedLayout([1, 2], [8, 4], [nw, 1], [1, 0])
+    wl: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
+    sl: gl.constexpr = gl.BlockedLayout([1, 2], [4, 8], [nw, 1], [1, 0])
     k, pr, pk = _picked_rows(mb, picks_smem, j, gl.SliceLayout(1, wl))
-    at = mb.row_offset(pr[:, None]) + pk[:, None] * H1_PAIRS
-    c = gl.arange(0, BK // 8, gl.SliceLayout(0, wl))[None, :]
+    c = gl.arange(0, INTER // 8, gl.SliceLayout(0, wl))[None, :]
     ks = _rows_of(k, sl)
     ats = mb.row_offset(_rows_of(pr, sl)) + _rows_of(pk, sl) * H1_PAIRS
-    cs = gl.arange(0, BK // 64, gl.SliceLayout(0, sl))[None, :]
-    gl.static_assert(EX2_STEPS == 2, "two K steps a slot")
-    w0, w1, s0, s1 = mb.poll_many(
-        ("h1", "h1", "h1", "h1"),
-        (
-            at + c,
-            at + BK // 8 + c,
-            ats + INTER // 8 + cs,
-            ats + INTER // 8 + BK // 64 + cs,
-        ),
+    cs = gl.arange(0, NB1, gl.SliceLayout(0, sl))[None, :]
+    at2 = (
+        mb.row_offset(pr[:, None]) + pk[:, None] * H1_PAIRS + c,
+        ats + INTER // 8 + cs,
     )
-    live = k[:, None] >= 0
-    x_smem.index(0).store(_bytes(gl.where(live, w0, 0)))
-    x_smem.index(1).store(_bytes(gl.where(live, w1, 0)))
+    return at2, k, ks
+
+
+@gluon.jit
+def _load_h1(mb, picks_smem, j):
+    """Issue the loads of the lane's slot ``j``'s ``h1`` pairs early, for
+    :func:`_gather_h1` (``loaded``): its poll then costs no round trip where
+    they already carry the launch's tag."""
+    at2, _, _ = _h1_at(mb, picks_smem, j)
+    return mb.load_pairs(("h1", "h1"), at2)
+
+
+@gluon.jit
+def _gather_h1(mb, picks_smem, j, x_smem, xs_smem, loaded=None):
+    """Poll every row's intermediate of the lane's slot ``j`` (from ``h1``)
+    into the A buffers, zeros for rows that did not pick its expert.
+    ``loaded``: None, or the pairs :func:`_load_h1` issued early."""
+    at2, k, ks = _h1_at(mb, picks_smem, j)
+    if loaded is None:
+        w, s = mb.poll_many(("h1", "h1"), at2)
+    else:
+        w, s = mb.poll_preloaded(("h1", "h1"), at2, loaded)
+    x_smem.index(0).store(_bytes(gl.where(k[:, None] >= 0, w, 0)))
     # A scale pair holds a column block's two scale bytes.
-    xs_smem.index(0).store(_scale_bytes(gl.where(ks >= 0, s0, 0)))
-    xs_smem.index(1).store(_scale_bytes(gl.where(ks >= 0, s1, 0)))
+    xs_smem.index(0).store(_scale_bytes(gl.where(ks >= 0, s, 0)))
 
 
 @gluon.jit
@@ -606,8 +910,13 @@ def ex2_stage(
     RANK: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """ex2 task ``task``: lane ``task // 16`` (of 16), output columns ``256
-    (task % 16) ..``, over the lane's slots in one weight stream. The first
+    """ex2 task ``task``: lane ``15 - task // 16`` (of 16), output columns
+    ``256 (task % 16) ..``, over the lane's slots in one weight stream.
+    Lanes run in reverse CTA order: a CTA runs its ex1 task first, and ex1
+    lane ``l`` (CTAs ``32 l ..``, :func:`ex1_stage`) has the most slots at
+    ``l = 0`` as ex2 lane ``m`` has at ``m = 0``, so the CTAs that run ex1's
+    most slots run ex2's fewest (ex1 lane ``l`` hosts ex2 lanes ``15 - 2 l``
+    and ``14 - 2 l``). The first
     slot's weights issue once the slot table names it: a lane past 8 has
     no slot known from the route alone, and ex2 waits for ex1's
     intermediates well after the table anyway.
@@ -620,80 +929,73 @@ def ex2_stage(
     nw: gl.constexpr = gl.num_warps()
     STEPS: gl.constexpr = EX2_STEPS
     BUFFERS: gl.constexpr = EX2_BUFFERS
-    AHEAD: gl.constexpr = mxgemv.in_flight(BUFFERS, STEPS)
-    lane = task // NB2
+    AHEAD: gl.constexpr = BUFFERS - 1
+    lane = EX2_LANES - 1 - task // NB2
     blk = task % NB2
     n0 = blk * EX2_N
     picks_smem = _picks_buffer()
-    _poll_slots(mb)
+    # ex1's buffers may share this LDS: every wave is done with ex1's (its
+    # last slot's row picks) before any overwrites them. No slot-table poll:
+    # this CTA's ex1 task polled sltf already (ex1 and ex2 share their CTAs,
+    # :func:`stages`), and the table's words load past the caches.
+    gemv.lds_barrier()
     experts, count = _lane_table(mb, lane, picks_smem, EX2_LANES)
     total = _lane_slots(count, lane, EX2_LANES) * STEPS
-    w_ring, s_ring = mxgemv.rings(EX2_N, BK, BUFFERS)
-    if total > 0:
-        w_desc, s_desc = _expert_descriptors(
-            w2,
-            s2,
-            _expert_of(experts, 0),
-            POOLED,
-            INTER,
-            stride_we,
-            stride_wn,
-            stride_se,
-            stride_sn,
-            EX2_N,
-        )
-        mxgemv.prefetch(w_desc, s_desc, w_ring, s_ring, n0, 0, STEPS)
-    x_smem, xs_smem = mxgemv.row_buffers(BK, STEPS)
+    w_ring, s_ring = mxgemv.rings(EX2_BN, INTER, BUFFERS)
+    # Every wave has stored its picks and read ex1's last buffers.
+    gemv.lds_barrier()
+    for a in gl.static_range(AHEAD):
+        if a < total:
+            _ex2_issue(
+                w2, s2, experts, stride_we, stride_wn, stride_se, stride_sn,
+                w_ring, s_ring, n0, a, BUFFERS,
+            )  # fmt: skip
+    # A slot's rows over all of K, shared by its two steps.
+    x_smem, xs_smem = mxgemv.row_buffers(INTER, 1)
     ol: gl.constexpr = gl.BlockedLayout([1, 1, 2], [1, 32, 1], [nw, 1, 1], [2, 1, 0])
-    acc = mxgemv.zeros(w_ring)
+    # The next slot's h1 pairs, loaded during this slot's last step (an
+    # h1 poll at a slot's start was ~1.7-2.5 us of a ~3 us slot, U = 48).
+    loaded = _load_h1(mb, picks_smem, 0)
     for g in range(total):
         t = g % STEPS
+        mxgemv.wait_step(gl.minimum(total - 1 - g, AHEAD - 1), AHEAD)
+        if g + AHEAD < total:
+            _ex2_issue(
+                w2, s2, experts, stride_we, stride_wn, stride_se, stride_sn,
+                w_ring, s_ring, n0, g + AHEAD, BUFFERS,
+            )  # fmt: skip
         if t == 0:
-            # Every wave is done with the previous slot's A buffers.
+            # After the issue, so the ring stays full while the gather polls;
+            # wait_step's barrier: every wave is done with the previous
+            # slot's A buffers.
+            _gather_h1(mb, picks_smem, g // STEPS, x_smem, xs_smem, loaded)
             gemv.lds_barrier()
-            _gather_h1(mb, picks_smem, g // STEPS, x_smem, xs_smem)
             if g == 0:
                 mb.stamp(STAGE, trace.READY)
-        mxgemv.wait_step(gl.minimum(total - 1 - g, AHEAD - 1), AHEAD)
-        ahead = g + AHEAD
-        if ahead < total:
-            w_desc, s_desc = _expert_descriptors(
-                w2,
-                s2,
-                _expert_of(experts, ahead // STEPS),
-                POOLED,
-                INTER,
-                stride_we,
-                stride_wn,
-                stride_se,
-                stride_sn,
-                EX2_N,
+        if (t == STEPS - 1) & (g + 1 < total):
+            loaded = _load_h1(mb, picks_smem, g // STEPS + 1)
+        # Each column's sum runs over all of K in one step, in the K order of
+        # the two K steps it replaced: the same bits.
+        acc = mxgemv.mma_step(
+            mxgemv.zeros(w_ring), x_smem, xs_smem, w_ring, s_ring, 0, g % BUFFERS
+        )
+        v = gl.convert_layout(gl.reshape(acc.to(gl.bfloat16), [16, EX2_BN // 2, 2]), ol)
+        lo, hi = gl.split(v)
+        word = (lo.to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
+            hi.to(gl.int16, bitcast=True).to(gl.int32) << 16
+        )
+        wl: gl.constexpr = word.type.layout
+        k, _, _ = _picked_rows(mb, picks_smem, g // STEPS, gl.SliceLayout(1, wl))
+        kw = k[:, None]
+        rw = gl.arange(0, 16, gl.SliceLayout(1, wl))[:, None]
+        cw = gl.arange(0, EX2_BN // 2, gl.SliceLayout(0, wl))[None, :]
+        at = (RANK * TOP_K + kw) * (POOLED // 2) + (n0 + t * EX2_BN) // 2
+        for p in gl.static_range(WORLD):
+            mb.put_peer(
+                "rr",
+                p,
+                mb.row_offset(rw) + at + cw,
+                word,
+                mask=(kw >= 0) & (cw >= 0),
             )
-            mxgemv.issue_step(
-                w_desc, s_desc, w_ring, s_ring, n0, ahead % STEPS * BK, ahead % BUFFERS
-            )
-        acc = mxgemv.mma_step(acc, x_smem, xs_smem, w_ring, s_ring, t, g % BUFFERS)
-        if t == STEPS - 1:
-            v = gl.convert_layout(
-                gl.reshape(acc.to(gl.bfloat16), [16, EX2_N // 2, 2]), ol
-            )
-            lo, hi = gl.split(v)
-            word = (lo.to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
-                hi.to(gl.int16, bitcast=True).to(gl.int32) << 16
-            )
-            wl: gl.constexpr = word.type.layout
-            k, _, _ = _picked_rows(mb, picks_smem, g // STEPS, gl.SliceLayout(1, wl))
-            kw = k[:, None]
-            rw = gl.arange(0, 16, gl.SliceLayout(1, wl))[:, None]
-            cw = gl.arange(0, EX2_N // 2, gl.SliceLayout(0, wl))[None, :]
-            at = (RANK * TOP_K + kw) * (POOLED // 2) + blk * (EX2_N // 2)
-            for p in gl.static_range(WORLD):
-                mb.put_peer(
-                    "rr",
-                    p,
-                    mb.row_offset(rw) + at + cw,
-                    word,
-                    mask=(kw >= 0) & (cw >= 0),
-                )
-            acc = mxgemv.zeros(w_ring)
     mb.stamp(STAGE, trace.END)

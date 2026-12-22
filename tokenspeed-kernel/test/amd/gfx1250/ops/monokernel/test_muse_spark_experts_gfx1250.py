@@ -35,7 +35,7 @@ from utils import is_cdna5
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
 
-from monokernel_testing import fill, payloads  # noqa: E402
+from monokernel_testing import fill, payloads, words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -126,6 +126,26 @@ def _picks(g: torch.Generator, rows: int, distinct: int | None) -> torch.Tensor:
     return chosen[deal.gather(1, order)].to(torch.int32)
 
 
+def _slot_table(ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The slot table's words for picks ``ids`` ``[rows, TOP_K]``: each slot's
+    word (its expert, the slot count above bit 16), slots in order of each
+    expert's first pick in row-major pick order; and each slot's row picks
+    ``[slots, next_power_of_2(rows)]`` (the row's pick of the expert, -1 if
+    none or past the rows)."""
+    rows = ids.shape[0]
+    experts = list(dict.fromkeys(ids.flatten().tolist()))
+    picks = torch.full(
+        (len(experts), 1 << (rows - 1).bit_length()), -1, dtype=torch.int32
+    )
+    for s, e in enumerate(experts):
+        for r in range(rows):
+            hit = (ids[r] == e).nonzero()
+            if hit.numel():
+                picks[s, r] = int(hit[0, 0])
+    head = torch.tensor(experts, dtype=torch.int32) | (len(experts) << 16)
+    return head, picks
+
+
 def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -203,6 +223,15 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
             )
             torch.cuda.synchronize()
             dist.barrier()
+            # The slot table, exactly.
+            head, picks = _slot_table(ids)
+            slots, rp = picks.shape
+            table = words(scratch, plan, "slt", moe_experts.SLT_WORDS).cpu()
+            assert torch.equal(table[:slots], head)
+            at = int(moe_experts.SLT_PICKS) + torch.arange(slots)[:, None] * int(
+                moe_experts.MAX_ROWS
+            )
+            assert torch.equal(table[at + torch.arange(rp)[None, :]], picks)
             # Each source rank's partials in FP64 and a bound on the
             # kernel's (ref.expert_partials_bounded).
             want = [
@@ -243,7 +272,8 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
 
 @pytest.mark.parametrize(
     "rows, distinct",
-    [(1, None), (3, None), (8, None), (16, None), (8, 64), (16, 128)],
+    # (16, 8): every row picks the same experts; (16, 128): all distinct.
+    [(1, None), (3, None), (8, None), (16, None), (8, 64), (16, 128), (16, 8)],
 )
 def test_experts_match_reference(rows: int, distinct: int | None):
     if torch.cuda.device_count() < WORLD:
