@@ -1357,6 +1357,9 @@ class DFlash(BaseDrafter):
         """
         return (
             self._tap_rows is not None
+            # Tree verify (dflash2_tree.py): the taps' rows are in node order
+            # until compaction, so the context is written after it, in run().
+            and getattr(self, "_tree_spec", None) is None
             and self.target_model is not None
             # The target's decode monokernels store the taps themselves.
             and not self.target_model.stores_capture_taps(ctx)

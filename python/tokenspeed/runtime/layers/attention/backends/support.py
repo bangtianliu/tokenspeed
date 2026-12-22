@@ -129,6 +129,8 @@ def resolve_tree_support(verify_root, draft_root) -> None:
     """
     blockers: list[str] = []
     for root, part in ((verify_root, "verify"), (draft_root, "draft")):
+        if root is None:
+            continue
         stack = [root]
         while stack:
             backend = stack.pop()

@@ -124,6 +124,9 @@ from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeVerifyInputs,
 )
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify_attention import (
+    dflash_tree_enabled,
+)
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
@@ -546,8 +549,13 @@ class ModelExecutorConfig:
 
     @property
     def spec_draft_tree(self) -> bool:
-        """Drafts go through the draft-tree path: topk > 1, or EAGLE-Harness chains."""
-        return self.spec_topk > 1 or self.eagle_harness is not None
+        """Drafts go through the draft-tree path: topk > 1, EAGLE-Harness chains,
+        or DFlash2 lattice trees (TOKENSPEED_DFLASH_TREE=1, dflash2_tree.py)."""
+        return (
+            self.spec_topk > 1
+            or self.eagle_harness is not None
+            or (self.spec_algo == "DFLASH" and dflash_tree_enabled())
+        )
 
     @staticmethod
     def from_server_args(
@@ -988,8 +996,13 @@ class ModelExecutor:
             raise NotImplementedError(
                 "draft trees bind verify and lanes on distinct target and draft backends"
             )
-        resolve_tree_support(self.attn_backend, self.draft_attn_backend)
         config = self.config
+        # A DFlash2 lattice tree is drafted by the block forward itself (no
+        # lanes): only the target's verify needs tree support.
+        resolve_tree_support(
+            self.attn_backend,
+            None if config.spec_algo == "DFLASH" else self.draft_attn_backend,
+        )
         self.tree_spec = TreeSpec(
             TreeSpecConfig(
                 topk=config.spec_topk,

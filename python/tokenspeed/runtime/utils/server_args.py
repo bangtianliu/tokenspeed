@@ -2395,6 +2395,17 @@ class ServerArgs:
         validate_eagle_harness_args(self)
         if self.speculative_draft_tree:
             self._validate_tree_speculation()
+        if (
+            self.speculative_algorithm == "DFLASH"
+            and os.environ.get("TOKENSPEED_DFLASH_TREE", "0") == "1"
+            and self.enable_mixed_batch
+        ):
+            # A mixed round skips the tree's depth positions, ancestor mask and
+            # compaction (num_extends > 0) while the drafter still wrote a tree:
+            # same rule as the other draft trees (_validate_tree_speculation).
+            raise ValueError(
+                "TOKENSPEED_DFLASH_TREE=1 does not support --enable-mixed-batch yet"
+            )
         elif (
             self.speculative_algorithm in STEP_SPEC_ALGORITHMS
             and self.speculative_num_draft_tokens != self.speculative_num_steps + 1
