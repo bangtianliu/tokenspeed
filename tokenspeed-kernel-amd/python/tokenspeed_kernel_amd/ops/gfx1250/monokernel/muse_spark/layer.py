@@ -152,17 +152,11 @@ HAND_OFF_BASES = {
     "qnext": 96,
     "gnext": 0,
 }
-# At TP8 a sliding hand-off launch of at most 8 rows moves xq off the pool
-# CTAs, to CTAs 176 ..: under HAND_OFF_BASES xq's tasks (2 a row) take CTAs
-# 144 .., which also run the pool tasks (144 .. 175 at TP8), and each queued
-# behind its CTA's pool GEMV. At 176 merge, o_proj and the tail have ended
-# before cg lands (one rank, sliding 8 rows: span -0.75 us). The placement
-# follows the measured layout of each kind: full layers (span +1.87 us) and 16
-# rows (+1.53 us) start their ex1 tasks on those CTAs behind xq, so they keep
-# 144. TP4's pool takes CTAs 144 .. 207, so TP4 keeps 144 too.
-SLIDING_XQ_BASE_TP8 = 176
+# In a sliding TP8 hand-off with up to eight rows, start xq immediately
+# after pool (144..207) and pred (128..191) so its polls can overlap both.
+SLIDING_XQ_BASE_TP8 = 208
 # At TP8 a hand-off launch of at most 8 rows moves unr (8 tasks a row) off
-# CTAs 0 .., to CTAs 192 .. (past the sliding xq's 176 .. 191): on CTAs 0 ..
+# CTAs 0 .., to CTAs 192 ..: on CTAs 0 ..
 # each unr task queued behind its CTA's unpool task, which runs late on the
 # attention CTAs (unr READY ~1.1 us late at TP8). At 8 rows on one rank the
 # full and sliding spans changed within noise. At 16 rows unr
@@ -171,14 +165,10 @@ SLIDING_XQ_BASE_TP8 = 176
 HAND_OFF_UNR_BASE_TP8 = 192
 
 
-# Die-group placement (Stage.fcd), experiment only: "P2" puts the tail
-# chain (tail1, tail2, pool, pred, xq) on die group 0 and the route chain
-# (router, and topk and slt where they share the router's CTAs) on group 1,
-# at up to 8 rows; "P1" spreads the attention front over both groups by KV
-# head (head, attn, merge, gate and, at 4 o_proj K parts, oproj). Empty
-# keeps the original plan, key and code.
+# Die-group placement (Stage.fcd), experiment only: "P1" spreads the attention
+# front over both groups by KV head (head, attn, merge, gate and, at 4 o_proj
+# K parts, oproj). Empty keeps the original plan, key and code.
 FCD_PLACEMENT: tuple[str, ...] = ()
-FCD_TAIL = ("tail1", "tail2", "pool", "pred", "xq")
 
 
 def _group_index(base: int) -> int:
@@ -191,22 +181,6 @@ def _fcd_place(g: Plan) -> tuple[Stage, ...]:
     """Stages of plan ``g`` with the ``FCD_PLACEMENT`` changes."""
     by = {st.name: st for st in g.stages}
     new = dict(by)
-    if "P2" in FCD_PLACEMENT and g.rows <= 8:
-        for name in FCD_TAIL:
-            st = by[name]
-            base = _group_index(st.base)
-            if name == "xq" and st.base == SLIDING_XQ_BASE_TP8:
-                # Off the pool's group CTAs (72 .. 103 of group 0), as
-                # SLIDING_XQ_BASE_TP8 keeps it off the pool's CTAs.
-                base = 104
-            new[name] = replace(st, fcd=0, base=base)
-        router = by["router"]
-        span = set(g.stage_ctas("router"))
-        new["router"] = replace(router, fcd=1, base=_group_index(router.base))
-        for name in ("topk", "slt"):
-            st = by[name]
-            if set(g.stage_ctas(name)) <= span:
-                new[name] = replace(st, fcd=1, base=_group_index(st.base))
     if "P1" in FCD_PLACEMENT:
         front = _fcd_front(g, by)
         if front:

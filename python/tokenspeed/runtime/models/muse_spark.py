@@ -553,6 +553,39 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         )
         # Every rank holds the whole weight, so a rank can project any columns.
         self.replicated = replicated
+        # Each TP8 node computes the full pre-expert projection. Keep both
+        # shards in the weights region and expose the leading one to the
+        # ordinary column-parallel projection.
+        self._node_local_weight: torch.Tensor | None = None
+        if (
+            monokernel_launched
+            and not replicated
+            and tp_size == 8
+            and (input_size, output_size) == (8192, 4096)
+            and current_platform().is_cdna5
+            and self.weight.dtype == torch.bfloat16
+        ):
+            if (
+                mapping is None
+                or mapping.nprocs_per_node != 4
+                or len(tp_group) != 8
+                or len({r // 4 for r in tp_group[:4]}) != 1
+                or len({r // 4 for r in tp_group[4:]}) != 1
+                or tp_group[0] // 4 == tp_group[4] // 4
+            ):
+                raise ValueError(
+                    "TP8 node-local monokernel requires two contiguous 4-GPU nodes "
+                    f"(ranks 0..3 on node A, 4..7 on node B); got nprocs_per_node="
+                    f"{None if mapping is None else mapping.nprocs_per_node}, "
+                    f"tp_group={tp_group}"
+                )
+            shard_rows = self.weight.shape[0]
+            backing = self.weight.new_empty((2 * shard_rows, input_size))
+            self._node_local_weight = backing
+            param = torch.nn.Parameter(backing[:shard_rows], requires_grad=False)
+            param.weight_loader = self._load_node_local_weight
+            param.dummy_initializer = self._init_dummy_node_local_weight
+            self.weight = param
         self.workspace = None
         self.multicast = None
         if tp_size > 1 and (not replicated or self.gather_column_view):
@@ -621,6 +654,39 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         weight = self._local_weight()
         with kernel_warmup(enabled=True):
             self._project(weight.new_zeros((2, weight.shape[1])), weight, None)
+
+    def _load_node_local_weight(
+        self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
+    ) -> None:
+        """Load own and remote-twin (rank ^ 4) TP8 shards straight from the
+        checkpoint into the single contiguous [own, twin] backing."""
+        backing = self._node_local_weight
+        assert backing is not None
+        shard_rows = param.shape[0]
+        if loaded_weight.shape != (8 * shard_rows, backing.shape[1]):
+            raise ValueError(f"expected complete TP8 pool weight, got {loaded_weight.shape}")
+        twin_rank = self.rank ^ 4
+        own_src = loaded_weight.narrow(0, self.rank * shard_rows, shard_rows)
+        twin_src = loaded_weight.narrow(0, twin_rank * shard_rows, shard_rows)
+        backing[:shard_rows].copy_(own_src)
+        backing[shard_rows:].copy_(twin_src)
+
+    def _init_dummy_node_local_weight(
+        self, param: torch.nn.Parameter, generator: torch.Generator
+    ) -> None:
+        # DummyModelLoader seeds each parameter identically on every rank.
+        backing = self._node_local_weight
+        assert backing is not None
+        param.data.uniform_(-1e-3, 1e-3, generator=generator)
+        backing[param.shape[0] :].copy_(param)
+
+    def monokernel_weight(self) -> torch.Tensor:
+        """Weight tensor for the decode monokernel: the full [own, twin]
+        contiguous backing when node-local pooling is active, else
+        ``.weight``."""
+        if self._node_local_weight is not None:
+            return self._node_local_weight
+        return self.weight
 
     def _local_weight(self) -> torch.Tensor:
         if not self.gather_column_view:

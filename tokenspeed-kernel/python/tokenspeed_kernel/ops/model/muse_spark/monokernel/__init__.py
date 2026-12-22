@@ -162,8 +162,10 @@ def prepare_muse_spark_layer(
             ``tokenspeed_kernel_amd...muse_spark.weights.pack_layer``), and
             ``world``, the group's size, which the kernel must serve.
             ``pool_post_layout`` says whether ``pool`` and ``post`` are
-            replicated or this rank's column-parallel rows (gfx950 takes
-            only "replicated").
+            replicated or the rows this rank projects. The sharded gfx1250
+            TP8 pool contains the local shard followed by rank ``rank ^ 4``'s
+            shard. The post projection retains just the local shard.
+            gfx950 takes only "replicated".
             ``experts`` holds the routed experts' ``(w13, w13 scales, w2, w2
             scales)`` as the regular gluon MXFP4 MoE prepared them, or, for
             a kernel with the ``bf16_experts`` feature, ``(w13, w2)`` of

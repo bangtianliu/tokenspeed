@@ -19,20 +19,22 @@
 # SOFTWARE.
 """Pre-expert projection (the pooler) of one Muse Spark rank.
 
-The rank computes ``pool_rows(world)`` of the 4096 pooled columns (1024 at
-TP4, 512 at TP8; BF16 weight ``[pool_rows, 8192]``, row-major). The gfx950 pooler (``ops/gfx950/monokernel/
+The rank computes 1024 of the 4096 pooled columns. At TP8 the BF16
+weight contains its own 512 rows followed by its twin's 512 rows.
+The gfx950 pooler (``ops/gfx950/monokernel/
 muse_spark/moe_pool.py``) takes 16-row blocks over the whole K. The
 gfx1250 GEMV covers 128 rows a task, so 8 blocks over the whole K would
 stream 2 MiB each on 8 CTAs. K splits instead, and one hop on this GPU
 combines the parts:
 
-* pool, ``8 blocks`` tasks (64 at TP4, 32 at TP8): one 128-row block and one K eighth (1024 values, 256
+* pool, 64 tasks, each covering one 128-row block and one K eighth (1024 values, 256
   KiB) times the MoE input rows of that K range. A task polls those rows'
   tagged pairs in ``xin`` and puts FP32 partial sums into this rank's
   ``pp``.
-* pred, ``blocks`` tasks a row (8 at TP4, 4 at TP8): one block of a row. It sums the eighths in order,
+* pred, eight tasks per row, one per block. It sums the eighths in order,
   rounds to BF16 like the regular path, and puts the 128 values into every
-  rank's ``cg``, so every rank gets the whole pooled rows (4096 each,
+  intra-node peer's ``cg`` (4 peers on the local node at TP4 and 2-node TP8),
+  so every rank gets the whole pooled rows (4096 each,
   rank-major) as BF16 pairs.
 """
 
@@ -59,8 +61,9 @@ PEERS = ("cg",)
 
 @gluon.constexpr_function
 def blocks_of(world: int) -> int:
-    """128-row blocks of a rank's pooled columns: 8 at TP4, 4 at TP8."""
-    return dims.pool_rows_of(world) // int(GEMV_ROWS)
+    """128-row blocks of a rank's node-local pooled columns: 8 at TP4 and TP8
+    (at TP8: 4 own blocks followed by 4 remote-twin blocks)."""
+    return dims.pool_rows_local_of(world) // int(GEMV_ROWS)
 
 
 @gluon.constexpr_function
@@ -71,7 +74,7 @@ def blocks(world):
 def regions(world: int) -> tuple[tuple[str, int], ...]:
     return (
         # FP32 partial sums [eighth][col]
-        ("pp", int(KSPLIT) * dims.pool_rows_of(world)),
+        ("pp", int(KSPLIT) * dims.pool_rows_local_of(world)),
         ("cg", int(POOLED) // 2),  # BF16 pairs of the pooled row
     )
 
@@ -98,10 +101,10 @@ def pool_ring(w, WORLD: gl.constexpr):
     :func:`pool_prefetch` and :func:`pool_stage`.
 
     Args:
-        w: This rank's pooler rows, BF16 ``[pool_rows(WORLD), 8192]``,
-            row-major.
+        w: This rank's node-local pooler rows, BF16
+            ``[pool_rows_local_of(WORLD), 8192]``, row-major.
     """
-    POOL_ROWS: gl.constexpr = dims.pool_rows(WORLD)
+    POOL_ROWS: gl.constexpr = dims.pool_rows_local_of(WORLD)
     desc = gemv.weight_descriptor(w, POOL_ROWS, HIDDEN, HIDDEN, GEMV_ROWS, BK)
     return desc, gemv.weight_ring(desc, BUFFERS)
 
@@ -123,7 +126,7 @@ def pool_stage(mb, task, desc, ring, STAGE: gl.constexpr):
     ``128 (task // 8) ..`` of this rank over K eighth ``task % 8``, for
     every row."""
     R: gl.constexpr = schedule.rows(mb.plan)
-    POOL_ROWS: gl.constexpr = dims.pool_rows(schedule.world(mb.plan))
+    POOL_ROWS: gl.constexpr = dims.pool_rows_local_of(schedule.world(mb.plan))
     mb.stamp(STAGE, trace.START)
     blk = task // KSPLIT
     eighth = task % KSPLIT
@@ -152,10 +155,16 @@ def pool_stage(mb, task, desc, ring, STAGE: gl.constexpr):
 @gluon.jit
 def pred_stage(mb, task, RANK: gl.constexpr, STAGE: gl.constexpr):
     """Pred task ``task``: block ``task % blocks`` of row ``task // blocks``:
-    the sum of its eighths in order, rounded to BF16, into every rank's
-    ``cg``."""
+    the sum of its eighths in order, rounded to BF16, into every intra-node
+    rank's ``cg`` (at TP8, blocks 0..3 fill RANK's slot and 4..7 fill
+    RANK ^ 4's slot)."""
     WORLD: gl.constexpr = schedule.world(mb.plan)
-    POOL_ROWS: gl.constexpr = dims.pool_rows(WORLD)
+    POOL_ROWS: gl.constexpr = dims.pool_rows_local_of(WORLD)
+    SHARD_ROWS: gl.constexpr = dims.pool_rows(WORLD)
+    OWN_BLOCKS: gl.constexpr = SHARD_ROWS // GEMV_ROWS
+    POOL_WORLD: gl.constexpr = dims.pool_world(WORLD)
+    NODE_BASE: gl.constexpr = dims.node_base(RANK)
+    TWIN: gl.constexpr = dims.remote_twin(RANK, WORLD)
     mb.stamp(STAGE, trace.START)
     row, blk, _ = schedule.row_task(mb.plan, task, blocks(WORLD))
     mb = mb.row(row)
@@ -192,11 +201,15 @@ def pred_stage(mb, task, RANK: gl.constexpr, STAGE: gl.constexpr):
     # WORLD copies, and the compiler placed each copy's store out of line
     # (a cold-code round trip a rank, ~3 us of that wave at TP8).
     WORDS: gl.constexpr = GEMV_ROWS // 2
-    gl.static_assert(nw % WORLD == 0)
-    ul: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [WORLD, nw // WORLD], [1, 0])
-    dst = gl.arange(0, WORLD, gl.SliceLayout(1, ul))[:, None]
+    gl.static_assert(nw % POOL_WORLD == 0)
+    ul: gl.constexpr = gl.BlockedLayout(
+        [1, 1], [1, 32], [POOL_WORLD, nw // POOL_WORLD], [1, 0]
+    )
+    dst = NODE_BASE + gl.arange(0, POOL_WORLD, gl.SliceLayout(1, ul))[:, None]
     w = gl.arange(0, WORDS, gl.SliceLayout(0, ul))[None, :]
-    at = RANK * (POOL_ROWS // 2) + blk * WORDS + w + gl.zeros_like(dst)
+    lrank = gl.where(blk < OWN_BLOCKS, RANK, TWIN)
+    lblk = gl.where(blk < OWN_BLOCKS, blk, blk - OWN_BLOCKS)
+    at = lrank * (SHARD_ROWS // 2) + lblk * WORDS + w + gl.zeros_like(dst)
     pw = gl.convert_layout(word, gl.SliceLayout(0, ul))[None, :] + gl.zeros_like(dst)
     mb.put_peers("cg", dst, at, pw)
     mb.stamp(STAGE, trace.COMPUTED)

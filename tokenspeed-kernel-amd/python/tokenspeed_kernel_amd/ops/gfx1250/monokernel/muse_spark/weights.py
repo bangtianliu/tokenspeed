@@ -23,11 +23,12 @@ group of ``world`` ranks (``dims.WORLDS``).
 
 The packer takes the regular path's tensors of one rank and returns the
 operands that ``layer.gluon_muse_spark_layer_gfx1250`` reads. The kernel
-reads every weight in place, as the regular path holds it:
+reads its projection weights from the following layouts:
 
 * the rank's QKVG rows (q | k | v | gate) and its o_proj, BF16 row-major;
-* the pooler (pre-expert) and post-expert projections, replicated on every
-  rank: a rank reads the rows it computes, a contiguous view;
+* the pooler and post-expert rows as contiguous shards. The TP8 pooler
+  also reads its twin's rows. The sharded loader stores both in order.
+  A replicated TP8 matrix needs packing because its shards are separated.
 * the MXFP4 experts in the layout of the regular gluon MoE
   (``preprocess_gluon_mxfp4_gfx1250_moe_weights``: gate and up rows
   interleaved, then ``_swizzle_mxfp4``), or the BF16 experts of the first
@@ -82,7 +83,7 @@ class LayerWeights:
     pre_gain: torch.Tensor  # FP32 [HIDDEN], pre-FFN norm
     router: torch.Tensor  # FP32 [EXPERTS, OWNED]
     router_bias: torch.Tensor  # FP32 [EXPERTS]
-    pool: torch.Tensor  # BF16 [POOL_OWNED, HIDDEN]
+    pool: torch.Tensor  # BF16 [pool_rows_local_of(world), HIDDEN]
     # The gluon MXFP4 MoE's preprocessed expert codes and scales, or the BF16
     # experts (no scales: None).
     w13: torch.Tensor
@@ -253,11 +254,11 @@ def pack_layer(
         router: FP32 ``[8192, 256]`` router weight (logits are ``x @
             router``); ``router_bias`` FP32 ``[256]``.
         pool: BF16 pooler (pre-expert projection): ``[4096, 8192]`` when
-            replicated, else the rank's rows ``[pool_rows, 8192]``.
+            replicated, else the rank's rows followed at TP8 by its
+            other-node twin's rows, together ``[1024, 8192]``.
         pool_post_layout: Whether ``pool`` and ``post`` hold the whole
             matrices ("replicated") or the rows this rank projects
-            ("rank_shard": pooled rows ``pool_rows rank ..`` and hidden rows
-            ``owned rank ..``). The kernel reads the same rows either way.
+            ("rank_shard"). Only the pool projection includes the twin.
         experts: ``(w13, w13 scales, w2, w2 scales)`` of the rank's MXFP4
             expert shards as the regular gfx1250 gluon MoE prepared them, or
             ``(w13, w2)`` of its BF16 shards (the first and last layers):
@@ -300,7 +301,8 @@ def pack_layer(
             f"pool_post_layout: expected one of {POOL_POST_LAYOUTS}, got {pool_post_layout!r}"
         )
     sharded = pool_post_layout == "rank_shard"
-    errors += _mismatch("pool", pool, (POOL_OWNED if sharded else POOLED, HIDDEN), bf16)
+    pool_rows = dims.pool_rows_local_of(world) if sharded else POOLED
+    errors += _mismatch("pool", pool, (pool_rows, HIDDEN), bf16)
     errors += _mismatch("post", post, (OWNED if sharded else HIDDEN, POOLED), bf16)
     errors += _mismatch("pre_exp_gain", pre_exp_gain, (POOLED,), f32)
     errors += _mismatch("pen_gain", pen_gain, (POOLED,), f32)
@@ -317,7 +319,9 @@ def pack_layer(
     if errors:
         raise ValueError("; ".join(errors))
     own = slice(rank * OWNED, (rank + 1) * OWNED)
-    pool_own = slice(rank * POOL_OWNED, (rank + 1) * POOL_OWNED)
+    if not sharded:
+        shards = pool.split(POOL_OWNED)
+        pool = shards[rank] if world == 4 else torch.cat((shards[rank], shards[rank ^ 4]))
     return LayerWeights(
         world=world,
         rank=rank,
@@ -329,7 +333,7 @@ def pack_layer(
         pre_gain=pre_gain.contiguous(),
         router=router[own].t().contiguous(),
         router_bias=router_bias.contiguous(),
-        pool=pool if sharded else pool[pool_own],
+        pool=pool,
         w13=w13,
         w13s=w13s,
         w2=w2,

@@ -384,11 +384,19 @@ def _rel_rms(got, want):
     return float((got - want).pow(2).mean().sqrt() / want.pow(2).mean().sqrt())
 
 
-def _launch_ops(sh, w, own, length, rows, dev):
+def _launch_ops(sh, w, rank, world, length, rows, dev):
     """The launch's ``attn_ops`` and ``moe_ops`` (the kernel's order) from
-    the shared inputs ``sh`` and the rank's weights ``w`` (``own``: its
-    hidden columns), and the RoPE rows. ``moe_ops`` ends with the output
+    the shared inputs ``sh`` and the rank's weights ``w``, and the RoPE
+    rows. ``moe_ops`` ends with the output
     rows ``h_next`` and ``a_out``."""
+    width = dims.owned_of(world)
+    own = slice(rank * width, (rank + 1) * width)
+    pool = w["w_pool"]
+    if world == 8:
+        twin = _rank_weights(rank ^ 4, 0, torch.bfloat16, world)
+        pool = torch.cat((pool, twin["w_pool"]))
+    if pool.shape != (dims.pool_rows_local_of(world), HIDDEN):
+        raise ValueError(f"wrong TP{world} pool shape {tuple(pool.shape)}")
     end = length + rows - 1
     cs = ref.rope_rows(0, end + 1)
     positions = torch.arange(length - 1, end)
@@ -411,7 +419,7 @@ def _launch_ops(sh, w, own, length, rows, dev):
     moe_ops = (
         sh["router"][:, own].contiguous().to(dev),
         sh["bias"].to(dev),
-        w["w_pool"].to(dev),
+        pool.to(dev),
         sh["pre_exp_gain"].to(dev),
         sh["pen_gain"].to(dev),
         w["w_post"].to(dev),
@@ -423,6 +431,21 @@ def _launch_ops(sh, w, own, length, rows, dev):
         torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev),
     )
     return attn_ops, moe_ops, cs
+
+
+@pytest.mark.parametrize("world,rank", [(4, 3), (8, 0), (8, 7)])
+def test_pool_operands(world, rank):
+    sh = _shared(0, 1, 1)
+    w = _rank_weights(rank, sh["pages"], torch.bfloat16, world)
+    _, moe, _ = _launch_ops(sh, w, rank, world, 1, 1, "cpu")
+    shards = [rank] if world == 4 else [rank, rank ^ 4]
+    for part, src in zip(moe[2].chunk(len(shards)), shards, strict=True):
+        assert torch.equal(part, _rank_weights(src, 0, torch.bfloat16, world)["w_pool"])
+    assert torch.equal(moe[0], sh["router"].chunk(world, dim=1)[rank])
+    assert torch.equal(moe[5], w["w_post"])
+    assert torch.equal(moe[7], sh["alpha2"].chunk(world)[rank])
+    with pytest.raises(ValueError, match="pool shape"):
+        _launch_ops(sh, {**w, "w_pool": w["w_pool"][:-1]}, rank, world, 1, 1, "cpu")
 
 
 def _worker(
@@ -479,7 +502,7 @@ def _worker(
         ]
         prev_a_out = None
         group.finish_prepare()
-        own = slice(me * OWNED, (me + 1) * OWNED)
+        owned = dims.owned_of(WORLD)
         window = 0 if full else layer.WINDOW
         if experts_bf16:
             w13, w2 = (t.to(dev) for t in _bf16_experts(me, WORLD))
@@ -507,7 +530,7 @@ def _worker(
                 else None
             )
             w = _rank_weights(me, sh["pages"], kv, WORLD)
-            attn_ops, moe_ops, cs = _launch_ops(sh, w, own, length, rows, dev)
+            attn_ops, moe_ops, cs = _launch_ops(sh, w, me, WORLD, length, rows, dev)
             h_next, a_out = moe_ops[-2:]
             # Not layer 1: Triton specializes an integer argument of 1 as a
             # constant, a build that serving launches for one layer only.
@@ -572,9 +595,17 @@ def _worker(
                     for r in range(rows)
                 ]
             )
+            if WORLD == 8:
+                # Both nodes independently compute each shard. Compare BF16
+                # pairs as words so the sign of zero also has to match.
+                words = pooled.view(torch.int32)
+                shard = words.chunk(WORLD, dim=1)[me].contiguous()
+                shards = [torch.empty_like(shard) for _ in range(WORLD)]
+                dist.all_gather(shards, shard)
+                assert torch.equal(words, torch.cat(shards, dim=1))
             hp_own = torch.stack(
                 [
-                    payloads(scratch, plan, "hp", OWNED, tag, row=r)
+                    payloads(scratch, plan, "hp", owned, tag, row=r)
                     .view(torch.float32)
                     .cpu()
                     for r in range(rows)
@@ -814,8 +845,7 @@ def _unfused_worker(me: int, port: int, full: bool, rows: int, hand: bool) -> No
         outs = []
         for tapped in (False, True):
             proj = torch.zeros(rows, proj_words(WORLD), dtype=torch.int32, device=dev)
-            own = slice(me * OWNED, (me + 1) * OWNED)
-            attn_ops, moe_ops, _ = _launch_ops(sh, w, own, length, rows, dev)
+            attn_ops, moe_ops, _ = _launch_ops(sh, w, me, WORLD, length, rows, dev)
             h_next, a_out = moe_ops[-2:]
             # Consecutive launches alternate the layer index's parity.
             layer_index = 2 + tapped
@@ -983,11 +1013,14 @@ def _peer_inputs(sh, reds, b, hp, rank, world, launch, rr_scale):
             ],
             dim=-1,
         ).float()  # [rows, block, sum]
+        # Draw even the twin's dummy values to keep the seeded rr inputs
+        # unchanged. Its cg slice must be empty until this rank writes it.
+        cg = torch.randn(rows, pool_rows, generator=g).to(torch.bfloat16)
         out[src] = dict(
             red=reds[src],
             lg2=(ah1 @ router.T).float(),
             lg=(bb1 @ router.T).float(),
-            cg=torch.randn(rows, pool_rows, generator=g).to(torch.bfloat16),
+            cg=None if world == 8 and src == (rank ^ 4) else cg,
             rr=(torch.randn(rows, TOP_K, POOLED, generator=g) * rr_scale).to(
                 torch.bfloat16
             ),
@@ -1010,7 +1043,8 @@ def _publish_peers(scratch, plan, peers, world, tag, copy):
             )
             put("red", src * HIDDEN // 2, v["red"][row])
             put("lg2", src * 256, v["lg2"][row])
-            put("cg", src * pool_rows // 2, v["cg"][row])
+            if v["cg"] is not None:
+                put("cg", src * pool_rows // 2, v["cg"][row])
             put("rr", src * TOP_K * POOLED // 2, v["rr"][row])
             put("ffn", src * owned // 2, v["p"][row])
             put("ffn", int(moe_tail.AH_AT) + src * owned, v["ah"][row])
@@ -1067,7 +1101,7 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
             if hand and launch < launches - 1
             else None
         )
-        attn_ops, moe_ops, cs = _launch_ops(sh, w, own, length, rows, dev)
+        attn_ops, moe_ops, cs = _launch_ops(sh, w, rank, world, length, rows, dev)
         h_next, a_out = moe_ops[-2:]
 
         # The reference up to the pooler, from this rank's o_proj partial
@@ -1156,6 +1190,12 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
         assert _rel_rms(kernel_hp, hp[:, own]) < 2**-8, _rel_rms(kernel_hp, hp[:, own])
         err = _rel_rms(pooled[:, pool_own], want_pooled)
         assert err < 2**-7, err
+        if world == 8:
+            twin = rank ^ 4
+            twin_w = _rank_weights(twin, 0, kv, world)["w_pool"]
+            want_twin = u.to(torch.bfloat16).float() @ twin_w.float().T
+            err = _rel_rms(pooled.chunk(world, dim=1)[twin], want_twin)
+            assert err < 2**-7, err
         _assert_routes_match(
             ids, route_w, u, sh["router"], logits, sh["bias"], ROUTER_SCALE
         )

@@ -69,9 +69,11 @@ def _rank_shard(shared: dict, rank: int) -> dict:
     the runtime loads them across nodes)."""
     world = shared["world"]
     pool_rows, owned = dims.pool_rows_of(world), dims.owned_of(world)
+    shards = shared["pool"].split(pool_rows)
+    ranks = [rank] if world == 4 else [rank, (rank + 4) % 8]
     return {
         **shared,
-        "pool": shared["pool"][rank * pool_rows : (rank + 1) * pool_rows].clone(),
+        "pool": torch.cat([shards[r] for r in ranks]),
         "post": shared["post"][rank * owned : (rank + 1) * owned].clone(),
     }
 
@@ -105,12 +107,21 @@ def test_a_rank_shard_packs_the_bytes_the_replicated_layer_packs(world):
             theirs = getattr(sharded, field.name)
             assert _same_bytes(mine, theirs), f"rank {rank} of {world}: {field.name}"
         assert sharded.pool.is_contiguous() and sharded.post.is_contiguous()
+        assert torch.equal(sharded.pool[:POOLED // world], shared["pool"].chunk(world)[rank])
+        if world == 8:
+            assert torch.equal(sharded.pool[512:], shared["pool"].chunk(world)[rank ^ 4])
+        assert torch.equal(sharded.router, shared["router"].chunk(world)[rank].t())
+        assert torch.equal(sharded.post, shared["post"].chunk(world)[rank])
 
 
 def test_the_packer_refuses_a_layout_that_does_not_match_the_shapes():
     shared = _shared(8)
-    with pytest.raises(ValueError, match=r"pool: expected .*\(512, 8192\)"):
+    with pytest.raises(ValueError, match=r"pool: expected .*\(1024, 8192\)"):
         weights.pack_layer(**shared, rank=0, pool_post_layout="rank_shard")
+    narrow = _rank_shard(shared, 0)
+    narrow["pool"] = narrow["pool"][:512]
+    with pytest.raises(ValueError, match=r"pool: expected .*\(1024, 8192\)"):
+        weights.pack_layer(**narrow, rank=0, pool_post_layout="rank_shard")
     with pytest.raises(ValueError, match=r"post: expected .*\(8192, 4096\)"):
         weights.pack_layer(
             **_rank_shard(shared, 0), rank=0, pool_post_layout="replicated"

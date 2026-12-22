@@ -313,7 +313,7 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
         experts = (mlp.experts.w13_weight.data, mlp.experts.w2_weight.data)
     else:
         return [BF16_EXPERTS_UNSERVED]
-    _, o, pool, post = dense
+    _, o, _, post = dense
     # A launched layer's pool and post are replicated within one node and
     # column-parallel shards across nodes (``_MuseGatheredLinear``); the packer
     # takes either.
@@ -321,6 +321,7 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     if len(replicated) != 1:
         return [POOL_POST_DIFFER]
     pool_post_layout = "replicated" if replicated.pop() else "rank_shard"
+    pool = mlp.pre_expert_proj.monokernel_weight()
     # The fused projection may hold every rank's rows (rank major, for large
     # batches); the kernel reads this rank's q | k | v | gate rows.
     qkvg = attn.qkv_proj._local_weight()

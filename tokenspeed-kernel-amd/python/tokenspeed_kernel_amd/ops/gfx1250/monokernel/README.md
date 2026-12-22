@@ -5,6 +5,13 @@ in `docs/design/monokernel.md`. The building blocks and the rules for
 writing a stage are in `../../gfx950/monokernel/README.md`. This file lists
 only what differs on gfx1250.
 
+In Muse Spark TP8 each four-rank node computes all 4096 pooled columns.
+The pooler reads 512 rows of its own weight followed by 512 from rank
+`rank ^ 4`. Its eight K partials are reduced in the original order. Pred
+publishes BF16 pairs to four local peers in global column order. The
+regular projection sees the leading shard. Routing, the expert reductions
+and the post-expert projection still use the entire TP group.
+
 ## Files
 
 | File | Role |

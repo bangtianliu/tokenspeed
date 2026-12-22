@@ -121,8 +121,30 @@ def inter_of(world: int) -> int:
 
 @gluon.constexpr_function
 def pool_rows_of(world: int) -> int:
-    """Pooled columns a rank computes: 1024 at TP4, 512 at TP8."""
+    """Pooled columns of one logical TP shard."""
     return int(POOLED) // check_world(world)
+
+
+@gluon.constexpr_function
+def pool_world(world: int) -> int:
+    """Each group of four ranks computes all pooled columns."""
+    return min(check_world(world), 4)
+
+
+@gluon.constexpr_function
+def pool_rows_local_of(world: int) -> int:
+    """Pool projection rows read by one GPU, including the TP8 twin."""
+    return int(POOLED) // pool_world(world)
+
+
+@gluon.constexpr_function
+def node_base(rank):
+    return (rank // 4) * 4
+
+
+@gluon.constexpr_function
+def remote_twin(rank, world):
+    return rank ^ 4 if world == 8 else rank
 
 
 @gluon.constexpr_function
