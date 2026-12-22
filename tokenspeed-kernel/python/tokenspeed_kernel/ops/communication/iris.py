@@ -513,7 +513,37 @@ def iris_lamport_residual_rmsnorm_supported(
         Whether this device has the kernel for this group size, width and dtype.
     """
     # Iris is installed only on ROCm, so check the device before importing it.
+    # gfx950 only: on gfx1250 the generic fusion (IrisAllReduceResidualRMSNorm)
+    # keeps its sentinel and staged paths until moving it to this kernel's
+    # numerics is decided; the draft's own call site takes
+    # iris_lamport_residual_rmsnorm_supported_for_draft.
     if dtype != torch.bfloat16 or not _platform.is_cdna4:
+        return False
+    from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+        LamportResidualRMSNorm,
+    )
+
+    return LamportResidualRMSNorm.supported(world_size, hidden_size)
+
+
+def iris_lamport_residual_rmsnorm_supported_for_draft(
+    world_size: int, hidden_size: int, dtype: torch.dtype
+) -> bool:
+    """Whether the row-owned reduction + residual RMSNorm serves a block
+    draft's layer boundaries (``DFlashDraftModel._prepare_fused_reduce_norm``)
+    over a group: on gfx950 and gfx1250, where the kernel's layouts cover the
+    group size and width.
+
+    Args:
+        world_size: Number of ranks in the group.
+        hidden_size: Row width in elements.
+        dtype: Element type of the reduced rows and the residual.
+
+    Returns:
+        Whether this device has the kernel for this group size, width and dtype.
+    """
+    # Iris is installed only on ROCm, so check the device before importing it.
+    if dtype != torch.bfloat16 or not (_platform.is_cdna4 or _platform.is_cdna5):
         return False
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
@@ -571,6 +601,61 @@ def iris_lamport_residual_rmsnorm(
         the sum taken in FP32 rank order and rounded once to BF16.
     """
     return state.run(tensor, residual, weight, eps)
+
+
+def iris_lamport_rmsnorm(
+    state: "LamportResidualRMSNorm",
+    tensor: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Sum ``tensor`` over the group and apply RMSNorm without a residual.
+
+    Args:
+        state: The group's prepared operation.
+        tensor: BF16 ``[rows, hidden]`` partial, at most the prepared rows.
+        weight: ``[hidden]`` RMSNorm weight.
+        eps: RMSNorm epsilon, a model constant (it is compiled in).
+
+    Returns:
+        Normalized BF16 tensor equal to ``rmsnorm(all_reduce(tensor), weight, eps)``
+        with the sum taken in FP32 rank order and rounded once to BF16.
+    """
+    return state.run_rmsnorm(tensor, weight, eps)
+
+
+def iris_lamport_grouped_conv_residual_rmsnorm(
+    state: "LamportResidualRMSNorm",
+    tensor: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    group_size: int,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply DFlash2 grouped conv to ``tensor``, then all-reduce, add
+    ``residual`` and apply RMSNorm in one launch.
+
+    Args:
+        state: The group's prepared operation.
+        tensor: BF16 ``[rows, hidden]`` partial, at most the prepared rows.
+        delta: BF16 ``[rows, taps, num_groups]`` per-row coefficient offsets.
+        base: BF16 ``[taps, hidden]`` static per-channel tap weights.
+        block_size: Tokens per packed DFlash2 block.
+        group_size: Even channel count per delta group.
+        residual: BF16 ``[rows, hidden]`` residual, the same on every rank.
+        weight: ``[hidden]`` RMSNorm weight.
+        eps: RMSNorm epsilon, a model constant (it is compiled in).
+
+    Returns:
+        ``(normalized, residual_out)`` bitwise matching
+        ``iris_lamport_residual_rmsnorm(state, dflash2_grouped_conv(...), ...)``.
+    """
+    return state.run_grouped_conv(
+        tensor, delta, base, block_size, group_size, residual, weight, eps
+    )
 
 
 def iris_lamport_word_max_supported(world_size: int) -> bool:
@@ -740,7 +825,7 @@ class IrisAllReduceResidualRMSNorm(object):
     """Fused all-reduce, residual add and RMSNorm of one group and width.
 
     Where the row-owned Lamport kernel serves the group and width (gfx950,
-    TP4/TP8, ``LamportResidualRMSNorm.supported``), every call reduces
+    TP4/TP8, ``iris_lamport_residual_rmsnorm_supported``), every call reduces
     through it in one launch per window of up to ``MAX_ROWS`` rows, reading
     the caller's partial in place: no staging copy and no device barrier.
     Otherwise decode-sized rows take the sentinel mailbox below and larger

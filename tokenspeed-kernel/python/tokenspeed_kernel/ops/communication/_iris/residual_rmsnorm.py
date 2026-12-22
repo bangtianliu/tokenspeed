@@ -27,6 +27,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_group_heap_base,
     _iris_sanitize_lamport_bf16x2,
     _iris_subgroup_any,
+    _iris_subgroup_any_wave32,
     iris_arch_policy,
 )
 from tokenspeed_kernel.ops.communication.iris import check_fp8_group_outputs
@@ -55,8 +56,13 @@ class LamportResidualRMSNorm:
     # Owners' chunk workgroups spin until every peer's partial lands, so a
     # launch relies on all of them being resident at once: at 128 rows that
     # is up to 32 owned rows x 8 chunks per rank (TP4), about one 16-wave
-    # workgroup per CU on gfx950.
+    # workgroup per CU on gfx950 (the gfx1250 tests launch 128 rows too).
     MAX_ROWS = 128
+
+    @staticmethod
+    def wave_size() -> int:
+        """Lanes per wave: 64 on gfx950 (CDNA4), 32 on gfx1250 (CDNA5)."""
+        return 32 if current_platform().is_cdna5 else 64
 
     @staticmethod
     def supported(world_size: int, width: int) -> bool:
@@ -64,12 +70,14 @@ class LamportResidualRMSNorm:
 
         A row is split into whole BF16 pairs per chunk, one 32-bit word per
         lane at most; the normalizing workgroup pads the row to a power of
-        two that holds whole pairs in every lane.
+        two that holds whole pairs in every lane. gfx950 covers 2048 to
+        16384 columns, gfx1250's wave32 1024 to 8192.
         """
-        threads = 64 * LamportResidualRMSNorm.NUM_WARPS
+        platform = current_platform()
+        threads = LamportResidualRMSNorm.wave_size() * LamportResidualRMSNorm.NUM_WARPS
         chunks = LamportResidualRMSNorm.CHUNKS
         return (
-            current_platform().is_cdna4
+            (platform.is_cdna4 or platform.is_cdna5)
             and world_size in (4, 8)
             and width % (2 * chunks) == 0
             and 2 * threads <= width <= 2 * threads * chunks
@@ -138,7 +146,105 @@ class LamportResidualRMSNorm:
         """
         rows, width = tensor.shape
         assert tensor.dtype == torch.bfloat16
-        # Local layout fix-ups only: every rank still runs the same launch.
+        assert tensor.is_contiguous() and tensor.data_ptr() % 4 == 0, (
+            "run_rmsnorm requires a contiguous, 4-byte aligned tensor"
+        )
+        return self._launch(
+            tensor,
+            # Unread without the MoE combine or grouped conv.
+            tensor,
+            tensor,
+            rows,
+            residual,
+            weight,
+            eps,
+            norm_out,
+            residual_out,
+            fp8_out,
+            fp8_scales_out,
+            add_residual=True,
+            moe_combine=False,
+            top_k=1,
+            has_shared=False,
+            grouped_conv=False,
+            conv_delta=tensor,
+            conv_base=tensor,
+            conv_block_size=1,
+            conv_group_size=2,
+            conv_taps=1,
+        )
+
+    def run_rmsnorm(
+        self,
+        tensor: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        norm_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """All-reduce ``tensor`` across the group and apply RMSNorm without a residual."""
+        rows, width = tensor.shape
+        assert tensor.dtype == torch.bfloat16
+        if not tensor.is_contiguous() or tensor.data_ptr() % 4:
+            tensor = tensor.clone(memory_format=torch.contiguous_format)
+        norm_out, _ = self._launch(
+            tensor,
+            # Unread without MoE combine, grouped conv, or residual.
+            tensor,
+            tensor,
+            rows,
+            tensor,
+            weight,
+            eps,
+            norm_out,
+            tensor,
+            None,
+            None,
+            add_residual=False,
+            moe_combine=False,
+            top_k=1,
+            has_shared=False,
+            grouped_conv=False,
+            conv_delta=tensor,
+            conv_base=tensor,
+            conv_block_size=1,
+            conv_group_size=2,
+            conv_taps=1,
+        )
+        return norm_out
+
+    def run_grouped_conv(
+        self,
+        tensor: torch.Tensor,
+        delta: torch.Tensor,
+        base: torch.Tensor,
+        block_size: int,
+        group_size: int,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        norm_out: torch.Tensor | None = None,
+        residual_out: torch.Tensor | None = None,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``run`` on the DFlash2 grouped conv of each rank's partial.
+
+        Each chunk workgroup computes ``dflash2_grouped_conv(tensor, delta,
+        base, block_size, group_size)`` in FP32 tap order and rounds once to
+        BF16 before scattering, bitwise matching ``dflash2_grouped_conv``
+        followed by ``run`` with one launch less.
+        """
+        rows, width = tensor.shape
+        taps = base.shape[0]
+        assert tensor.dtype == torch.bfloat16 and base.dtype == torch.bfloat16
+        assert delta.dtype == torch.bfloat16
+        assert delta.ndim == 3 and delta.shape[0] == rows and delta.shape[1] == taps
+        assert base.shape == (taps, width) and base.is_contiguous()
+        assert group_size % 2 == 0 and delta.shape[2] * group_size == width
+        assert 1 <= taps <= block_size
+        assert delta.stride(2) == 1
         if not tensor.is_contiguous() or tensor.data_ptr() % 4:
             tensor = tensor.clone(memory_format=torch.contiguous_format)
         return self._launch(
@@ -154,9 +260,16 @@ class LamportResidualRMSNorm:
             residual_out,
             fp8_out,
             fp8_scales_out,
+            add_residual=True,
             moe_combine=False,
             top_k=1,
             has_shared=False,
+            grouped_conv=True,
+            conv_delta=delta,
+            conv_base=base,
+            conv_block_size=block_size,
+            conv_group_size=group_size,
+            conv_taps=taps,
         )
 
     def run_moe_combine(
@@ -222,9 +335,16 @@ class LamportResidualRMSNorm:
             residual_out,
             fp8_out,
             fp8_scales_out,
+            add_residual=True,
             moe_combine=True,
             top_k=top_k,
             has_shared=has_shared,
+            grouped_conv=False,
+            conv_delta=route_outputs,
+            conv_base=route_outputs,
+            conv_block_size=1,
+            conv_group_size=2,
+            conv_taps=1,
         )
 
     def _launch(
@@ -241,9 +361,16 @@ class LamportResidualRMSNorm:
         fp8_out: torch.Tensor | None,
         fp8_scales_out: torch.Tensor | None,
         *,
+        add_residual: bool,
         moe_combine: bool,
         top_k: int,
         has_shared: bool,
+        grouped_conv: bool,
+        conv_delta: torch.Tensor,
+        conv_base: torch.Tensor,
+        conv_block_size: int,
+        conv_group_size: int,
+        conv_taps: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         width = partial.shape[1]
         assert 0 < rows <= self.max_rows and width == self.width
@@ -261,6 +388,8 @@ class LamportResidualRMSNorm:
         fp8 = check_fp8_group_outputs(rows, width, fp8_out, fp8_scales_out)
         world_size = self.peers.world_size
         policy = iris_arch_policy()
+        conv_delta_stride_row = conv_delta.stride(0) if grouped_conv else 0
+        conv_delta_stride_tap = conv_delta.stride(1) if grouped_conv else 0
         iris_lamport_residual_rmsnorm[(rows, self.CHUNKS + 1)](
             partial,
             residual,
@@ -273,6 +402,10 @@ class LamportResidualRMSNorm:
             rows,
             route_weights,
             shared,
+            conv_delta,
+            conv_base,
+            conv_delta_stride_row,
+            conv_delta_stride_tap,
             # Unwritten without the FP8 outputs.
             fp8_out if fp8 else norm_out,
             fp8_scales_out if fp8 else norm_out,
@@ -282,14 +415,20 @@ class LamportResidualRMSNorm:
             EPS=eps,
             CHUNKS=self.CHUNKS,
             ELEMENTS_PER_THREAD=triton.next_power_of_2(
-                triton.cdiv(width, 64 * self.NUM_WARPS)
+                triton.cdiv(width, self.wave_size() * self.NUM_WARPS)
             ),
             NUM_WARPS=self.NUM_WARPS,
+            WAVE=self.wave_size(),
             PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
             WAIT_STORES=policy.wait_stores,
+            ADD_RESIDUAL=add_residual,
             MOE_COMBINE=moe_combine,
             TOP_K=top_k,
             HAS_SHARED=has_shared,
+            GROUPED_CONV=grouped_conv,
+            CONV_BLOCK_SIZE=conv_block_size,
+            CONV_GROUP_SIZE=conv_group_size,
+            CONV_TAPS=conv_taps,
             FP8_OUT=fp8,
             num_warps=self.NUM_WARPS,
         )
@@ -315,6 +454,10 @@ def _residual_rmsnorm_metadata(grid, kernel, args):
     if args["MOE_COMBINE"]:
         routes = args["TOP_K"] + int(args["HAS_SHARED"])
         combine_flops = 2 * elements * routes
+    elif args["GROUPED_CONV"]:
+        taps = args["CONV_TAPS"]
+        routes = taps
+        combine_flops = 3 * elements * taps
     fp8_bytes = 0
     fp8_flops = 0
     if args["FP8_OUT"]:
@@ -389,10 +532,80 @@ def _iris_moe_combine_pairs(
 
 
 @gluon.jit
+def _iris_grouped_conv_pairs(
+    input_ptr,
+    delta_ptr,
+    base_ptr,
+    row,
+    pair,
+    valid,
+    PAIRS: gl.constexpr,
+    delta_stride_row,
+    delta_stride_tap,
+    CONV_BLOCK_SIZE: gl.constexpr,
+    CONV_GROUP_SIZE: gl.constexpr,
+    CONV_TAPS: gl.constexpr,
+):
+    """DFlash2 grouped depthwise conv for one row's BF16 pair chunk.
+
+    Computes the same FP32 tap-order sum as ``_grouped_conv_kernel`` and
+    rounds once to BF16, returning packed uint32 BF16 pairs.
+    """
+    words = gl.pointer_type(gl.uint32)
+    input_words = input_ptr.to(words, bitcast=True)
+    base_words = base_ptr.to(words, bitcast=True)
+    position = row % CONV_BLOCK_SIZE
+    group = pair // (CONV_GROUP_SIZE // 2)
+    delta_row = delta_ptr + row.to(gl.int64) * delta_stride_row
+
+    base0 = gl.amd.cdna4.buffer_load(base_words, pair, mask=valid, other=0)
+    delta0 = gl.load(delta_row + group, mask=valid, other=0.0).to(gl.float32)
+    x0 = gl.amd.cdna4.buffer_load(input_words, row * PAIRS + pair, mask=valid, other=0)
+    acc_even = (
+        (base0 << 16).to(gl.float32, bitcast=True) + delta0
+    ) * (x0 << 16).to(gl.float32, bitcast=True)
+    acc_odd = (
+        (base0 & 0xFFFF0000).to(gl.float32, bitcast=True) + delta0
+    ) * (x0 & 0xFFFF0000).to(gl.float32, bitcast=True)
+
+    for tap in gl.static_range(1, CONV_TAPS):
+        if position >= tap:
+            b_t = gl.amd.cdna4.buffer_load(
+                base_words, tap * PAIRS + pair, mask=valid, other=0
+            )
+            d_t = gl.load(
+                delta_row + tap * delta_stride_tap + group, mask=valid, other=0.0
+            ).to(gl.float32)
+            x_t = gl.amd.cdna4.buffer_load(
+                input_words, (row - tap) * PAIRS + pair, mask=valid, other=0
+            )
+            acc_even += (
+                (b_t << 16).to(gl.float32, bitcast=True) + d_t
+            ) * (x_t << 16).to(gl.float32, bitcast=True)
+            acc_odd += (
+                (b_t & 0xFFFF0000).to(gl.float32, bitcast=True) + d_t
+            ) * (x_t & 0xFFFF0000).to(gl.float32, bitcast=True)
+    return _iris_pack_bf16x2(acc_even, acc_odd)
+
+
+@gluon.jit
+def _wave_any(flags, WAVE: gl.constexpr):
+    """Whether any lane of this wave holds a nonzero int32 flag."""
+    if WAVE == 32:
+        return _iris_subgroup_any_wave32(flags)
+    else:
+        return _iris_subgroup_any(flags)
+
+
+@gluon.jit
 def _iris_residual_rmsnorm_chunk(
     input_ptr,
     route_weights_ptr,
     shared_ptr,
+    conv_delta_ptr,
+    conv_base_ptr,
+    conv_delta_stride_row,
+    conv_delta_stride_tap,
     scatter_ptr,
     gather_ptr,
     heaps,
@@ -404,11 +617,16 @@ def _iris_residual_rmsnorm_chunk(
     MAX_LOCAL_ROWS: gl.constexpr,
     CHUNKS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WAVE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
     MOE_COMBINE: gl.constexpr,
     TOP_K: gl.constexpr,
     HAS_SHARED: gl.constexpr,
+    GROUPED_CONV: gl.constexpr,
+    CONV_BLOCK_SIZE: gl.constexpr,
+    CONV_GROUP_SIZE: gl.constexpr,
+    CONV_TAPS: gl.constexpr,
 ):
     """Send one column chunk of a row to its owner, or reduce it as the owner.
 
@@ -421,11 +639,11 @@ def _iris_residual_rmsnorm_chunk(
     WORLD_SIZE: gl.constexpr = len(heaps)
     PAIRS: gl.constexpr = WIDTH // 2
     CHUNK: gl.constexpr = PAIRS // CHUNKS
-    THREADS: gl.constexpr = 64 * NUM_WARPS
+    THREADS: gl.constexpr = WAVE * NUM_WARPS
     PEER_STRIDE: gl.constexpr = MAX_LOCAL_ROWS * PAIRS
     # One word per lane; chunks smaller than the workgroup leave lanes idle.
     gl.static_assert(CHUNK <= THREADS and CHUNK * CHUNKS == PAIRS)
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    layout: gl.constexpr = gl.BlockedLayout([1], [WAVE], [NUM_WARPS], [0])
     index = gl.arange(0, THREADS, layout=layout)
     valid = index < CHUNK
     pair = chunk * CHUNK + index
@@ -444,6 +662,21 @@ def _iris_residual_rmsnorm_chunk(
             PAIRS,
             TOP_K,
             HAS_SHARED,
+        )
+    elif GROUPED_CONV:
+        local = _iris_grouped_conv_pairs(
+            input_ptr,
+            conv_delta_ptr,
+            conv_base_ptr,
+            row,
+            pair,
+            valid,
+            PAIRS,
+            conv_delta_stride_row,
+            conv_delta_stride_tap,
+            CONV_BLOCK_SIZE,
+            CONV_GROUP_SIZE,
+            CONV_TAPS,
         )
     else:
         local = gl.amd.cdna4.buffer_load(
@@ -484,7 +717,7 @@ def _iris_residual_rmsnorm_chunk(
                 # Payload words never carry negative zero in the high half.
                 missing |= ((arrived >> 16) == 0x8000).to(gl.int32)
             received = loaded
-            waiting = _iris_subgroup_any(missing)
+            waiting = _wave_any(missing, WAVE)
         # Widening BF16 to FP32 places its bits in the high half of the word.
         for peer in gl.static_range(0, WORLD_SIZE):
             if peer == RANK:
@@ -580,6 +813,8 @@ def _iris_residual_rmsnorm_finish(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WAVE: gl.constexpr,
+    ADD_RESIDUAL: gl.constexpr,
     FP8_OUT: gl.constexpr,
 ):
     """Wait for a reduced row, then add the residual and normalize it.
@@ -590,23 +825,24 @@ def _iris_residual_rmsnorm_finish(
     128-column group (``_iris_fp8_group_quantize``).
     """
     PAIRS: gl.constexpr = WIDTH // 2
-    THREADS: gl.constexpr = 64 * NUM_WARPS
+    THREADS: gl.constexpr = WAVE * NUM_WARPS
     BLOCK: gl.constexpr = THREADS * ELEMENTS_PER_THREAD
     WORDS: gl.constexpr = ELEMENTS_PER_THREAD // 2
     gl.static_assert(WIDTH <= BLOCK)
     layout: gl.constexpr = gl.BlockedLayout(
-        [ELEMENTS_PER_THREAD], [64], [NUM_WARPS], [0]
+        [ELEMENTS_PER_THREAD], [WAVE], [NUM_WARPS], [0]
     )
     word_layout: gl.constexpr = gl.BlockedLayout(
-        [1, WORDS], [64, 1], [NUM_WARPS, 1], [1, 0]
+        [1, WORDS], [WAVE, 1], [NUM_WARPS, 1], [1, 0]
     )
     # Overlap the residual and weight reads with the wait.
     columns = gl.arange(0, BLOCK, layout=layout)
     in_row = columns < WIDTH
     offsets = row * WIDTH + columns
-    residual = gl.amd.cdna4.buffer_load(
-        residual_ptr, offsets, mask=in_row, other=0.0
-    ).to(gl.float32)
+    if ADD_RESIDUAL:
+        residual = gl.amd.cdna4.buffer_load(
+            residual_ptr, offsets, mask=in_row, other=0.0
+        ).to(gl.float32)
     weight = gl.amd.cdna4.buffer_load(weight_ptr, columns, mask=in_row, other=0.0).to(
         gl.float32
     )
@@ -620,7 +856,7 @@ def _iris_residual_rmsnorm_finish(
         mailbox, word_offsets, mask=pair_in_row, other=0, cache=".cv"
     )
     missing = gl.max(((words >> 16) == 0x8000).to(gl.int32), 1)
-    while _iris_subgroup_any(missing):
+    while _wave_any(missing, WAVE):
         words = gl.amd.cdna4.buffer_load(
             mailbox, word_offsets, mask=pair_in_row, other=0, cache=".cv"
         )
@@ -635,10 +871,13 @@ def _iris_residual_rmsnorm_finish(
     even = (words << 16).to(gl.float32, bitcast=True)
     odd = (words & 0xFFFF0000).to(gl.float32, bitcast=True)
     reduced = gl.convert_layout(gl.reshape(gl.join(even, odd), [BLOCK]), layout)
-    total = reduced + residual
-    gl.amd.cdna4.buffer_store(
-        total.to(gl.bfloat16), residual_out_ptr, offsets, mask=in_row
-    )
+    if ADD_RESIDUAL:
+        total = reduced + residual
+        gl.amd.cdna4.buffer_store(
+            total.to(gl.bfloat16), residual_out_ptr, offsets, mask=in_row
+        )
+    else:
+        total = reduced
     total *= gl.rsqrt(gl.sum(total * total, 0) / WIDTH + EPS)
     normed = (total * weight).to(gl.bfloat16)
     gl.amd.cdna4.buffer_store(normed, norm_out_ptr, offsets, mask=in_row)
@@ -648,7 +887,10 @@ def _iris_residual_rmsnorm_finish(
         )
 
 
-@gluon.jit(launch_metadata=_residual_rmsnorm_metadata, do_not_specialize=["rows"])
+@gluon.jit(
+    launch_metadata=_residual_rmsnorm_metadata,
+    do_not_specialize=["rows", "conv_delta_stride_row", "conv_delta_stride_tap"],
+)
 def iris_lamport_residual_rmsnorm(
     input_ptr,
     residual_ptr,
@@ -661,6 +903,10 @@ def iris_lamport_residual_rmsnorm(
     rows,
     route_weights_ptr,
     shared_ptr,
+    conv_delta_ptr,
+    conv_base_ptr,
+    conv_delta_stride_row,
+    conv_delta_stride_tap,
     fp8_out_ptr,
     fp8_scales_ptr,
     RANK: gl.constexpr,
@@ -670,11 +916,17 @@ def iris_lamport_residual_rmsnorm(
     CHUNKS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    WAVE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
+    ADD_RESIDUAL: gl.constexpr,
     MOE_COMBINE: gl.constexpr,
     TOP_K: gl.constexpr,
     HAS_SHARED: gl.constexpr,
+    GROUPED_CONV: gl.constexpr,
+    CONV_BLOCK_SIZE: gl.constexpr,
+    CONV_GROUP_SIZE: gl.constexpr,
+    CONV_TAPS: gl.constexpr,
     FP8_OUT: gl.constexpr,
 ):
     """All-reduce BF16 rows across TP4/TP8, then add the residual and RMSNorm.
@@ -710,6 +962,8 @@ def iris_lamport_residual_rmsnorm(
             EPS,
             ELEMENTS_PER_THREAD,
             NUM_WARPS,
+            WAVE,
+            ADD_RESIDUAL,
             FP8_OUT,
         )
     else:
@@ -717,6 +971,10 @@ def iris_lamport_residual_rmsnorm(
             input_ptr,
             route_weights_ptr,
             shared_ptr,
+            conv_delta_ptr,
+            conv_base_ptr,
+            conv_delta_stride_row,
+            conv_delta_stride_tap,
             scatter_ptr,
             gather_ptr,
             heaps,
@@ -728,9 +986,14 @@ def iris_lamport_residual_rmsnorm(
             MAX_LOCAL_ROWS,
             CHUNKS,
             NUM_WARPS,
+            WAVE,
             PEER_SIGNAL_STORE_CACHE,
             WAIT_STORES,
             MOE_COMBINE,
             TOP_K,
             HAS_SHARED,
+            GROUPED_CONV,
+            CONV_BLOCK_SIZE,
+            CONV_GROUP_SIZE,
+            CONV_TAPS,
         )

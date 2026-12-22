@@ -780,14 +780,20 @@ def test_iris_lamport_allreduce_row_count(moe):
 
 
 # The plain reduction, the one that folds GLM-5's TP8 MoE finalize (top-8
-# routes and a shared expert) into its read of the partial, and the one that
-# also writes the norm as FP8 codes and per-128 group scales.
+# routes and a shared expert) into its read of the partial, the one that
+# also writes the norm as FP8 codes and per-128 group scales, and the one
+# that computes the DFlash2 grouped conv of its partial first.
 @pytest.mark.parametrize(
-    "moe_combine,fp8_out",
-    [(None, False), ((8, True), False), (None, True)],
-    ids=["plain", "moe_combine", "fp8_out"],
+    "moe_combine,fp8_out,grouped_conv",
+    [
+        (None, False, False),
+        ((8, True), False, False),
+        (None, True, False),
+        (None, False, True),
+    ],
+    ids=["plain", "moe_combine", "fp8_out", "grouped_conv"],
 )
-def test_iris_lamport_residual_rmsnorm_row_count(moe_combine, fp8_out):
+def test_iris_lamport_residual_rmsnorm_row_count(moe_combine, fp8_out, grouped_conv):
     pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
@@ -809,14 +815,24 @@ def test_iris_lamport_residual_rmsnorm_row_count(moe_combine, fp8_out):
     codes = torch.empty(width, device=DEVICE, dtype=torch.float8_e4m3fn)
     scales = torch.empty(width // 128, device=DEVICE, dtype=torch.float32)
     fp8_outputs = (codes, scales) if fp8_out else (data, data)
+    # The conv's delta rows are a slice of a larger buffer, so their strides
+    # follow the batch like the row count does.
+    block_size, group_size, taps = 8, 128, 3
+    conv_base = torch.empty(taps * width, device=DEVICE, dtype=torch.bfloat16)
 
     def compile_for(rows):
+        stride_tap = width // group_size if grouped_conv else 0
+        stride_row = (taps + rows % 2) * stride_tap
         iris_lamport_residual_rmsnorm.warmup(
             *(data,) * 7,
             heaps,
             rows,
             data,
             data,
+            data,
+            conv_base if grouped_conv else data,
+            stride_row,
+            stride_tap,
             *fp8_outputs,
             RANK=0,
             WIDTH=width,
@@ -825,11 +841,17 @@ def test_iris_lamport_residual_rmsnorm_row_count(moe_combine, fp8_out):
             CHUNKS=LamportResidualRMSNorm.CHUNKS,
             ELEMENTS_PER_THREAD=8,
             NUM_WARPS=LamportResidualRMSNorm.NUM_WARPS,
+            WAVE=LamportResidualRMSNorm.wave_size(),
             PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
             WAIT_STORES=policy.wait_stores,
+            ADD_RESIDUAL=True,
             MOE_COMBINE=moe_combine is not None,
             TOP_K=top_k,
             HAS_SHARED=has_shared,
+            GROUPED_CONV=grouped_conv,
+            CONV_BLOCK_SIZE=block_size if grouped_conv else 1,
+            CONV_GROUP_SIZE=group_size if grouped_conv else 2,
+            CONV_TAPS=taps if grouped_conv else 1,
             FP8_OUT=fp8_out,
             num_warps=LamportResidualRMSNorm.NUM_WARPS,
             grid=(1,),

@@ -285,10 +285,11 @@ def _routed_lamport():
     return _compile_gfx950(fn, types, constexprs, 1)
 
 
-def _residual_rmsnorm(moe_combine_fp8: bool):
-    # The plain all-reduce + RMSNorm passes placeholders for the unread MoE
-    # and FP8 operands, as its launcher does; the other variant finalizes a
-    # MoE layer's deferred routes and also writes the FP8 group codes.
+def _residual_rmsnorm(moe_combine_fp8: bool, grouped_conv: bool):
+    # The plain all-reduce + RMSNorm passes placeholders for the unread MoE,
+    # conv and FP8 operands, as its launcher does; one variant finalizes a
+    # MoE layer's deferred routes and also writes the FP8 group codes, the
+    # other computes the DFlash2 grouped conv of its partial first.
     from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         iris_lamport_residual_rmsnorm as fn,
@@ -307,6 +308,10 @@ def _residual_rmsnorm(moe_combine_fp8: bool):
         "rows": "i32",
         "route_weights_ptr": "*fp32" if moe_combine_fp8 else "*bf16",
         "shared_ptr": "*bf16",
+        "conv_delta_ptr": "*bf16",
+        "conv_base_ptr": "*bf16",
+        "conv_delta_stride_row": "i32",
+        "conv_delta_stride_tap": "i32",
         "fp8_out_ptr": "*fp8e4nv" if moe_combine_fp8 else "*bf16",
         "fp8_scales_ptr": "*fp32" if moe_combine_fp8 else "*bf16",
     }
@@ -318,14 +323,26 @@ def _residual_rmsnorm(moe_combine_fp8: bool):
         CHUNKS=8,
         ELEMENTS_PER_THREAD=8,
         NUM_WARPS=16,
+        WAVE=64,
         PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
         WAIT_STORES=policy.wait_stores,
+        ADD_RESIDUAL=True,
         MOE_COMBINE=moe_combine_fp8,
         TOP_K=8 if moe_combine_fp8 else 1,
         HAS_SHARED=moe_combine_fp8,
+        GROUPED_CONV=grouped_conv,
+        CONV_BLOCK_SIZE=8 if grouped_conv else 1,
+        CONV_GROUP_SIZE=128 if grouped_conv else 2,
+        CONV_TAPS=3 if grouped_conv else 1,
         FP8_OUT=moe_combine_fp8,
     )
-    return _compile_gfx950(fn, types, constexprs, 16, unspecialized=("rows",))
+    return _compile_gfx950(
+        fn,
+        types,
+        constexprs,
+        16,
+        unspecialized=("rows", "conv_delta_stride_row", "conv_delta_stride_tap"),
+    )
 
 
 def _rows_gemv(rows):
@@ -837,8 +854,9 @@ VARIANTS = {
     "sliding_tail-rows16": lambda: _sliding_tail(16),
     "attntail_lamport": _attntail_lamport,
     "routed_lamport": _routed_lamport,
-    "residual_rmsnorm": lambda: _residual_rmsnorm(False),
-    "residual_rmsnorm-moe_combine_fp8": lambda: _residual_rmsnorm(True),
+    "residual_rmsnorm": lambda: _residual_rmsnorm(False, False),
+    "residual_rmsnorm-moe_combine_fp8": lambda: _residual_rmsnorm(True, False),
+    "residual_rmsnorm-grouped_conv": lambda: _residual_rmsnorm(False, True),
     "rows_gemv-rows4": lambda: _rows_gemv(4),
     "moetail_fused-rows8": _moetail_fused,
     "moetail_columns-rows16": _moetail_columns,

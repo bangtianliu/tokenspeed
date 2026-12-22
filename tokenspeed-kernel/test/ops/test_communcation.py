@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.communication.iris import (
     create_iris_state,
     iris_all_reduce,
     iris_lamport_residual_rmsnorm_supported,
+    iris_lamport_residual_rmsnorm_supported_for_draft,
 )
 from tokenspeed_kernel.ops.communication.triton import (
     MulticastRows,
@@ -50,9 +51,31 @@ def get_open_port() -> int:
 
 
 def test_lamport_residual_rmsnorm_supported_only_on_cdna4():
-    """The predicate answers on every platform, though only ROCm installs Iris."""
+    """The generic predicate answers on every platform, though only ROCm
+    installs Iris: gfx950 only (gfx1250's generic fusion keeps its own paths)."""
     supported = iris_lamport_residual_rmsnorm_supported(4, 8192, torch.bfloat16)
     assert supported == current_platform().is_cdna4
+
+
+def test_lamport_residual_rmsnorm_supported_for_draft_on_cdna4_and_cdna5():
+    """The draft's predicate: gfx950's wave64 layouts cover 2048 to 16384
+    columns, gfx1250's wave32 1024 to 8192."""
+    platform = current_platform()
+    for width, cdna4, cdna5 in (
+        (1024, False, True),
+        (8192, True, True),
+        (16384, True, False),
+    ):
+        supported = iris_lamport_residual_rmsnorm_supported_for_draft(
+            4, width, torch.bfloat16
+        )
+        assert supported == (
+            (platform.is_cdna4 and cdna4) or (platform.is_cdna5 and cdna5)
+        ), width
+    assert not iris_lamport_residual_rmsnorm_supported_for_draft(4, 8192, torch.float16)
+    assert not iris_lamport_residual_rmsnorm_supported_for_draft(
+        2, 8192, torch.bfloat16
+    )
 
 
 def test_alloc_symm_escapes_inference_mode(monkeypatch):
