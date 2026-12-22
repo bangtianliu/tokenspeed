@@ -742,12 +742,13 @@ def _matmul_launch_metadata(grid, kernel, args):
     }
 
 
-# The routed row count and the block schedule's row (its stride follows the
-# gate count) change with every batch; only masks and scalar loads use them,
-# so their alignment classes would add binaries startup cannot cover.
+# The routed row count, the row-tile count and the block schedule's row (its
+# stride follows the gate count) change with every batch; only masks, program
+# id arithmetic and scalar loads use them, so their alignment classes would add
+# binaries startup cannot cover.
 @gluon.jit(
     launch_metadata=_matmul_launch_metadata,
-    do_not_specialize=["M", "writeback_size"],
+    do_not_specialize=["M", "writeback_size", "grid_m"],
     do_not_specialize_on_alignment=["XBlockSchedule"],
 )
 def _matmul(
@@ -3408,6 +3409,13 @@ def _decode_down_n_tiles(
 # 15.8 (4), 32 rows 20.9 -> 18.75 (8). Eight programs per CU lost at every
 # size (16 rows with 2 tiles 13.0, 32 rows with 4 tiles 23.5).
 _DECODE_MXFP4_DOWN_PROGRAMS_PER_CU = 4
+# Once the routes outnumber the experts, nearly every expert is busy and the
+# grid is dense: more resident programs then hide HBM latency better than
+# longer TDM rings do. Muse Spark TP4 (256 experts, uniform routes, graph
+# replay, us, 8 -> 2 tiles): 64 tokens 97.5 -> 92.2, 128 tokens 109.5 -> 104.7,
+# 256 tokens 115.1 -> 110.1. At 32 tokens (routes = experts) 8 tiles stay
+# best, 70.2 vs 71.2 with 2.
+_DECODE_MXFP4_DOWN_DENSE_PROGRAMS_PER_CU = 16
 
 
 def _decode_mxfp4_down_n_tiles(
@@ -3415,17 +3423,20 @@ def _decode_mxfp4_down_n_tiles(
 ) -> int:
     """N tiles per program of a decode down projection with MXFP4
     activations: the largest power of two that keeps the launched grid at
-    ``_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU`` programs per CU or more, at most
-    the projection's N tiles."""
+    ``_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU`` programs per CU or more, or at
+    ``_DECODE_MXFP4_DOWN_DENSE_PROGRAMS_PER_CU`` once the ``rows`` routes
+    outnumber the experts, at most the projection's N tiles."""
+    programs_per_cu = (
+        _DECODE_MXFP4_DOWN_PROGRAMS_PER_CU
+        if rows <= num_experts
+        else _DECODE_MXFP4_DOWN_DENSE_PROGRAMS_PER_CU
+    )
     block_m = _resolve_block_m(True, rows, num_experts)
     tiles = triton.cdiv(n, block_n)
     programs = RaggedTensorMetadata.n_blocks(num_experts, rows, block_m) * tiles
     cus = torch.cuda.get_device_properties(device).multi_processor_count
     n_tiles = 1
-    while (
-        2 * n_tiles <= tiles
-        and programs >= 2 * n_tiles * _DECODE_MXFP4_DOWN_PROGRAMS_PER_CU * cus
-    ):
+    while 2 * n_tiles <= tiles and programs >= 2 * n_tiles * programs_per_cu * cus:
         n_tiles *= 2
     return n_tiles
 

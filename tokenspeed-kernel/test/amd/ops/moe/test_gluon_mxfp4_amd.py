@@ -1813,6 +1813,26 @@ def test_gfx1250_mxfp4_decode_down_n_tiles_keep_four_programs_per_cu(
     )
 
 
+@pytest.mark.parametrize(
+    "num_tokens,n_tiles", [(8, 2), (16, 4), (32, 8), (64, 2), (128, 2), (256, 2)]
+)
+def test_gfx1250_mxfp4_decode_down_n_tiles_at_muse_spark_shapes(
+    num_tokens: int, n_tiles: int
+) -> None:
+    """Muse Spark TP4 down projection (256 experts, top 8, N 4096): sparse
+    grids pair up to four programs per CU; once the routes outnumber the
+    experts the grid keeps sixteen."""
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE decode kernel")
+    device = torch.device("cuda")
+    if torch.cuda.get_device_properties(device).multi_processor_count != 256:
+        pytest.skip("the expected tiles are for a 256-CU gfx1250")
+    assert (
+        gfx1250_fused._decode_mxfp4_down_n_tiles(num_tokens * 8, 256, 4096, 128, device)
+        == n_tiles
+    )
+
+
 @pytest.mark.parametrize("num_tokens", [8, 16])
 def test_gfx1250_mxfp4_decode_paired_down_tiles_match_single(
     monkeypatch: pytest.MonkeyPatch, num_tokens: int
@@ -1838,9 +1858,11 @@ def test_gfx1250_mxfp4_decode_paired_down_tiles_match_single(
     topk_ids = topk_ids.to(torch.int32)
 
     def run(programs_per_cu: int, n_tiles: int) -> torch.Tensor:
-        monkeypatch.setattr(
-            gfx1250_fused, "_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU", programs_per_cu
-        )
+        for target in (
+            "_DECODE_MXFP4_DOWN_PROGRAMS_PER_CU",
+            "_DECODE_MXFP4_DOWN_DENSE_PROGRAMS_PER_CU",
+        ):
+            monkeypatch.setattr(gfx1250_fused, target, programs_per_cu)
         assert (
             gfx1250_fused._decode_mxfp4_down_n_tiles(
                 num_tokens * top_k, num_experts, hidden_size, 128, hidden_states.device
@@ -2007,6 +2029,62 @@ def test_gfx1250_prefill_warmup_counts_leave_nothing_to_compile() -> None:
         run(num_tokens)
     with assert_no_triton_compile(gfx1250_fused._matmul):
         for num_tokens in (min_prefill + 5, 300, 511, 512, warm_tokens - 1):
+            run(num_tokens)
+    torch.cuda.synchronize()
+
+
+def test_gfx1250_prefill_moe_reuses_binary_across_row_tile_counts() -> None:
+    """The row-tile count ``grid_m`` follows the batch, so it must not select a binary.
+
+    Traffic only reaches some ``grid_m`` alignment classes, so the sweep drives
+    ``grid_m`` directly: a fixed row tile and token counts whose tile counts are
+    and are not multiples of 16.
+    """
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE kernel")
+    generator = torch.Generator(device="cuda").manual_seed(20261221)
+    hidden_size, intermediate_size, num_experts, top_k = 1024, 512, 8, 2
+    block_m = 64
+    raw = make_mxfp4_moe_weights(num_experts, hidden_size, intermediate_size, generator)
+    module = _make_mxfp4_moe_module(raw)
+    preprocess_gluon_mxfp4_gfx1250_moe_weights({}, module)
+
+    def run(num_tokens: int) -> None:
+        hidden_states = torch.randn(
+            num_tokens,
+            hidden_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=generator,
+        )
+        scores = torch.rand(num_tokens, num_experts, device="cuda", generator=generator)
+        topk_weights, topk_ids = scores.topk(top_k, dim=-1)
+        _gfx1250_static_moe(
+            hidden_states,
+            topk_weights,
+            topk_ids.to(torch.int32),
+            module.w13_weight_triton_tensor,
+            module.w2_weight_triton_tensor,
+            w13_mx_scale=module.w13_precision_config.b_mx_scale,
+            w2_mx_scale=module.w2_precision_config.b_mx_scale,
+            decode=False,
+            block_m=block_m,
+            activation_dtype="mxfp4",
+            do_finalize=False,
+        )
+
+    def row_tiles(num_tokens: int) -> int:
+        return gfx1250_fused.RaggedTensorMetadata.n_blocks(
+            num_experts, num_tokens * top_k, block_m
+        )
+
+    warm_tokens = 250
+    sweep = (270, 300, 790, 251)
+    assert row_tiles(warm_tokens) % 16 != 0
+    assert {row_tiles(n) for n in sweep} >= {16, 17, 32}
+    run(warm_tokens)
+    with assert_no_triton_compile(gfx1250_fused._matmul):
+        for num_tokens in sweep:
             run(num_tokens)
     torch.cuda.synchronize()
 
