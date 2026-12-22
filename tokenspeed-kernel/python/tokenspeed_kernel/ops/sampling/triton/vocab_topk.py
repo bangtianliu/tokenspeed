@@ -50,6 +50,7 @@ from tokenspeed_kernel.signature import format_signatures
 __all__ = [
     "triton_vocab_shard_topk",
     "triton_vocab_topk_merge",
+    "triton_vocab_topk_merge_verify_stop",
 ]
 
 # ``softcap_form`` of ``vocab_shard_topk`` as the kernel's SOFTCAP.
@@ -518,4 +519,263 @@ def _launch_merge(
         SOFTCAP=softcap is not None,
         NAN_LAST=nan_policy == "ignore",
         num_warps=1 if blocks * k <= 256 else 4,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "bs",
+        "stride_rank",
+        "stride_row",
+        "predicts_stride",
+        "accept_index_row_stride",
+        "accept_index_col_stride",
+        "accept_token_num_stride",
+        "candidates_row_stride",
+        "candidates_col_stride",
+        "synthetic_lengths_stride",
+        "padding_index",
+    ]
+)
+def _vocab_topk_merge_verify_stop_kernel(
+    pairs_ptr,
+    candidates_ptr,
+    synthetic_lengths_ptr,
+    predicts_ptr,
+    accept_index_ptr,
+    accept_token_num_ptr,
+    req_pool_indices_ptr,
+    valid_cache_lengths_ptr,
+    stop_token_ids_ptr,
+    token_limits_ptr,
+    stopped_ptr,
+    request_ends_ptr,
+    bs,
+    stride_rank,
+    stride_row,
+    predicts_stride,
+    accept_index_row_stride,
+    accept_index_col_stride,
+    accept_token_num_stride,
+    candidates_row_stride,
+    candidates_col_stride,
+    synthetic_lengths_stride,
+    padding_index,
+    RANKS: tl.constexpr,
+    RANKS_PAD: tl.constexpr,
+    NUM_DRAFT_TOKENS: tl.constexpr,
+    WIDTH_PAD: tl.constexpr,
+    NUM_STOP_IDS: tl.constexpr,
+    HAS_SYNTHETIC: tl.constexpr,
+    ENDED: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    if req >= bs:
+        return
+    base = req * NUM_DRAFT_TOKENS
+    stride_rank64 = stride_rank.to(tl.int64)
+    stride_row64 = stride_row.to(tl.int64)
+    rank_idx = tl.arange(0, RANKS_PAD)
+    rank_valid = rank_idx < RANKS
+
+    # Stage 1 + 2: parallel 2D load of all WIDTH x RANKS (value, id) pairs (512 B)
+    # and register-only rank reduction + vectorized greedy chain verify.
+    # Exact _ordered_key32 NAN_LAST=True tie-breaking: lowest rank wins, all-NaN -> -1.
+    cols = tl.arange(0, WIDTH_PAD)
+    in_width = cols < NUM_DRAFT_TOKENS
+    cand_row_base = req * candidates_row_stride.to(tl.int64)
+    cand_col64 = candidates_col_stride.to(tl.int64)
+    pred_stride64 = predicts_stride.to(tl.int64)
+    aidx_row_base = req * accept_index_row_stride.to(tl.int64)
+    aidx_col64 = accept_index_col_stride.to(tl.int64)
+
+    if HAS_SYNTHETIC:
+        length = tl.minimum(
+            tl.load(
+                synthetic_lengths_ptr + req * synthetic_lengths_stride.to(tl.int64)
+            ).to(tl.int32),
+            NUM_DRAFT_TOKENS,
+        )
+        row_b = base + (length - 1).to(tl.int64)
+        pair_b = pairs_ptr + row_b * stride_row64 + rank_idx.to(tl.int64) * stride_rank64
+        # A zero-length row has no bonus token. Its index would be -1
+        # on the first request, even when the outputs are all masked.
+        has_bonus = rank_valid & (length > 0)
+        val_b = tl.load(pair_b, mask=has_bonus, other=0.0)
+        tok_b = tl.load(pair_b + 1, mask=has_bonus, other=0.0)
+        key_b = (_ordered_key32(val_b, True) << 16) | (RANKS_PAD - 1 - rank_idx)
+        key_b = tl.where(rank_valid, key_b, -1)
+        best_key_b = tl.max(key_b, axis=0)
+        win_b = rank_valid & (key_b == best_key_b)
+        win_b_nan = tl.max(tl.where(win_b, (val_b != val_b).to(tl.int32), 0), axis=0) != 0
+        win_b_tok = tl.sum(tl.where(win_b, tok_b, 0.0).to(tl.int32), axis=0)
+        synth_target = tl.where(win_b_nan, -1, win_b_tok)
+
+        is_prefix = cols < (length - 1)
+        draft_vec = tl.load(
+            candidates_ptr + cand_row_base + (cols + 1).to(tl.int64) * cand_col64,
+            mask=is_prefix & in_width,
+            other=0,
+        ).to(tl.int32)
+        tokens = tl.where(
+            is_prefix, draft_vec, tl.where(cols == (length - 1), synth_target, 0)
+        )
+        tl.store(
+            predicts_ptr + (base + cols.to(tl.int64)) * pred_stride64,
+            tokens,
+            mask=in_width,
+        )
+        idx_vec = tl.where(cols < length, (base + cols.to(tl.int64)).to(tl.int32), -1)
+        tl.store(
+            accept_index_ptr + aidx_row_base + cols.to(tl.int64) * aidx_col64,
+            idx_vec,
+            mask=in_width,
+        )
+        accepted = length
+    else:
+        valid_2d = in_width[:, None] & rank_valid[None, :]
+        pair_ptrs = (
+            pairs_ptr
+            + (base + cols.to(tl.int64))[:, None] * stride_row64
+            + rank_idx.to(tl.int64)[None, :] * stride_rank64
+        )
+        vals_2d = tl.load(pair_ptrs, mask=valid_2d, other=0.0)
+        toks_2d = tl.load(pair_ptrs + 1, mask=valid_2d, other=0.0)
+        keys_2d = (_ordered_key32(vals_2d, True) << 16) | (
+            RANKS_PAD - 1 - rank_idx[None, :]
+        )
+        keys_2d = tl.where(valid_2d, keys_2d, -1)
+        best_keys = tl.max(keys_2d, axis=1)
+        win_2d = valid_2d & (keys_2d == best_keys[:, None])
+        win_nan = (
+            tl.max(tl.where(win_2d, (vals_2d != vals_2d).to(tl.int32), 0), axis=1) != 0
+        )
+        win_tok = tl.sum(tl.where(win_2d, toks_2d, 0.0).to(tl.int32), axis=1)
+        tokens = tl.where(win_nan, -1, win_tok)
+
+        cand_next = tl.load(
+            candidates_ptr + cand_row_base + (cols + 1).to(tl.int64) * cand_col64,
+            mask=cols < (NUM_DRAFT_TOKENS - 1),
+            other=0,
+        ).to(tl.int32)
+        matches = (cols < (NUM_DRAFT_TOKENS - 1)) & (tokens == cand_next)
+        first_mismatch = tl.min(
+            tl.where(matches, NUM_DRAFT_TOKENS - 1, cols),
+            axis=0,
+        )
+        accepted = first_mismatch + 1
+
+        tl.store(
+            predicts_ptr + (base + cols.to(tl.int64)) * pred_stride64,
+            tokens,
+            mask=in_width,
+        )
+        idx_vec = tl.where(
+            cols <= first_mismatch, (base + cols.to(tl.int64)).to(tl.int32), -1
+        )
+        tl.store(
+            accept_index_ptr + aidx_row_base + cols.to(tl.int64) * aidx_col64,
+            idx_vec,
+            mask=in_width,
+        )
+
+    # Stage 3: apply_stop_conditions (decode rows: num_extends == 0, num_prefill_outputs == 0).
+    # Uses the register vector `tokens` populated above (no cross-lane global reload).
+    slot = tl.load(req_pool_indices_ptr + req).to(tl.int64)
+    live = slot != padding_index.to(tl.int64)
+    valid = tl.load(valid_cache_lengths_ptr + slot, mask=live, other=0).to(tl.int32)
+    limit = tl.load(token_limits_ptr + slot, mask=live, other=0).to(tl.int32)
+
+    col_mask = live & (cols < NUM_DRAFT_TOKENS)
+    tokens = tl.where(col_mask, tokens, -1)
+    is_stop = tl.zeros((WIDTH_PAD,), dtype=tl.int1)
+    for k in tl.static_range(NUM_STOP_IDS):
+        stop_id = tl.load(
+            stop_token_ids_ptr + slot * NUM_STOP_IDS + k, mask=live, other=-1
+        ).to(tl.int32)
+        is_stop = is_stop | ((tokens == stop_id) & (stop_id >= 0))
+
+    first_stop = tl.min(
+        tl.where(is_stop & (cols < accepted), cols, WIDTH_PAD),
+        axis=0,
+    )
+    budget = tl.maximum(limit - valid - 1, 0)
+    kept = tl.minimum(tl.minimum(accepted, first_stop + 1), budget)
+    already_stopped = tl.load(stopped_ptr + slot, mask=live, other=0) != 0
+    decode_stops = already_stopped | (first_stop < kept) | (kept >= budget)
+    kept = tl.where(already_stopped, 0, kept)
+
+    out_len = tl.where(live, kept, accepted)
+    tl.store(
+        accept_token_num_ptr + req * accept_token_num_stride.to(tl.int64),
+        out_len,
+    )
+    tl.store(stopped_ptr + slot, decode_stops.to(tl.int1), mask=live)
+    tl.store(request_ends_ptr + req, tl.where(live & decode_stops, ENDED, 0))
+
+
+@register_kernel(
+    "sampling",
+    "vocab_topk_merge_verify_stop",
+    name="triton_vocab_topk_merge_verify_stop",
+    solution="triton",
+    signatures=format_signatures("pairs", "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def triton_vocab_topk_merge_verify_stop(
+    pairs: torch.Tensor,
+    candidates: torch.Tensor,
+    synthetic_lengths: torch.Tensor | None,
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_lengths: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    stop_token_ids: torch.Tensor,
+    token_limits: torch.Tensor,
+    stopped: torch.Tensor,
+    request_ends: torch.Tensor,
+    padding_index: int,
+    ended_code: int,
+) -> None:
+    """Fused global top-1 vocab-shard merge + greedy chain verify + decode stop conditions."""
+    bs, num_draft_tokens = candidates.shape
+    if bs == 0:
+        return
+    ranks = pairs.shape[0]
+    num_stop_ids = stop_token_ids.shape[1]
+    synth_ptr = synthetic_lengths if synthetic_lengths is not None else accept_lengths
+    synth_stride = synthetic_lengths.stride(0) if synthetic_lengths is not None else 1
+    _vocab_topk_merge_verify_stop_kernel[(bs,)](
+        pairs,
+        candidates,
+        synth_ptr,
+        predicts,
+        accept_index,
+        accept_lengths,
+        req_pool_indices,
+        valid_cache_lengths,
+        stop_token_ids,
+        token_limits,
+        stopped,
+        request_ends,
+        bs,
+        pairs.stride(0),
+        pairs.stride(1),
+        predicts.stride(0),
+        accept_index.stride(0),
+        accept_index.stride(1),
+        accept_lengths.stride(0),
+        candidates.stride(0),
+        candidates.stride(1),
+        synth_stride,
+        padding_index,
+        RANKS=ranks,
+        RANKS_PAD=triton.next_power_of_2(max(ranks, 1)),
+        NUM_DRAFT_TOKENS=num_draft_tokens,
+        WIDTH_PAD=triton.next_power_of_2(max(num_draft_tokens, 1)),
+        NUM_STOP_IDS=num_stop_ids,
+        HAS_SYNTHETIC=synthetic_lengths is not None,
+        ENDED=ended_code,
+        num_warps=1,
     )

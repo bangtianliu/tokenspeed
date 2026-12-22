@@ -196,6 +196,32 @@ class SampledVocabShard:
                     gathered[nxt, :, width : width + reach - nxt * shard]
                 )
 
+    def gather_top1(
+        self,
+        vocab_mask: torch.Tensor | None,
+        staged: torch.Tensor,
+        landing: torch.Tensor,
+    ) -> torch.Tensor:
+        """Select each shard's top-1 pair and all-gather across TP ranks.
+
+        Returns the ``[tp_size, rows, 2]`` fp32 view consumed by
+        ``vocab_topk_merge_verify_stop`` (V1).
+        """
+        vocab_shard_topk(
+            self.logits[:, : self.columns],
+            1,
+            self.logit_scale,
+            self.vocab_start,
+            staged[:, :2],
+            softcap=self.softcap,
+            softcap_form=self.softcap_form,
+            vocab_mask=vocab_mask,
+            values_out=None,
+            halo_out=None,
+            nan_policy="ignore",
+        )
+        return gather_topk_pairs(staged, landing, self.tp_size, self.tp_group)[:, :, :2]
+
     def logprob_halo(self, vocab_size: int) -> int:
         """Columns of the next shard :meth:`top_k` gathers for
         :meth:`token_logprobs` over a ``vocab_size`` vocabulary."""

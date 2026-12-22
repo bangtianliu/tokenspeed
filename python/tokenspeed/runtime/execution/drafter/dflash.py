@@ -1588,6 +1588,7 @@ class DFlash(BaseDrafter):
         self,
         current_tokens: torch.Tensor,
         prepared: bool = False,
+        metadata_published: bool = False,
     ) -> torch.Tensor:
         bs = current_tokens.shape[0]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
@@ -1611,29 +1612,30 @@ class DFlash(BaseDrafter):
         # MLA block rows are all decode rows. Treating them as extends makes
         # MLA backends slice the entire block out of their decode metadata.
         metadata_num_extends = 0 if self.attention_kind == "kimi_mla" else bs
-        if not is_capturing:
-            # Same unified refresh the wrapper's decode path uses; a captured
-            # graph instead re-derives the block-end seq_lens in-graph.
-            self.attn_backend.refresh_decode_metadata(
-                bs,
-                bs,
-                req_pool_indices,
-                seq_lens_after,
-                forward_mode=ForwardMode.DECODE,
-                block_tables=self.round_block_tables,
-                num_extends=metadata_num_extends,
+        if not metadata_published:
+            if not is_capturing:
+                # Same unified refresh the wrapper's decode path uses; a captured
+                # graph instead re-derives the block-end seq_lens in-graph.
+                self.attn_backend.refresh_decode_metadata(
+                    bs,
+                    bs,
+                    req_pool_indices,
+                    seq_lens_after,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables=self.round_block_tables,
+                    num_extends=metadata_num_extends,
+                )
+            else:
+                self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
+            # The block's write window (draft_query_width slots per request at
+            # prefix..prefix+width-1). Published AFTER the refresh: the refresh
+            # republishes the verify-shaped window, and the draft model's
+            # write_locations fetch must see the block window instead. In-graph:
+            # one fused launch over the router's address-stable location stack.
+            self.attn_backend.publish_draft_step_locations(
+                cache_start=prefix_lens,
+                num_tokens=self.draft_query_width,
             )
-        else:
-            self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
-        # The block's write window (draft_query_width slots per request at
-        # prefix..prefix+width-1). Published AFTER the refresh: the refresh
-        # republishes the verify-shaped window, and the draft model's
-        # write_locations fetch must see the block window instead. In-graph:
-        # one fused launch over the router's address-stable location stack.
-        self.attn_backend.publish_draft_step_locations(
-            cache_start=prefix_lens,
-            num_tokens=self.draft_query_width,
-        )
 
         ctx = self._block_context(bs, metadata_num_extends)
 
@@ -1907,6 +1909,18 @@ class DFlash(BaseDrafter):
             )
         return True
 
+    def _fused_prep_targets(self, *, capturing: bool):
+        """Use the router's buffers only for the captured native block."""
+        from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
+
+        if (
+            capturing
+            and type(self)._draft_native is DFlash._draft_native
+            and isinstance(self.attn_backend, CacheGroupRouter)
+        ):
+            return self.attn_backend.dflash_fused_prep_targets()
+        return None
+
     @nvtx_range("drafter:dflash", color="purple")
     def run(
         self,
@@ -1936,6 +1950,57 @@ class DFlash(BaseDrafter):
         if base_ctx.num_extends == 0:
             history = self.attn_backend.draft_history_view()
             max_draft_prefix = history.max_tokens - self.draft_query_width
+            fused_targets = self._fused_prep_targets(
+                capturing=is_current_stream_capturing(current_tokens.device)
+            )
+            if fused_targets is not None:
+                from tokenspeed_kernel.ops.metadata import (
+                    dflash_prepare_decode_and_locations,
+                )
+
+                (
+                    decode_seq_lens_buf,
+                    expansion,
+                    spec_num_tokens,
+                    max_context_len,
+                    stacks,
+                ) = fused_targets
+                dflash_prepare_decode_and_locations(
+                    output_tokens=output_tokens,
+                    accept_lengths=accept_lengths[:bs],
+                    req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
+                    valid_cache_lengths=self.runtime_states.valid_cache_lengths,
+                    draft_seq_lens=self.draft_seq_lens_buf[:bs],
+                    block_end_lens=self.draft_block_end_lens_buf[:bs],
+                    block_ids=self.block_ids_buf[:bs],
+                    block_positions=self.block_positions_buf[:bs],
+                    anchor_token_ids=(
+                        self.anchor_token_ids_buf[:bs]
+                        if self._anchor_vocab_limit is not None
+                        else None
+                    ),
+                    decode_seq_lens=decode_seq_lens_buf,
+                    tables=stacks.tables,
+                    page_sizes=stacks.page_sizes,
+                    decode_locs=stacks.decode_locs,
+                    verify_width=self.spec_num_tokens,
+                    draft_query_width=self.draft_query_width,
+                    max_draft_prefix=max_draft_prefix,
+                    anchor_vocab_limit=(
+                        self._anchor_vocab_limit
+                        if self._anchor_vocab_limit is not None
+                        else 0
+                    ),
+                    spec_num_tokens=spec_num_tokens,
+                    max_context_len=max_context_len,
+                    expansion=expansion,
+                )
+                self.attn_backend.record_published_draft_step_locations(
+                    bs, self.draft_query_width
+                )
+                return self._draft_native(
+                    current_tokens, prepared=True, metadata_published=True
+                )
             dflash_prepare_decode(
                 output_tokens=output_tokens,
                 accept_lengths=accept_lengths[:bs],

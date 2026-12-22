@@ -1235,6 +1235,17 @@ NOWHERE else — the same two steps in every round:
   seq_lens view (never the mutable draft buffer), then the same draft refresh
   with one token per request — deliberately NOT the packed verify width.
 
+For vocabulary-sharded greedy chain decode, all ranks merge the same
+per-shard winners. Verification can apply the stop conditions in that merge
+before preparing the next draft. A zero synthetic length has no bonus token
+and reads no target row. Gathered logits retain the rank-zero broadcast.
+
+For a captured native DFlash block, a single paged leaf with uniform block
+lengths can publish the block-end lengths and write locations together with
+the draft inputs. The router publishes the same views as the separate
+operations. A leaf with a custom length update or a drafter with its own
+block execution keeps its existing preparation.
+
 Backends' `init_forward_metadata` must NOT double-fill draft decode metadata
 as a side effect (the deleted `is_extend() and self.is_draft` arms); the
 mixed/idle decode arms that remain serve the target's decode requests only.

@@ -2000,38 +2000,62 @@ class ModelExecutor:
             )
             if sampling_info.vocab_mask is None:
                 logits_output.logprob_scores = full_scores
-        output_tokens, accept_lengths = sample_with_diagnostics(
-            logits_output,
-            sampling_info,
-            ctx.output_layout,
-            lambda: self._sample_and_verify(
-                logits_output, sampling_info, ctx, candidates
-            ),
-            enabled=self.sampling_backend.config.enable_output_cumulative_probs,
-            # The drafter rewrites its verify outputs before anything reads
-            # them, the diagnostic included; the stop conditions below cut
-            # what the drafter has the round commit.
-            finalize=(
-                None
-                if drafter is None
-                else lambda tokens, lengths: drafter.rewrite_verify_outputs(
-                    ctx, tokens, lengths
-                )
-            ),
-        )
         ib = self.input_buffers
-        self.runtime_states.apply_stop_conditions(
-            ib.state_write_req_pool_indices_buf[: ctx.bs],
-            output_tokens,
-            accept_lengths,
-            ib.input_lengths_buf[: ctx.bs],
-            ib.extend_prompt_lens_buf[: ctx.num_extends],
-            self.request_ends[: ctx.bs],
-            num_extends=ctx.num_extends,
-            num_prefill_outputs=ctx.output_layout.num_prefill_outputs,
-            decode_width=ctx.output_layout.decode_width,
-            padding_index=ib.state_write_padding_pool_index,
-        )
+        if self._can_use_fused_verify_stop(logits_output, ctx, candidates):
+            from tokenspeed.runtime.sampling.backends.greedy import (
+                GreedySamplingBackend,
+            )
+            from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
+
+            assert isinstance(self.sampling_backend, GreedySamplingBackend)
+            assert candidates is not None
+            output_tokens, accept_lengths = (
+                self.sampling_backend.verify_and_stop_from_vocab_shard(
+                    logits_output,
+                    sampling_info,
+                    candidates,
+                    req_pool_indices=ib.state_write_req_pool_indices_buf[: ctx.bs],
+                    valid_cache_lengths=self.runtime_states.valid_cache_lengths,
+                    stop_token_ids=self.runtime_states.stop_token_ids,
+                    token_limits=self.runtime_states.token_limits,
+                    stopped=self.runtime_states.stopped,
+                    request_ends=self.request_ends[: ctx.bs],
+                    padding_index=ib.state_write_padding_pool_index,
+                    ended_code=REQUEST_ENDED,
+                )
+            )
+        else:
+            output_tokens, accept_lengths = sample_with_diagnostics(
+                logits_output,
+                sampling_info,
+                ctx.output_layout,
+                lambda: self._sample_and_verify(
+                    logits_output, sampling_info, ctx, candidates
+                ),
+                enabled=self.sampling_backend.config.enable_output_cumulative_probs,
+                # The drafter rewrites its verify outputs before anything reads
+                # them, the diagnostic included; the stop conditions below cut
+                # what the drafter has the round commit.
+                finalize=(
+                    None
+                    if drafter is None
+                    else lambda tokens, lengths: drafter.rewrite_verify_outputs(
+                        ctx, tokens, lengths
+                    )
+                ),
+            )
+            self.runtime_states.apply_stop_conditions(
+                ib.state_write_req_pool_indices_buf[: ctx.bs],
+                output_tokens,
+                accept_lengths,
+                ib.input_lengths_buf[: ctx.bs],
+                ib.extend_prompt_lens_buf[: ctx.num_extends],
+                self.request_ends[: ctx.bs],
+                num_extends=ctx.num_extends,
+                num_prefill_outputs=ctx.output_layout.num_prefill_outputs,
+                decode_width=ctx.output_layout.decode_width,
+                padding_index=ib.state_write_padding_pool_index,
+            )
         if full_scores is not None:
             prediction_rows = None
             if self.tree_spec is not None and ctx.num_extends == 0:
@@ -2055,6 +2079,38 @@ class ModelExecutor:
             logits_output.full_vocab_topk = packed
             logits_output.full_vocab_logprobs = sampled
         return output_tokens, accept_lengths
+
+    def _can_use_fused_verify_stop(
+        self,
+        logits_output: LogitsProcessorOutput,
+        ctx: ForwardContext,
+        candidates: torch.Tensor | None,
+    ) -> bool:
+        """Select the fused global top-1 merge, greedy
+        chain verification and decode stop checks."""
+        from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+        from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+        return (
+            isinstance(self.sampling_backend, GreedySamplingBackend)
+            and logits_output.vocab_shard is not None
+            and candidates is not None
+            and ctx.num_extends == 0
+            and ctx.bs > 0
+            and ctx.decode_input_ids is None
+            and ctx.decode_query_indptr is None
+            and ctx.sampled_top_k == 0
+            and self._simulated_accept_length is None
+            and self.tree_spec is None
+            and self.full_vocab_topk is None
+            and not self.sampling_backend.config.enable_output_logprobs
+            and not self.sampling_backend.config.enable_output_cumulative_probs
+            and (
+                self.drafter is None
+                or type(self.drafter).rewrite_verify_outputs
+                is BaseDrafter.rewrite_verify_outputs
+            )
+        )
 
     def _sample_and_verify(
         self,

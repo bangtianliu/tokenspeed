@@ -83,7 +83,9 @@ def _verify_chain_target_sampled_kernel(
         )
         synth_target = tl.load(
             target_sampled_ptr
-            + (base + (length - 1).to(tl.int64)) * target_sampled_stride
+            + (base + (length - 1).to(tl.int64)) * target_sampled_stride,
+            mask=length > 0,
+            other=0,
         ).to(tl.int32)
         for c in tl.range(0, NUM_DRAFT_TOKENS):
             is_prefix = c < length - 1

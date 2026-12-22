@@ -60,6 +60,7 @@ __all__ = [
     "vocab_shard_topk_supports",
     "vocab_topk_merge",
     "vocab_topk_merge_supports",
+    "vocab_topk_merge_verify_stop",
     "write_synthetic_verify_outputs",
 ]
 
@@ -465,6 +466,46 @@ def vocab_topk_merge(
         format_signature(pairs=dense_tensor_format(pairs.dtype)),
     )
     kernel(pairs, k, softcap, ids_out, values_out, nan_policy=nan_policy)
+
+
+def vocab_topk_merge_verify_stop(
+    pairs: torch.Tensor,
+    candidates: torch.Tensor,
+    synthetic_lengths: torch.Tensor | None,
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_lengths: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    stop_token_ids: torch.Tensor,
+    token_limits: torch.Tensor,
+    stopped: torch.Tensor,
+    request_ends: torch.Tensor,
+    padding_index: int,
+    ended_code: int,
+) -> None:
+    """Dispatch fused global top-1 merge + greedy chain verify + stop conditions."""
+    kernel = select_kernel(
+        "sampling",
+        "vocab_topk_merge_verify_stop",
+        format_signature(pairs=dense_tensor_format(pairs.dtype)),
+    )
+    kernel(
+        pairs,
+        candidates,
+        synthetic_lengths,
+        predicts,
+        accept_index,
+        accept_lengths,
+        req_pool_indices,
+        valid_cache_lengths,
+        stop_token_ids,
+        token_limits,
+        stopped,
+        request_ends,
+        padding_index,
+        ended_code,
+    )
 
 
 # Columns of a shard each draft-stats block reduces, and the fp32 partials it writes.

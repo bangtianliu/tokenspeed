@@ -620,3 +620,66 @@ class GreedySamplingBackend(SamplingBackend):
                 )
 
         return predict, accept_length
+
+    @nvtx_range("sampling:verify_and_stop", color="yellow")
+    def verify_and_stop_from_vocab_shard(
+        self,
+        logits_output: LogitsProcessorOutput,
+        sampling_info: SamplingBatchInfo,
+        candidates: torch.Tensor,
+        *,
+        req_pool_indices: torch.Tensor,
+        valid_cache_lengths: torch.Tensor,
+        stop_token_ids: torch.Tensor,
+        token_limits: torch.Tensor,
+        stopped: torch.Tensor,
+        request_ends: torch.Tensor,
+        padding_index: int,
+        ended_code: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather shard winners and fuse the merge with chain
+        verify + decode stop conditions. Caller checks _can_use_fused_verify_stop."""
+        from tokenspeed_kernel.ops.sampling import vocab_topk_merge_verify_stop
+
+        shard = logits_output.vocab_shard
+        assert shard is not None
+        assert self._vocab_shard_staged is not None
+        assert self._vocab_shard_landing is not None
+
+        bs, num_tokens_per_req = candidates.shape
+        rows = shard.logits.shape[0]
+        predict = self._predict_buf[: bs * num_tokens_per_req]
+        accept_index = self._accept_index_buf[: bs * num_tokens_per_req].view(
+            bs, num_tokens_per_req
+        )
+        accept_length = self._accept_length_buf[:bs]
+
+        gathered = shard.gather_top1(
+            None if sampling_info.vocab_mask is None else sampling_info.vocab_mask[:rows],
+            self._vocab_shard_staged[: rows * 2].view(rows, 2),
+            self._vocab_shard_landing[: shard.tp_size * rows * 2].view(
+                shard.tp_size * rows, 2
+            ),
+        )
+        synthetic_lengths = None
+        if self.config.synthetic_acceptance_length is not None:
+            row_offset = sampling_info.batch_row_offset
+            synthetic_lengths = self._synthetic_lengths[row_offset : row_offset + bs]
+
+        vocab_topk_merge_verify_stop(
+            pairs=gathered,
+            candidates=candidates.to(torch.int32),
+            synthetic_lengths=synthetic_lengths,
+            predicts=predict,
+            accept_index=accept_index,
+            accept_lengths=accept_length,
+            req_pool_indices=req_pool_indices,
+            valid_cache_lengths=valid_cache_lengths,
+            stop_token_ids=stop_token_ids,
+            token_limits=token_limits,
+            stopped=stopped,
+            request_ends=request_ends,
+            padding_index=padding_index,
+            ended_code=ended_code,
+        )
+        return predict, accept_length

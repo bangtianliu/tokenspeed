@@ -1074,6 +1074,34 @@ class CacheGroupRouter(AttentionBackend):
         for leaf in self.leaves.values():
             leaf.fill_block_decode_seq_lens(bs, block_seq_lens)
 
+    def dflash_fused_prep_targets(self):
+        """Return ``(decode_seq_lens_buf, expansion, spec_num_tokens,
+        max_context_len, stacks)`` when a single uniform paged leaf owns the
+        draft block decode buffers, else ``None``."""
+        if len(self.leaves) != 1:
+            return None
+        leaf = next(iter(self.leaves.values()))
+        from tokenspeed.runtime.layers.attention.backends.paged.base import (
+            PagedAttentionBackend,
+        )
+
+        if type(leaf).fill_block_decode_seq_lens is not (
+            PagedAttentionBackend.fill_block_decode_seq_lens
+        ):
+            return None
+        return (
+            leaf.decode_seq_lens_buffer,
+            int(leaf.block_decode_expansion),
+            int(leaf.spec_num_tokens),
+            int(leaf.max_context_len),
+            self.stacks,
+        )
+
+    def record_published_draft_step_locations(self, bs: int, num_tokens: int) -> None:
+        """Update router-side location views after fused draft preparation writes decode_locs."""
+        self._decode_request_offset = 0
+        self._publish_decode_locations(bs, num_tokens)
+
     @contextmanager
     def override_num_extends(self, num_extends: int):
         with ExitStack() as stack:
