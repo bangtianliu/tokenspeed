@@ -155,3 +155,83 @@ def test_filltail_rejects_a_width_it_cannot_address():
     tape = PrepTape("cuda")
     with pytest.raises(TypeError):
         tape.filltail(torch.zeros(4, dtype=torch.int16, device="cuda"), Reg.BS, 4, 0)
+
+
+def test_a_caller_staged_run_uploads_from_the_callers_block():
+    dev = "cuda"
+    buf = torch.zeros(16, dtype=torch.int32, device=dev)
+    tape = PrepTape(dev)
+    tape.filltail(buf, live=Reg.BS, total=16, value=9)
+    tape.finalize()
+    staging = torch.empty(PrepTape.NUM_REGS, dtype=torch.int64, pin_memory=True)
+    tape.run_staged({Reg.BS: 5}, staging)
+    torch.cuda.synchronize()
+    assert staging[Reg.BS] == 5
+    assert buf.tolist() == [0] * 5 + [9] * 11
+    with pytest.raises(ValueError, match="int64"):
+        tape.run_staged({Reg.BS: 5}, staging[:-1])
+
+
+def test_a_caller_owned_register_buffer_runs_after_the_callers_upload():
+    """A caller that uploads the registers with its own metadata stages them,
+    copies the block itself, then launches: the tape reads that upload."""
+    dev = "cuda"
+    buf = torch.zeros(16, dtype=torch.int32, device=dev)
+    block = torch.zeros(PrepTape.NUM_REGS + 4, dtype=torch.int64, device=dev)
+    regs_dev = block[4:]
+    tape = PrepTape(dev, regs_dev=regs_dev)
+    tape.filltail(buf, live=Reg.BS, total=16, value=9)
+    tape.finalize()
+    host = torch.zeros(PrepTape.NUM_REGS + 4, dtype=torch.int64, pin_memory=True)
+    for bs in (5, 12, 0):
+        host[:4] = bs + 100
+        tape.stage({Reg.BS: bs}, host[4:])
+        block.copy_(host, non_blocking=True)
+        tape.launch()
+        torch.cuda.synchronize()
+        assert buf[bs:].tolist() == [9] * (16 - bs), bs
+        assert block[:4].tolist() == [bs + 100] * 4
+        buf.zero_()
+
+
+@pytest.mark.parametrize(
+    "regs_dev",
+    [
+        lambda: torch.zeros(PrepTape.NUM_REGS - 1, dtype=torch.int64, device="cuda"),
+        lambda: torch.zeros(PrepTape.NUM_REGS, dtype=torch.int32, device="cuda"),
+        lambda: torch.zeros(PrepTape.NUM_REGS * 2, dtype=torch.int64, device="cuda")[
+            ::2
+        ],
+        lambda: torch.zeros(PrepTape.NUM_REGS, dtype=torch.int64),
+    ],
+    ids=["short", "int32", "strided", "host"],
+)
+def test_a_register_buffer_the_kernel_cannot_read_is_refused(regs_dev):
+    with pytest.raises(ValueError, match="tape registers"):
+        PrepTape("cuda", regs_dev=regs_dev())
+
+
+@pytest.mark.parametrize("tape_device", ["cuda", "cuda:0"])
+@pytest.mark.parametrize("regs_device", ["cuda", "cuda:0"])
+def test_a_register_buffer_on_the_tapes_device_is_taken_however_named(
+    tape_device, regs_device
+):
+    """"cuda" names the current device; a buffer there is on the tape's
+    device whether either side spells the index or not."""
+    torch.cuda.set_device(0)
+    buf = torch.zeros(8, dtype=torch.int32, device="cuda:0")
+    regs_dev = torch.zeros(PrepTape.NUM_REGS, dtype=torch.int64, device=regs_device)
+    tape = PrepTape(tape_device, regs_dev=regs_dev)
+    tape.filltail(buf, live=Reg.BS, total=8, value=4)
+    tape.finalize()
+    tape.run({Reg.BS: 3})
+    torch.cuda.synchronize()
+    assert buf.tolist() == [0] * 3 + [4] * 5
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two devices")
+def test_a_register_buffer_on_another_device_is_refused():
+    torch.cuda.set_device(0)
+    regs_dev = torch.zeros(PrepTape.NUM_REGS, dtype=torch.int64, device="cuda:1")
+    with pytest.raises(ValueError, match="tape registers"):
+        PrepTape("cuda", regs_dev=regs_dev)
