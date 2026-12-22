@@ -901,6 +901,315 @@ def test_the_tap_leaves_the_next_input_as_untapped(full: bool, rows: int, hand: 
     )
 
 
+def _ghost_bases(scratch: torch.Tensor, rank: int, world: int):
+    """Peer bases of a rank on one GPU: its scratch, and a ghost buffer for
+    each other rank, which takes the rank's puts to it."""
+    ghosts = [torch.zeros_like(scratch) for _ in range(world - 1)]
+    ptrs = [g.data_ptr() for g in ghosts]
+    ptrs.insert(rank, scratch.data_ptr())
+    return torch.tensor(ptrs, dtype=torch.int64, device=scratch.device), ghosts
+
+
+def _publish(scratch, plan, region, at, words, tag, row, copy):
+    """Tagged int32 ``words`` at pair ``at`` of row ``row`` of peer region
+    ``region`` (launch copy ``copy``), as a peer's put would land."""
+    start = plan.offset(region) + copy * plan.peer_copy(region) + row * plan.row_pairs
+    w = words.reshape(-1).contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    scratch[start + at : start + at + w.numel()] = (tag << 32) | w.to(scratch.device)
+
+
+def _publish_sentinels(scratch, plan, region, at, words, row, copy):
+    """Sentinel ``words`` (int32) at word ``at`` of row ``row`` of sentinel
+    region ``region``: a 0 goes as -0.0, the empty word is 0."""
+    start = (
+        plan.sentinel_word(region)
+        + copy * plan.sentinel_copy_words(region)
+        + row * plan.sentinel_row_words(region)
+        + at
+    )
+    w = words.reshape(-1).contiguous().view(torch.int32)
+    w = torch.where(w == 0, torch.full_like(w, -(2**31)), w)
+    scratch.view(torch.int32)[start : start + w.numel()] = w.to(scratch.device)
+
+
+def _peer_reds(own_partial, rank, world, launch):
+    """The other ranks' BF16 o_proj partials ``{src: [rows, 8192]}``:
+    random, at the scale of this rank's ``own_partial``."""
+    g = torch.Generator().manual_seed(70 + launch)
+    std = float(own_partial.float().std())
+    return {
+        src: (torch.randn(own_partial.shape, generator=g) * std).to(torch.bfloat16)
+        for src in range(world)
+        if src != rank
+    }
+
+
+def _peer_inputs(sh, reds, b, hp, rank, world, launch, rr_scale):
+    """What the other ranks of a group of ``world`` put, for the rows of
+    ``sh``: their o_proj partials ``reds`` (``red``); random BF16 pooled
+    columns (``cg``), route partials (``rr``, at ``rr_scale``) and
+    post-expert outputs (``ffn``'s ``p``); the router partials of their
+    columns (``lg2``, ``lg``) and ``ffn``'s ``alpha h'`` and sums from the
+    shared inputs, ``b`` and ``h'`` (``hp``), as their stages compute them.
+    Returns ``{src: {name: tensor}}``."""
+    g = torch.Generator().manual_seed(80 + launch)
+    rows = b.shape[0]
+    owned, pool_rows = dims.owned_of(world), dims.pool_rows_of(world)
+    blocks = moe_tail.blocks_of(world)
+    out = {}
+    for src in range(world):
+        if src == rank:
+            continue
+        cols = slice(src * owned, (src + 1) * owned)
+        router = sh["router"][:, cols].double()
+        gain = sh["pre_gain"][cols].double()
+        ah1 = sh["alpha1"][cols].double() * sh["h"][:, cols].double() * gain
+        bb1 = b[:, cols].double() * sh["beta1"][cols].double() * gain
+        p = (torch.randn(rows, owned, generator=g)).to(torch.bfloat16)
+        y = p.double() * sh["post_gain"][cols].double()
+        by = sh["beta2"][cols].double() * y
+        ah = (sh["alpha2"][cols] * hp[:, cols]).float()
+        ahd = ah.double()
+
+        def block_sums(v):
+            return v.view(rows, blocks, -1).sum(-1)
+
+        sums = torch.stack(
+            [
+                block_sums(y * y),
+                block_sums(by * by),
+                block_sums(ahd * by),
+                block_sums(ahd * ahd),
+            ],
+            dim=-1,
+        ).float()  # [rows, block, sum]
+        out[src] = dict(
+            red=reds[src],
+            lg2=(ah1 @ router.T).float(),
+            lg=(bb1 @ router.T).float(),
+            cg=torch.randn(rows, pool_rows, generator=g).to(torch.bfloat16),
+            rr=(torch.randn(rows, TOP_K, POOLED, generator=g) * rr_scale).to(
+                torch.bfloat16
+            ),
+            p=p,
+            ah=ah,
+            sums=sums,
+        )
+    return out
+
+
+def _publish_peers(scratch, plan, peers, world, tag, copy):
+    """Every other rank's puts of :func:`_peer_inputs` into this rank's
+    copies of the peer regions."""
+    owned, pool_rows = dims.owned_of(world), dims.pool_rows_of(world)
+    blocks, sums = moe_tail.blocks_of(world), int(moe_tail.SUMS)
+    for src, v in peers.items():
+        for row in range(v["red"].shape[0]):
+            put = lambda region, at, words: _publish(  # noqa: E731
+                scratch, plan, region, at, words, tag, row, copy
+            )
+            put("red", src * HIDDEN // 2, v["red"][row])
+            put("lg2", src * 256, v["lg2"][row])
+            put("cg", src * pool_rows // 2, v["cg"][row])
+            put("rr", src * TOP_K * POOLED // 2, v["rr"][row])
+            put("ffn", src * owned // 2, v["p"][row])
+            put("ffn", int(moe_tail.AH_AT) + src * owned, v["ah"][row])
+            put("ffn", int(moe_tail.SUMS_AT) + src * blocks * sums, v["sums"][row])
+            _publish_sentinels(scratch, plan, "lg", src * 256, v["lg"][row], row, copy)
+
+
+def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
+    """Rank ``rank`` of a group of ``world`` on one GPU: two launches, or
+    with ``hand`` three (as :func:`_worker`'s), the other ranks' puts
+    published before each, each checked against the reference of its
+    outputs from the published values and the rank's own."""
+    dev = torch.device("cuda")
+    kv = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    launches = 3 if hand else 2
+    owned = dims.owned_of(world)
+    own = slice(rank * owned, (rank + 1) * owned)
+    pool_rows = dims.pool_rows_of(world)
+    pool_own = slice(rank * pool_rows, (rank + 1) * pool_rows)
+    window = 0 if full else layer.WINDOW
+    plans = [
+        layer.layer_plan(
+            world=world, full=full, experts_bf16=False, rows=rows, chain=rows,
+            proj_in=hand and launch > 0, proj_out=hand and launch < launches - 1,
+        )
+        for launch in range(launches)
+    ]  # fmt: skip
+    scratch = torch.zeros(
+        (max(p.scratch_pairs for p in plans),), dtype=torch.int64, device=dev
+    )
+    bases, _ghosts = _ghost_bases(scratch, rank, world)
+    projs = [
+        torch.zeros(rows, proj_words(world), dtype=torch.int32, device=dev)
+        for _ in range(2)
+    ]
+    raw = _raw_experts(rank, world)
+    w13, s13 = _swizzle_mxfp4(*(t.to(dev) for t in raw[:2]))
+    w2, s2 = _swizzle_mxfp4(*(t.to(dev) for t in raw[2:]))
+    expert_ops = (
+        w13, s13, w2, s2,
+        w13.stride(0), w13.stride(2), s13.stride(0), s13.stride(2),
+        w2.stride(0), w2.stride(2), s2.stride(0), s2.stride(2),
+    )  # fmt: skip
+    prev_a_out = None
+    for launch in range(launches):
+        plan = plans[launch]
+        sh = _shared(launch, length, rows)
+        if hand and launch > 0:
+            sh["a_in"] = prev_a_out.cpu()
+        w = _rank_weights(rank, sh["pages"], kv, world)
+        next_pages = _shared(launch + 1, length, rows)["pages"]
+        w_next = (
+            _rank_weights(rank, next_pages, kv, world)["w_qkvg"].to(dev)
+            if hand and launch < launches - 1
+            else None
+        )
+        attn_ops, moe_ops, cs = _launch_ops(sh, w, own, length, rows, dev)
+        h_next, a_out = moe_ops[-2:]
+
+        # The reference up to the pooler, from this rank's o_proj partial
+        # and the others' published ones (summed in rank order).
+        qkvg = (sh["a_in"].float() @ w["w_qkvg"].float().T).to(torch.bfloat16)
+        z = _z(
+            qkvg, w["k_cache"], w["v_cache"], sh["table"], length, window,
+            cs[length - 1 :], world,
+        )  # fmt: skip
+        own_partial = (z.float() @ w["w_o"].float().T).to(torch.bfloat16)
+        reds = _peer_reds(own_partial, rank, world, launch)
+        b = torch.zeros(rows, HIDDEN)
+        for src in range(world):
+            b = b + (own_partial if src == rank else reds[src]).float()
+        b = b.to(torch.bfloat16)
+        hp, u, _ = _boundary(sh, "1", sh["h"], b, None, sh["pre_gain"])
+        u = u.float()
+        logits = (u.double() @ sh["router"].double().T) * ROUTER_SCALE
+        want_ids, _ = torch_grouped_sigmoid_topk(logits, sh["bias"], 8, 1, 1, 1.0)
+        want_pooled = u.to(torch.bfloat16).float() @ w["w_pool"].float().T
+        # The others' route partials at the scale of this rank's (of its
+        # pooled columns repeated: a scale only).
+        rr_scale = float(
+            ref.expert_partials_of(
+                raw, want_pooled.repeat(1, world).to(dev), sh["pre_exp_gain"],
+                want_ids.long().to(dev),
+            ).float().std()
+        )  # fmt: skip
+        peers = _peer_inputs(sh, reds, b.float(), hp, rank, world, launch, rr_scale)
+
+        step, layer_index = 3, 2 + launch
+        tag, copy = launch_tag(step, layer_index), layer_index & 1
+        _publish_peers(scratch, plan, peers, world, tag, copy)
+        args = (
+            scratch,
+            torch.full((1,), step, dtype=torch.int32, device=dev),
+            layer_index,
+            bases,
+            attn_ops,
+            sh["table"].numel(),
+            moe_ops,
+            expert_ops,
+            projs[(launch - 1) % 2] if hand and launch > 0 else None,
+            projs[launch % 2] if hand and launch < launches - 1 else None,
+            w_next,
+            plan.key,
+            rank,
+            window,
+            not full,
+        )
+        options = dict(num_warps=dims.NUM_WARPS, **extern_compile_options())
+        kernel = layer.gluon_muse_spark_layer_gfx1250.warmup(
+            *args, grid=(plan.grid,), **options
+        )
+        check_no_spills(kernel.asm["amdgcn"])
+        check_asm_registers(kernel.asm["amdgcn"])
+        check_wmma_results_settled(kernel.asm["amdgcn"])
+        check_instruction_prefetch(kernel.asm["amdgcn"])
+        layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](*args, **options)
+        torch.cuda.synchronize()
+
+        pooled = torch.stack(
+            [
+                payloads(scratch, plan, "cg", POOLED // 2, tag, row=r, copy=copy)
+                .view(torch.bfloat16)
+                .cpu()
+                for r in range(rows)
+            ]
+        )
+        kernel_hp = torch.stack(
+            [
+                payloads(scratch, plan, "hp", owned, tag, row=r)
+                .view(torch.float32)
+                .cpu()
+                for r in range(rows)
+            ]
+        )
+        route = torch.stack(
+            [
+                payloads(scratch, plan, "route", 2 * TOP_K, tag, row=r).cpu()
+                for r in range(rows)
+            ]
+        )
+        ids = route[:, :TOP_K].long()
+        route_w = route[:, TOP_K:].contiguous().view(torch.float32)
+        assert _rel_rms(kernel_hp, hp[:, own]) < 2**-8, _rel_rms(kernel_hp, hp[:, own])
+        err = _rel_rms(pooled[:, pool_own], want_pooled)
+        assert err < 2**-7, err
+        _assert_routes_match(
+            ids, route_w, u, sh["router"], logits, sh["bias"], ROUTER_SCALE
+        )
+
+        # The rest from the kernel's pooled rows and picks, this rank's
+        # expert partials and the published ones (in rank order).
+        mine = (
+            ref.expert_partials_of(raw, pooled.to(dev), sh["pre_exp_gain"], ids.to(dev))
+            .float()
+            .cpu()
+        )
+        routes = torch.zeros(rows, TOP_K, POOLED)
+        for src in range(world):
+            routes += mine if src == rank else peers[src]["rr"].float()
+        stream = hp.clone()
+        stream[:, own] = kernel_hp
+        for t in range(rows):
+            p = routes[t].to(torch.bfloat16).float() * sh["pen_gain"]
+            p = p * torch.rsqrt(p.pow(2).mean(1, keepdim=True) + 1e-8)
+            combined = (p * route_w[t][:, None]).sum(0).to(torch.bfloat16)
+            y = torch.empty(HIDDEN, dtype=torch.bfloat16)
+            y[own] = (combined.float() @ w["w_post"].float().T).to(torch.bfloat16)
+            for src, v in peers.items():
+                y[src * owned : (src + 1) * owned] = v["p"][t]
+            h2, _, a = _boundary(
+                sh, "2", stream[t : t + 1], y[None], sh["post_gain"], sh["in_gain"]
+            )
+            err = _rel_rms(h_next[t].cpu(), h2[0])
+            assert err < 2**-6, (launch, t, err)
+            err = _rel_rms(a_out[t].cpu(), a[0])
+            assert err < 2**-6, (launch, t, err)
+        prev_a_out = a_out
+
+
+# 1, 2 and 8 rows of both layer kinds, with and without the hand-off (past
+# one row), on the first and the last rank, and one 16-row launch.
+@pytest.mark.parametrize(
+    "rank, full, rows, hand, fp8",
+    [
+        (0, False, 1, False, False),
+        (0, True, 1, False, True),
+        (0, False, 2, True, False),
+        (7, True, 2, False, True),
+        (0, False, 8, False, True),
+        (7, False, 8, True, True),
+        (0, True, 8, True, False),
+        (7, True, 8, False, False),
+        (0, False, 16, True, True),
+    ],
+)
+def test_tp8_rank_matches_the_reference_on_one_gpu(rank, full, rows, hand, fp8):
+    _one_rank_launches(8, rank, full, rows, 3000, hand, fp8)
+
+
 def test_one_row_refuses_the_hand_off():
     with pytest.raises(ValueError, match="past one row"):
         layer.layer_plan(
