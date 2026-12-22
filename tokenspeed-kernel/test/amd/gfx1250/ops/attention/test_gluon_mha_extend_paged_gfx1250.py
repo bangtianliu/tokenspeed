@@ -152,10 +152,41 @@ def test_key_splits_do_not_change_the_result(monkeypatch):
     )
     args = (q, cu_q, k_cache, v_cache, page_table, lens, 40, 20000, -1, None)
     split = launch_gluon_mha_extend_paged_gfx1250(*args)
-    assert paged_extend.select_extend_splits(2 * 4 * 5, 314, 256) > 1
+    assert paged_extend.select_extend_splits(2 * 4 * 5, 314, 256, 47 * 32) > 1
     monkeypatch.setattr(paged_extend, "_PROGRAMS_PER_CU", 0)
     single = launch_gluon_mha_extend_paged_gfx1250(*args)
     torch.testing.assert_close(split, single, atol=8e-3, rtol=8e-3)
+
+
+def test_split_pays_only_beyond_the_merge():
+    """Muse Spark TP4 8-row verify: a sliding layer splits its 34 pages for a
+    few requests, not for many, whose merge would cost more than the split
+    saves; a long full layer still splits at 32 requests."""
+    assert paged_extend.select_extend_splits(1 * 4, 34, 256, 1 * 8 * 32) > 1
+    assert paged_extend.select_extend_splits(8 * 4, 34, 256, 8 * 8 * 32) > 1
+    assert paged_extend.select_extend_splits(16 * 4, 34, 256, 16 * 8 * 32) == 1
+    assert paged_extend.select_extend_splits(32 * 4, 34, 256, 32 * 8 * 32) == 1
+    assert paged_extend.select_extend_splits(32 * 4, 513, 256, 32 * 8 * 32) > 1
+
+
+@pytest.mark.parametrize("window_left", [-1, 2047])
+@pytest.mark.parametrize("seq_len", [3000, 32768, 131080])
+@pytest.mark.parametrize("requests", [1, 4, 8, 16, 32])
+def test_verify_batches_match_reference(requests, seq_len, window_left):
+    """8-row verify batches over ragged prefixes, whichever split count the
+    launcher picks, against the dense FP32 reference."""
+    seq_lens = [seq_len - 37 * i for i in range(requests)]
+    q_lens = [8] * requests
+    q, cu_q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_lens, 32, 4, 64, torch.bfloat16, seed=requests + seq_len
+    )
+    out = launch_gluon_mha_extend_paged_gfx1250(
+        q, cu_q, k_cache, v_cache, page_table, lens, 8, seq_len, window_left, None
+    )
+    expected = _reference(
+        q, k_cache, v_cache, page_table, seq_lens, q_lens, window_left
+    )
+    torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
 
 
 def test_repeated_calls_are_bitwise_identical():
@@ -227,6 +258,31 @@ def test_warmup_beside_a_fresh_prompt_covers_long_prefixes(window_left):
             )
 
 
+def test_warmup_covers_every_split_count():
+    """One 8-row verify request splits its keys up to 128 ways, a split count
+    for each reduce width and divisibility; warming beside a fresh prompt
+    leaves none to compile."""
+    fresh = _make([600], [600], 32, 4, 64, torch.float8_e4m3fn, seed=11)
+    paged_extend.warm_gluon_mha_extend_paged_gfx1250(*fresh, 600, -1, None)
+    launch_gluon_mha_extend_paged_gfx1250(*fresh, 600, 600, -1, None)
+    splits = []
+    with assert_no_triton_compile(
+        paged_extend.gluon_mha_extend_paged_gfx1250,
+        paged_decode.gluon_mha_decode_paged_reduce_gfx1250,
+    ):
+        # 8k pages see ceil(8k / 8) = k splits of 8 pages.
+        for k in (16, 17, 32, 33, 64, 65, 128):
+            seq_len = PAGE * (8 * k - 1)
+            q, cu_q, k_cache, v_cache, table, lens = _make(
+                [seq_len], [8], 32, 4, 64, torch.float8_e4m3fn, seed=k
+            )
+            launch_gluon_mha_extend_paged_gfx1250(
+                q, cu_q, k_cache, v_cache, table, lens, 8, seq_len, -1, None
+            )
+            splits.append(paged_extend.select_extend_splits(4, 8 * k, 256, 8 * 32))
+    assert splits == [16, 17, 32, 33, 64, 65, 128]
+
+
 @pytest.mark.parametrize("window_left", [-1, 2047])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_extend_api_selects_paged_extend(window_left, dtype):
@@ -273,7 +329,7 @@ def test_unsupported_arguments_are_rejected():
 @pytest.mark.parametrize(
     "dtype,head_dim,seq_len",
     [
-        # Just past the K and V bytes at which 16-wave work-groups take over.
+        # Just past the K and V bytes at which 16-tile work-groups take over.
         (torch.float8_e4m3fn, 64, 393300),
         (torch.bfloat16, 64, 196700),
         (torch.bfloat16, 128, 98400),
@@ -285,7 +341,7 @@ def test_long_prefix_takes_wide_work_groups(dtype, head_dim, seq_len):
     q_lens = [40, 3]
     seq_lens = [seq_len, 500]
     rows = q_lens[0] * 8
-    assert rows >= 16 * paged_extend.WIDE_WAVES and rows % 256
+    assert rows >= 16 * paged_extend.WIDE_ROW_TILES and rows % 256
     seen_bytes = (
         2 * seq_len * 4 * head_dim * torch.empty((), dtype=dtype).element_size()
     )
@@ -299,3 +355,96 @@ def test_long_prefix_takes_wide_work_groups(dtype, head_dim, seq_len):
     expected = _reference(q, k_cache, v_cache, page_table, seq_lens, q_lens, -1)
     tol = 6e-2 if dtype == torch.float8_e4m3fn else 1e-2
     torch.testing.assert_close(out.float(), expected, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("window_left", [-1, 100])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "row_tiles", [paged_extend.ROW_TILES, paged_extend.WIDE_ROW_TILES]
+)
+@pytest.mark.parametrize("num_splits", [1, 3])
+def test_two_row_tiles_a_wave_match_one_bitwise(
+    window_left, dtype, row_tiles, num_splits
+):
+    """A work-group's rows give the same bits whether each wave holds one
+    16-row tile or two: only which wave computes a row changes."""
+    q_lens = [300, 37, 1]
+    seq_lens = [3300, 9000, 65]
+    q, cu_q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_lens, 32, 4, 64, dtype, seed=11
+    )
+
+    def run(wave_row_tiles):
+        return paged_extend._run_extend(
+            q, cu_q, k_cache, v_cache, page_table, lens, 300, window_left, None,
+            row_tiles=row_tiles, wave_row_tiles=wave_row_tiles,
+            num_splits=num_splits,
+            launch=lambda kernel, grid, *args, **kwargs: kernel[grid](*args, **kwargs),
+        )  # fmt: skip
+
+    one, two = run(1), run(2)
+    assert torch.equal(one, two)
+    expected = _reference(
+        q, k_cache, v_cache, page_table, seq_lens, q_lens, window_left
+    )
+    tol = 6e-2 if dtype == torch.float8_e4m3fn else 1e-2
+    torch.testing.assert_close(two.float(), expected, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("window_left", [-1, 100])
+@pytest.mark.parametrize("num_splits", [1, 3])
+def test_batched_requests_match_each_request_alone_bitwise(window_left, num_splits):
+    """Each request of a ragged batch gets the bits it gets launched alone,
+    whatever its place in the grid."""
+    seq_lens = [3300, 9000, 65, 700]
+    q_lens = [300, 8, 1, 120]
+    batch = _make(seq_lens, q_lens, 32, 4, 64, torch.float8_e4m3fn, seed=13)
+    q, cu_q, k_cache, v_cache, page_table, lens = batch
+
+    def run(q, cu_q, page_table, lens):
+        return paged_extend._run_extend(
+            q, cu_q, k_cache, v_cache, page_table, lens, 300, window_left, None,
+            row_tiles=paged_extend.ROW_TILES, wave_row_tiles=1,
+            num_splits=num_splits,
+            launch=lambda kernel, grid, *args, **kwargs: kernel[grid](*args, **kwargs),
+        )  # fmt: skip
+
+    together = run(q, cu_q, page_table, lens)
+    for request, q_len in enumerate(q_lens):
+        begin = int(cu_q[request])
+        alone = run(
+            q[begin : begin + q_len],
+            torch.tensor([0, q_len], dtype=torch.int32, device="cuda"),
+            page_table[request : request + 1],
+            lens[request : request + 1],
+        )
+        assert torch.equal(together[begin : begin + q_len], alone)
+
+
+@pytest.mark.parametrize("window_left", [-1, 2047])
+def test_rows_filling_the_cus_match_64_row_work_groups_bitwise(window_left):
+    """A batch big enough for 128-row work-groups gives the bits 64-row ones
+    give, and matches the reference."""
+    cu_count = torch.cuda.get_device_properties(0).multi_processor_count
+    # Four 128-row work-groups a CU for each of 4 KV heads, 8 folded heads a row.
+    rows = 16 * cu_count + 40
+    q_lens = [rows - 100, 100]
+    seq_lens = [rows - 100 + 3000, 2100]
+    q, cu_q, k_cache, v_cache, page_table, lens = _make(
+        seq_lens, q_lens, 32, 4, 64, torch.float8_e4m3fn, seed=17
+    )
+    out = launch_gluon_mha_extend_paged_gfx1250(
+        q, cu_q, k_cache, v_cache, page_table, lens, q_lens[0], seq_lens[0],
+        window_left, None,
+    )  # fmt: skip
+    narrow = paged_extend._run_extend(
+        q, cu_q, k_cache, v_cache, page_table, lens, q_lens[0], window_left, None,
+        row_tiles=paged_extend.ROW_TILES, wave_row_tiles=1, num_splits=1,
+        launch=lambda kernel, grid, *args, **kwargs: kernel[grid](*args, **kwargs),
+    )  # fmt: skip
+    assert torch.equal(out, narrow)
+    expected = _reference(
+        q[-100:], k_cache, v_cache, page_table[1:], seq_lens[1:], q_lens[1:],
+        window_left,
+    )  # fmt: skip
+    torch.testing.assert_close(out[-100:].float(), expected, atol=6e-2, rtol=6e-2)

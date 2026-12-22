@@ -8434,27 +8434,46 @@ def test_mha_plan_keeps_b300_prefill_prewrite(b300_platform):
         registry.clear_cache()
 
 
+_BF16, _FP8 = torch.bfloat16, torch.float8_e4m3fn
+
+
 @pytest.mark.parametrize(
-    "arch_version,mixed_decode",
+    "arch_version,solution,dtype,full_layer_rows,sliding_layer_rows",
     [
-        (ArchVersion(9, 5), False),
-        (ArchVersion(12, 0), True),
-        (ArchVersion(12, 5), False),
+        *(
+            (ArchVersion(9, 5), solution, dtype, False, False)
+            for solution in (None, "triton", "gluon")
+            for dtype in (_BF16, _FP8)
+        ),
+        # RDNA4's Triton decode asks for BF16 rows; it serves no FP8 cache.
+        (ArchVersion(12, 0), None, _BF16, True, True),
+        (ArchVersion(12, 0), "triton", _BF16, True, True),
+        (ArchVersion(12, 0), None, _FP8, False, False),
+        (ArchVersion(12, 0), "gluon", _BF16, False, False),
+        # gfx1250's Gluon paged decode asks for full layers' rows only.
+        (ArchVersion(12, 5), None, _BF16, True, False),
+        (ArchVersion(12, 5), "gluon", _FP8, True, False),
+        (ArchVersion(12, 5), None, _FP8, True, False),
+        (ArchVersion(12, 5), "triton", _BF16, False, False),
     ],
 )
 def test_mha_plan_runs_mixed_batch_decode_rows_where_a_kernel_asks(
-    mi350_platform, arch_version, mixed_decode
+    mi350_platform, arch_version, solution, dtype, full_layer_rows, sliding_layer_rows
 ):
     host_platform = Platform.get()
     registry = KernelRegistry.get()
     try:
         Platform.override(replace(mi350_platform, arch_version=arch_version))
         registry.clear_cache()
-        for solution in (None, "triton"):
-            plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution=solution)
+        layers = ((-1, full_layer_rows), (511, sliding_layer_rows))
+        for window_left, mixed_decode in layers:
+            plan = _attention_mha_pkg.mha_plan(
+                dtype, 64, window_left=window_left, solution=solution
+            )
             assert plan["mixed_decode"] == mixed_decode
-        plan = _attention_mha_pkg.mha_plan(torch.bfloat16, 64, solution="gluon")
-        assert not plan["mixed_decode"]
+            if dtype == _FP8:
+                # FP8 prefills read their new rows from the cache.
+                assert plan["extend_mode"] == "prewrite"
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

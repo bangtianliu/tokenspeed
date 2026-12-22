@@ -42,7 +42,7 @@ import math
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
 cdna5 = gl.amd.cdna5
 tdm = cdna5.tdm
@@ -71,6 +71,18 @@ MAX_KV_SPLITS = 512
 # MI455X at Muse Spark TP4 shapes: more splits cost the reduce more partials
 # than they gain.
 _PROGRAMS_PER_CU = {1: 4, 2: 2, 4: 2}
+# Full layers of four-wave work-groups fill each CU twice as deep, and split
+# at most _FULL_LAYER_MAX_SPLITS ways. Their keys rarely end together: with
+# ragged lengths the longest request's chain sets the time. MI455X, Muse
+# Spark TP4, 8-row verify, against 2 per CU (us per layer): 64k/131k/262k/450k
+# 101.9 -> 77.9, 110k/180k/250k/550k 121.2 -> 89.6, 142k + 701k 84.0 -> 64.0,
+# 8 requests 64k..550k 219.4 -> 147.5, 16 requests up to 700k 512.5 -> 296.2;
+# equal lengths within 3% (4 x 210k 62.5 -> 62.2, 16 x 131k 135.3 -> 131.2).
+# A single request keeps 128 splits: 256 took 60.5 -> 70.1 us at 823k. The
+# count rounds down to a power of two, the reduce's bucket: 3 requests of
+# 142k-209k took 64.4 us at 86 splits, 47.2 at 64 (2 per CU: 56.8).
+_FULL_LAYER_PROGRAMS_PER_CU = {1: 4, 2: 2, 4: 4}
+_FULL_LAYER_MAX_SPLITS = 128
 # Pages a batch streams per KV head below which one-wave work-groups, each
 # reading its own copy of a page, beat wider ones that share it: short
 # contexts are latency bound and gain from the extra work-groups, long ones
@@ -79,9 +91,21 @@ _PROGRAMS_PER_CU = {1: 4, 2: 2, 4: 2}
 # wave took 28.8 us.
 _SHARED_PAGE_MIN_PAGES = 384
 _LOG2E = 1.4426950408889634
-# Splits the reduce merges per step, and its waves.
+# Most splits the reduce merges per step, and its waves.
 _REDUCE_BLOCK_S = 128
 _REDUCE_WARPS = 8
+# Fewest splits the reduce merges per step: two of the layout's split rows
+# a thread, four a wave. The reduce pads the splits to a power of two no
+# smaller, so each split keeps its thread and its place in the sums it has at
+# _REDUCE_BLOCK_S and only padding shrinks: the merge is bitwise the same. At
+# one row a thread the compiler fuses the products into the cross-lane sums
+# instead, 1 ULP off. At 4 splits the padded 128 cost 19 us of a 26 us
+# sliding layer (32 requests, MI455X, Muse Spark TP4).
+_REDUCE_MIN_BLOCK_S = 4 * _REDUCE_WARPS
+# One split count for each reduce variant serving can compile: each block
+# width (32, 64, 128), with the count a multiple of 16 or not, which Triton
+# specializes integer arguments (the count and the split strides) on.
+_REDUCE_WARM_SPLITS = (2, 16, 33, 64, 65, 128)
 # Fewest pages a split streams: below it the reduce's partials cost more than
 # the extra parallelism gains.
 _MIN_PAGES_PER_SPLIT = 4
@@ -165,6 +189,8 @@ def _issue_page(
 
 # Lengths and table widths reach these through strides and split counts; keep
 # them out of the specialization key so a growing context never recompiles.
+# A mixed batch's decode rows follow its extend rows, so their page table and
+# lengths may start at any row: keep pointer alignment out of the key too.
 @gluon.jit(
     do_not_specialize=[
         "stride_page_table",
@@ -173,7 +199,8 @@ def _issue_page(
         "stride_mid_lt",
         "stride_mid_lh",
         "gate_stride",
-    ]
+    ],
+    do_not_specialize_on_alignment=["page_table_ptr", "cache_seqlens_ptr"],
 )
 def gluon_mha_decode_paged_gfx1250(
     q_ptr,
@@ -239,11 +266,24 @@ def gluon_mha_decode_paged_gfx1250(
     row_layout: gl.constexpr = gl.SliceLayout(1, MMA)
     col_layout: gl.constexpr = gl.SliceLayout(0, MMA)
 
-    request = gl.program_id(0)
-    kv_head = gl.program_id(1) // ROW_BLOCKS
-    row_block = gl.program_id(1) % ROW_BLOCKS
-    split = gl.program_id(2)
     num_splits = gl.num_programs(2)
+    if WINDOW_LEFT < 0:
+        # Consecutive work-groups go to different XCDs, so a full layer takes
+        # one request's splits from consecutive program ids: a long request
+        # then streams on every XCD. In the grid's order, request r of a
+        # batch of 8k requests would keep to XCD r % 8.
+        program = gl.program_id(0) + gl.num_programs(0) * (
+            gl.program_id(1) + gl.num_programs(1) * gl.program_id(2)
+        )
+        split = program % num_splits
+        request = program // num_splits // gl.num_programs(1)
+        block = program // num_splits % gl.num_programs(1)
+    else:
+        request = gl.program_id(0)
+        block = gl.program_id(1)
+        split = gl.program_id(2)
+    kv_head = block // ROW_BLOCKS
+    row_block = block % ROW_BLOCKS
 
     # Key bounds of the request and of each row.
     seq_len = gl.load(cache_seqlens_ptr + request)
@@ -379,7 +419,7 @@ def gluon_mha_decode_paged_gfx1250(
         # them before the relaxed counter bump that announces the partial.
         wait_stores()
         gl.barrier()
-        counter = request * gl.num_programs(1) + gl.program_id(1)
+        counter = request * gl.num_programs(1) + block
         old = gl.atomic_add(counter_ptr + counter, 1, sem="relaxed", scope="gpu")
         if old == num_splits - 1:
             # Every other split has arrived; rearm for the next launch.
@@ -639,14 +679,23 @@ def select_kv_splits(
     max_pages: int,
     cu_count: int,
     waves: int,
+    full_layer: bool,
 ) -> int:
     """Splits of the paged decode: enough work-groups of ``waves`` waves to
     fill the CUs, at least one page each. ``max_pages`` bounds the pages a
-    request's rows see."""
-    target = _PROGRAMS_PER_CU[waves] * cu_count
+    request's rows see; ``full_layer`` says no key window bounds them."""
+    if full_layer:
+        target = _FULL_LAYER_PROGRAMS_PER_CU[waves] * cu_count
+        most_splits = _FULL_LAYER_MAX_SPLITS if waves == _MAX_WAVES else MAX_KV_SPLITS
+    else:
+        target = _PROGRAMS_PER_CU[waves] * cu_count
+        most_splits = MAX_KV_SPLITS
     splits = math.ceil(target / max(num_requests * programs_per_split, 1))
+    if full_layer and waves == _MAX_WAVES:
+        # The reduce compiles per power-of-two split bucket; fill it exactly.
+        splits = 1 << (splits.bit_length() - 1)
     splits = min(splits, math.ceil(max_pages / _MIN_PAGES_PER_SPLIT))
-    return max(1, min(splits, max_pages, MAX_KV_SPLITS))
+    return max(1, min(splits, max_pages, most_splits))
 
 
 def merges_in_decode(workgroups: int, num_splits: int) -> bool:
@@ -783,7 +832,12 @@ def launch_gluon_mha_decode_paged_gfx1250(
     row_blocks = math.ceil(folded_rows / (_WAVE_M * waves))
     cu_count = torch.cuda.get_device_properties(q.device).multi_processor_count
     num_splits = select_kv_splits(
-        num_requests, num_kv_heads * row_blocks, max_pages, cu_count, waves
+        num_requests,
+        num_kv_heads * row_blocks,
+        max_pages,
+        cu_count,
+        waves,
+        full_layer=window_left < 0,
     )
 
     mid_o = torch.empty(
@@ -849,7 +903,50 @@ def launch_gluon_mha_decode_paged_gfx1250(
     )
     if fused:
         return output
-    gluon_mha_decode_paged_reduce_gfx1250[(total_rows, num_q_heads)](
+    run_gluon_mha_decode_paged_reduce_gfx1250(
+        mid_o,
+        mid_lse,
+        output,
+        output_gate,
+        output_gate_eps,
+        launch=lambda kernel, grid, *args, **kwargs: kernel[grid](*args, **kwargs),
+    )
+    return output
+
+
+def reduce_block_s(num_splits: int) -> int:
+    """Splits the reduce merges per step for ``num_splits`` partials."""
+    return min(
+        _REDUCE_BLOCK_S,
+        max(_REDUCE_MIN_BLOCK_S, triton.next_power_of_2(num_splits)),
+    )
+
+
+def run_gluon_mha_decode_paged_reduce_gfx1250(
+    mid_o: torch.Tensor,
+    mid_lse: torch.Tensor,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    output_gate_eps: float | None,
+    *,
+    launch,
+) -> None:
+    """Launch, through ``launch``, the merge of ``mid_o``'s split partials
+    into ``output``, gated by ``output_gate`` unless it is None.
+
+    Args:
+        mid_o: FP32 partials, (rows, heads, splits, head_dim).
+        mid_lse: FP32 base-2 LSE of the partials, (rows, heads, splits).
+        output: The merged rows, (rows, heads, head_dim).
+        output_gate: BF16 gate rows, or None for no output gate.
+        output_gate_eps: The gate's RMSNorm epsilon; unread without a gate.
+        launch: Called as ``launch(kernel, grid, *args, **kwargs)``.
+    """
+    total_rows, num_q_heads, num_splits, head_dim = mid_o.shape
+    gated = output_gate is not None
+    launch(
+        gluon_mha_decode_paged_reduce_gfx1250,
+        (total_rows, num_q_heads),
         mid_o,
         mid_lse,
         output,
@@ -864,10 +961,40 @@ def launch_gluon_mha_decode_paged_gfx1250(
         output.stride(1),
         output_gate.stride(0) if gated else 0,
         HEAD_DIM=head_dim,
-        BLOCK_S=_REDUCE_BLOCK_S,
+        BLOCK_S=reduce_block_s(num_splits),
         GATED=gated,
         NUM_Q_HEADS=num_q_heads if gated else 0,
         GATE_EPS=output_gate_eps if gated else 0.0,
         num_warps=_REDUCE_WARPS,
     )
-    return output
+
+
+def warm_gluon_mha_decode_paged_reduce_gfx1250(
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    output_gate_eps: float | None,
+) -> None:
+    """Compile, without launching, the reduce into ``output`` (gated as
+    :func:`run_gluon_mha_decode_paged_reduce_gfx1250`) for every split count,
+    so no batch compiles one later."""
+    _, num_q_heads, head_dim = output.shape
+    for num_splits in _REDUCE_WARM_SPLITS:
+        # One row: the row count reaches no stride the kernel specializes on.
+        mid_o = torch.empty(
+            (1, num_q_heads, num_splits, head_dim),
+            dtype=torch.float32,
+            device=output.device,
+        )
+        mid_lse = torch.empty(
+            (1, num_q_heads, num_splits), dtype=torch.float32, device=output.device
+        )
+        run_gluon_mha_decode_paged_reduce_gfx1250(
+            mid_o,
+            mid_lse,
+            output,
+            output_gate,
+            output_gate_eps,
+            launch=lambda kernel, grid, *args, **kwargs: compile_ahead(
+                kernel, *args, **kwargs
+            ),
+        )

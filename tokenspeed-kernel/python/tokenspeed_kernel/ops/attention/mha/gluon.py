@@ -61,6 +61,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
         launch_gluon_mha_decode_paged_gfx1250 as _decode_paged_gfx1250_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_decode import (
+        warm_gluon_mha_decode_paged_reduce_gfx1250 as _warm_decode_paged_reduce_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.paged_extend import (
         launch_gluon_mha_extend_paged_gfx1250 as _extend_paged_gfx1250_impl,
     )
@@ -206,7 +209,13 @@ if current_platform().is_amd:
         "mha_decode_with_kvcache",
         name="gluon_mha_decode_paged_gfx1250",
         solution="gluon",
-        features={"rmsnorm_output_gate"},
+        # Inside a prefill chunk's extend, the decode rows of a mixed batch
+        # split their keys as few ways as the chunk's row blocks allow. MI455X,
+        # Muse Spark TP4, FP8, a 512-row chunk over 100k keys with 8-row verify
+        # at 110k/200k/450k, a full layer: 3591 us in one extend, 340 with the
+        # decode rows here. Sliding layers keep them in the extend: 25 vs 33
+        # us of GPU time, and the second launch adds ~140 us of host time.
+        features={"rmsnorm_output_gate", "mixed_batch_full_attention_rows"},
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
             max_arch_version=ArchVersion(12, 5),
@@ -273,7 +282,7 @@ if current_platform().is_amd:
             dtype=torch.int32,
             device=q.device,
         )
-        return _decode_paged_gfx1250_impl(
+        output = _decode_paged_gfx1250_impl(
             q,
             k_cache,
             v_cache,
@@ -287,6 +296,11 @@ if current_platform().is_amd:
             output_gate_eps,
             counters=counters,
         )
+        if is_warming_up():
+            # The split count, and with it the reduce variant, follows the
+            # batch's cached keys: compile every one at startup.
+            _warm_decode_paged_reduce_impl(output, output_gate, output_gate_eps)
+        return output
 
     @register_kernel(
         "attention",
