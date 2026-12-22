@@ -118,6 +118,9 @@ class DeepseekV41DSpark(BaseDrafter):
     shares_target_embed_head = True
     supports_speculative_sampling = True
 
+    def has_pending_round_writes(self) -> bool:
+        return True
+
     def __init__(
         self,
         spec_num_tokens: int,

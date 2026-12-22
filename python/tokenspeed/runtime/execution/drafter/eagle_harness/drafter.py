@@ -708,6 +708,10 @@ class EagleHarness(Eagle4):
             logger.info(f"EAGLE-Harness cost measurement: wrote {test_dir}")
 
     @override
+    def has_pending_round_writes(self) -> bool:
+        return True
+
+    @override
     @maybe_inference_mode()
     def complete_round(self) -> None:
         """Draft the rest of the pending round, then rank its pool and write

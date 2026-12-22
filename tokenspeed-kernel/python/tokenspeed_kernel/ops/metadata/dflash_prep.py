@@ -277,17 +277,22 @@ def _gather_clamped_decode_inputs_kernel(
     future_input_map_ptr,
     req_pool_indices_ptr,
     input_ids_out_ptr,
+    valid_cache_lengths_ptr,
+    positions_out_ptr,
+    seq_lens_out_ptr,
     map_row_stride,
     out_row_stride,
     input_vocab_max,
     candidate_vocab_max,
     WIDTH: tl.constexpr,
     WIDTH_PAD: tl.constexpr,
+    WRITE_POS_SEQ: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     slot = tl.load(req_pool_indices_ptr + req).to(tl.int64)
     cols = tl.arange(0, WIDTH_PAD)
     mask = cols < WIDTH
+    out_base = req * out_row_stride.to(tl.int64)
     vals = tl.load(
         future_input_map_ptr + slot * map_row_stride.to(tl.int64) + cols.to(tl.int64),
         mask=mask,
@@ -296,10 +301,18 @@ def _gather_clamped_decode_inputs_kernel(
     upper = tl.where(cols == 0, input_vocab_max, candidate_vocab_max)
     clamped = tl.minimum(tl.maximum(vals, 0), upper)
     tl.store(
-        input_ids_out_ptr + req * out_row_stride.to(tl.int64) + cols.to(tl.int64),
+        input_ids_out_ptr + out_base + cols.to(tl.int64),
         clamped,
         mask=mask,
     )
+    if WRITE_POS_SEQ:
+        cache_start = tl.load(valid_cache_lengths_ptr + slot).to(tl.int32)
+        tl.store(seq_lens_out_ptr + req, cache_start + WIDTH)
+        tl.store(
+            positions_out_ptr + out_base + cols.to(tl.int64),
+            cache_start + cols,
+            mask=mask,
+        )
 
 
 @register_kernel(
@@ -320,7 +333,18 @@ def triton_gather_clamped_decode_inputs(
     input_ids_out: torch.Tensor,
     input_vocab_size: int,
     candidate_vocab_size: int,
+    valid_cache_lengths: torch.Tensor | None = None,
+    positions_out: torch.Tensor | None = None,
+    seq_lens_out: torch.Tensor | None = None,
 ) -> None:
+    pos_args = (valid_cache_lengths, positions_out, seq_lens_out)
+    if any(x is not None for x in pos_args) and not all(
+        x is not None for x in pos_args
+    ):
+        raise ValueError(
+            "valid_cache_lengths, positions_out, and seq_lens_out must all be provided together"
+        )
+    write_pos_seq = valid_cache_lengths is not None
     bs = req_pool_indices.shape[0]
     if bs == 0:
         return
@@ -333,6 +357,14 @@ def triton_gather_clamped_decode_inputs(
         raise ValueError(
             "future_input_map and input_ids_out must have unit last stride"
         )
+    if write_pos_seq:
+        assert positions_out is not None and seq_lens_out is not None
+        if positions_out.numel() != bs * width or not positions_out.is_contiguous():
+            raise ValueError(
+                "positions_out must be contiguous with bs * width elements"
+            )
+        if seq_lens_out.numel() != bs or not seq_lens_out.is_contiguous():
+            raise ValueError("seq_lens_out must be contiguous with bs elements")
     width_pad = triton.next_power_of_2(max(width, 1))
     input_max = max(int(input_vocab_size) - 1, 0)
     cand_max = min(input_max, max(int(candidate_vocab_size) - 1, 0))
@@ -340,12 +372,16 @@ def triton_gather_clamped_decode_inputs(
         future_input_map,
         req_pool_indices,
         input_ids_out,
+        valid_cache_lengths if write_pos_seq else input_ids_out,
+        positions_out if write_pos_seq else input_ids_out,
+        seq_lens_out if write_pos_seq else input_ids_out,
         future_input_map.stride(0),
         width,
         input_max,
         cand_max,
         WIDTH=width,
         WIDTH_PAD=width_pad,
+        WRITE_POS_SEQ=write_pos_seq,
         num_warps=1,
     )
 
@@ -356,10 +392,16 @@ def gather_clamped_decode_inputs(
     input_ids_out: torch.Tensor,
     input_vocab_size: int,
     candidate_vocab_size: int,
+    *,
+    valid_cache_lengths: torch.Tensor | None = None,
+    positions_out: torch.Tensor | None = None,
+    seq_lens_out: torch.Tensor | None = None,
 ) -> None:
     """Gather ``future_input_map[req_pool_indices]`` into ``input_ids_out``
     and clamp column 0 to ``[0, input_vocab_size - 1]`` and draft columns 1..
-    to ``[0, min(input_vocab_size, candidate_vocab_size) - 1]`` in one launch."""
+    to ``[0, min(input_vocab_size, candidate_vocab_size) - 1]`` in one launch.
+    When ``valid_cache_lengths``, ``positions_out``, and ``seq_lens_out`` are
+    provided (W3a), also writes decode positions and seq_lens in the same launch."""
     kernel = select_kernel(
         "metadata",
         "gather_clamped_decode_inputs",
@@ -371,4 +413,7 @@ def gather_clamped_decode_inputs(
         input_ids_out,
         input_vocab_size,
         candidate_vocab_size,
+        valid_cache_lengths,
+        positions_out,
+        seq_lens_out,
     )

@@ -555,6 +555,10 @@ class BaseDrafter:
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""
 
+    def has_pending_round_writes(self) -> bool:
+        """Whether ``complete_round`` may still write the next round's inputs."""
+        return self.decode_overlap is not None
+
     def complete_round(self) -> None:
         """Finish a round left pending after replay or ``finish_round``."""
         if self.decode_overlap is not None:
