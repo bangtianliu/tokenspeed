@@ -1964,9 +1964,10 @@ class _SleepExecutor:
         self.token_to_kv_pool = _SleepPool(trace)
         self.model_runner = None
         self.draft_model_runner = None
+        self.drafter = None
 
     def complete_pending_drafting(self) -> None:
-        # No drafter.
+        # No pending round on the CPU.
         pass
 
 
@@ -1986,6 +1987,41 @@ class _RegisteringDecodePeer:
 
     def restore_cache_registration(self) -> None:
         self._trace.append("peer.register")
+
+
+@pytest.mark.parametrize("tag", ["weights", "kv_cache"])
+def test_drained_release_drops_the_drafters_last_block_tables(tag):
+    import weakref
+
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    class CpuRunner:
+        def __init__(self):
+            self.model = torch.nn.Identity()
+
+    executor = _SleepExecutor([])
+    executor.model_runner = CpuRunner()
+    drafter = BaseDrafter(spec_num_tokens=8)
+    executor.drafter = drafter
+    handle = DeviceHandle(executor)
+    adapter = TorchMemorySaverAdapter.create(False, device="cpu")
+
+    for step in range(2):
+        drafter.round_block_tables = {"kv": torch.tensor([[step]], dtype=torch.int32)}
+        table = weakref.ref(drafter.round_block_tables["kv"])
+        if tag == "weights":
+            handle.release_weights(adapter)
+        else:
+            handle.prepare_kv_release()
+        assert drafter.round_block_tables is None
+        assert table() is None
+        if tag == "weights":
+            handle.resume_weights(adapter)
+        else:
+            handle.finish_kv_resume(synchronize_before_registration=False)
 
 
 def test_kv_release_quiesces_copies_and_deregisters_the_peer():

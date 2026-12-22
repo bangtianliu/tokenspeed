@@ -1083,6 +1083,9 @@ use the existing CPU-backed persistent-buffer regions. Their addresses and
 contents survive the `weights` release/resume lifecycle; KV payload bytes keep
 the separate discard-and-rebuild policy. These allocation scopes do not add
 another execution path or change the draining order.
+After the last forward drains, weight and KV release both drop the drafter's
+reference to that round's block tables. Metadata preparation publishes the
+next round's tables on resume.
 Per-forward packed cache tables join the same pool when built, including
 their shared-storage views retained by the backend after the last decode.
 Live forwards and prefill capture use the same managed table factory; target

@@ -971,6 +971,13 @@ class DeviceHandle:
                     clear()
         self._executor.device_module.empty_cache()
 
+    def _clear_draft_round_tables(self) -> None:
+        # The last forward has drained. Metadata preparation publishes new
+        # tables for the first round after resume.
+        drafter = self._executor.drafter
+        if drafter is not None:
+            drafter.round_block_tables = None
+
     def prepare_kv_release(self) -> None:
         """Quiesce everything that can touch the KV arena before it is unmapped.
 
@@ -981,6 +988,7 @@ class DeviceHandle:
         self.settle()
         self._executor.token_to_kv_pool.arena.synchronize()
         self._executor.device_module.synchronize()
+        self._clear_draft_round_tables()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
         if self._weight_memory is not None:
@@ -1010,6 +1018,7 @@ class DeviceHandle:
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
+        self._clear_draft_round_tables()
         controllers = self._peer_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
