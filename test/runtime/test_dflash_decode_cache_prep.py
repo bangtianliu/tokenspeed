@@ -94,16 +94,10 @@ def test_dflash_decode_cache_prep_matches_unfused(bs, width, page_size):
 
     # Unfused reference: run the torch default AttentionBackend.draft_decode_cache_prep
     # on the same inputs (proves fused CUDA kernel == torch/CPU default).
-    import types
-    from types import SimpleNamespace
-
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 
-    ref_seq_lens = torch.empty(bs, device=device, dtype=torch.int32)
-    ref_locs = torch.full((bs * width,), -99, device=device, dtype=torch.int64)
-    ref_starts = torch.empty(bs, device=device, dtype=torch.int64)
-    ref_backend = SimpleNamespace(
-        draft_write_locations_uniform=lambda out, starts_in, num_toks: (
+    class _RefBackend(AttentionBackend):
+        def draft_write_locations_uniform(self, out, starts_in, num_toks):
             compute_out_cache_loc_uniform(
                 out_cache_loc_ptr=out,
                 uniform_input_length=num_toks,
@@ -111,9 +105,12 @@ def test_dflash_decode_cache_prep_matches_unfused(bs, width, page_size):
                 page_table=page_table,
                 page_size=page_size,
             )
-        )
-    )
-    types.MethodType(AttentionBackend.draft_decode_cache_prep, ref_backend)(
+
+    ref_seq_lens = torch.empty(bs, device=device, dtype=torch.int32)
+    ref_locs = torch.full((bs * width,), -99, device=device, dtype=torch.int64)
+    ref_starts = torch.empty(bs, device=device, dtype=torch.int64)
+    ref_backend = object.__new__(_RefBackend)
+    ref_backend.draft_decode_cache_prep(
         req_pool_indices=req_pool_indices,
         valid_cache_lengths=valid_cache_lengths,
         accept_lengths=accept_lengths,

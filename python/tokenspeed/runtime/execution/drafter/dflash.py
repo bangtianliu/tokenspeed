@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
     from tokenspeed.runtime.execution.model_runner import ModelRunner
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.tree_spec import TreeSpec
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
@@ -265,6 +266,7 @@ class DFlash(BaseDrafter):
         self._block_graph_pool: Any | None = None
         self._block_graph_handoffs: dict[HandoffSlot, torch.Tensor] = {}
         self._block_graph_engaged = False
+        self._tree_spec: TreeSpec | None = None
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
@@ -1422,7 +1424,7 @@ class DFlash(BaseDrafter):
             self._tap_rows is not None
             # Tree verify (dflash2_tree.py): the taps' rows are in node order
             # until compaction, so the context is written after it, in run().
-            and getattr(self, "_tree_spec", None) is None
+            and self._tree_spec is None
             and self.target_model is not None
             # The target's decode monokernels store the taps themselves.
             and not self.target_model.stores_capture_taps(ctx)

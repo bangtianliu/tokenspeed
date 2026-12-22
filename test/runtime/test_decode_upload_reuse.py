@@ -46,6 +46,7 @@ def _make_fop(
 ):
     sp_f = np.array([full_arr.shape[1]] * bs, dtype=np.int32)
     sp_s = np.array([sliding_arr.shape[1]] * bs, dtype=np.int32)
+    # C++ ForwardOp cannot be constructed from Python without a full scheduler; stub supplies only read fields.
     return SimpleNamespace(
         num_extends=lambda: num_extends,
         request_pool_indices=list(slots),
@@ -164,6 +165,7 @@ def test_step_inputs_skip_matches_fresh_upload_all_buffers_cpu(monkeypatch):
     rs = RuntimeStates(4, 256, 256, 8, device="cpu")
 
     def _fop(slots, lens, fresh, num_extends=0):
+        # C++ ForwardOp cannot be constructed from Python without a full scheduler; stub supplies only read fields.
         return SimpleNamespace(
             request_ids=list(range(len(slots))),
             num_extends=lambda: num_extends,

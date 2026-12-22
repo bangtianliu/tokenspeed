@@ -802,10 +802,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             # A kernel without the tree's ancestor masks would verify a tree's
             # rows as a chain: the regular code serves them.
             leaf = ctx.attn_backend.leaves[self.self_attn.attn.group_id]
-            if (
-                tree_verify_mask(getattr(leaf, "tree_verify", None), chain, rows)
-                is not None
-            ):
+            if tree_verify_mask(leaf.tree_verify, chain, rows) is not None:
                 return None
         return chain
 
@@ -877,7 +874,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         whole_rows = whole_residual or hands_whole_rows(
             index, served, state.tapped, state.store_taps
         )
-        tree_mask = tree_verify_mask(getattr(leaf, "tree_verify", None), chain, rows)
+        tree_mask = tree_verify_mask(leaf.tree_verify, chain, rows)
         if tree_mask is None:
             seq_len = state.row_lengths(
                 group_id, leaf.forward_decode_metadata.seq_lens, requests, chain

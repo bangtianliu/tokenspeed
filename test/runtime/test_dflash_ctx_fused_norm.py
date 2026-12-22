@@ -46,6 +46,7 @@ def test_takes_fused_norm_predicate(
     weight_offset: float,
     expected: bool,
 ) -> None:
+    # Real fused-norm wrapper allocates GPU buffers on init; stub exposes only max_rows on CPU.
     fused = None if max_rows is None else types.SimpleNamespace(max_rows=max_rows)
     norm = RMSNorm(hidden_size=128, eps=1e-6)
     norm.weight_offset = weight_offset

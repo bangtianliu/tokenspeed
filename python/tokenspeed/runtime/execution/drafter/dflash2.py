@@ -389,7 +389,7 @@ class DFlash2(DFlash):
                 else None
             ),
         )
-        tree = getattr(self, "_tree_spec", None)
+        tree = self._tree_spec
         if tree is not None:
             parents = tree.draft_parent_buf[:bs]
             if self._tree_chain:

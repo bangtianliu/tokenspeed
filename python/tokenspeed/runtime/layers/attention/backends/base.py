@@ -54,6 +54,9 @@ from tokenspeed.runtime.execution.slot_state import (
     slot_state_image_bytes,
     unpack_slot_rows,
 )
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
+    TreeVerifyInputs,
+)
 from tokenspeed.runtime.layers.attention.backends.support import (  # noqa: F401
     CudaGraphSupport,
     TreeSupport,
@@ -65,7 +68,6 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.query_shard import QueryShardPlan
     from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
         TreeDraftInputs,
-        TreeVerifyInputs,
     )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
@@ -541,6 +543,8 @@ class AttentionBackend(CachePoolBinding, ABC):
     supports_mla_projected_value_decode: bool = False
     # Bound by register_step_counter (PD layerwise transfer); None otherwise.
     step_counter: StepCounter | None = None
+    # Bound by bind_tree_verify on paged backends; None on backends without tree verify.
+    tree_verify: TreeVerifyInputs | None = None
     # Static CUDA-graph capability of this class; the executor AND-composes
     # it over the target+draft trees (resolve_cuda_graph_support).
     cuda_graph_support: CudaGraphSupport = CudaGraphSupport()

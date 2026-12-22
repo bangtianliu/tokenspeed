@@ -263,6 +263,7 @@ def test_state_group_returns_no_draft_table_key_cpu():
     )
     arr = np.array([[1, 2]], dtype=np.int32)
     sp = np.array([2], dtype=np.int32)
+    # C++ ForwardOp cannot be constructed from Python without a full scheduler; stub supplies only read fields.
     fop = SimpleNamespace(
         num_extends=lambda: 0,
         request_pool_indices=[1],

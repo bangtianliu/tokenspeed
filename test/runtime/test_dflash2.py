@@ -890,6 +890,7 @@ def _dspark_context_drafter(
     drafter.context_starts_buf = torch.zeros(2, dtype=torch.int64)
     drafter.context_locs_buf = torch.zeros(8, dtype=torch.int64)
     drafter._tap_rows = torch.empty(positions.numel(), 1)
+    drafter._tree_spec = None
     # A target whose decode kernels leave the taps to the drafter's sink.
     drafter.target_model = SimpleNamespace(stores_capture_taps=lambda ctx: False)
     written = []
