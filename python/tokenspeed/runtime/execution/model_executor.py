@@ -2493,7 +2493,7 @@ class ModelExecutor:
         *,
         output_layout: ForwardOutputLayout,
     ):
-        """Advance accepted inputs and cache lengths together on execution_stream.
+        """Commit raw inputs and cache lengths, then bound tokens for the host.
 
         Serving calls this after eager execution or graph replay. All writes
         are tensor-only, including padding masks, so recording this update has
@@ -2533,15 +2533,30 @@ class ModelExecutor:
                 num_extends,
                 ib.state_write_padding_pool_index,
             )
-            return
-        advance_accepted_frontier(
-            req_pool_indices,
-            input_lengths,
-            accept_lengths,
-            self.runtime_states.valid_cache_lengths,
-            num_extends,
-            ib.state_write_padding_pool_index,
-        )
+        # OOV detection, grammar, drafting and future_input_map need raw IDs,
+        # including -1 for an all-NaN row. Only the final D2H copy needs safe
+        # detokenizer inputs. Preserve the packed output's address and enter
+        # inference mode for in-place writes to the forward's tensors.
+        with maybe_inference_mode():
+            vocab_size = self.runtime_states.vocab_size
+            if tail is None:
+                packed = (
+                    (output_tokens, vocab_size)
+                    if output_tokens.is_contiguous()
+                    else None
+                )
+                advance_accepted_frontier(
+                    req_pool_indices,
+                    input_lengths,
+                    accept_lengths,
+                    self.runtime_states.valid_cache_lengths,
+                    num_extends,
+                    ib.state_write_padding_pool_index,
+                    packed_output=packed,
+                )
+                if packed is not None:
+                    return
+            output_tokens.clamp_(0, vocab_size - 1)
 
     def _init_sampled_drafting(
         self, config: ModelExecutorConfig, spec_num_tokens: int
@@ -3204,6 +3219,16 @@ class ModelExecutor:
                 runtime_states=self.runtime_states,
                 total_tokens=total_tokens,
                 staging=staging,
+                # W3a: only fuse round-input gather into prep when no pending
+                # overlapped draft round can still be writing future_input_map.
+                load_decode_round_inputs=(
+                    self.forward_step.draft_overlap is None
+                    and ngram_inputs is None
+                    and (
+                        self.drafter is None
+                        or not self.drafter.has_pending_round_writes()
+                    )
+                ),
             )
             fresh_execution_slots = self.input_buffers.fresh_execution_slots()
             if fresh_execution_slots.numel():
@@ -3511,23 +3536,6 @@ class ModelExecutor:
                     spec_candidate_tokens = self.input_buffers.input_ids_buf[
                         : bs * self.config.spec_num_tokens
                     ].to("cpu", non_blocking=True)
-
-                # Defensive clamp into the valid vocab range (kept from the
-                # pre-pack path). An out-of-range token id -- e.g. a stale/corrupt
-                # value surfaced by the intermittent spec-decode decode-state race
-                # -- would otherwise reach the frontend's detokenizer as a
-                # token outside the vocabulary.
-                # It must run on-GPU *before* the non_blocking D2H: clamping the
-                # CPU result afterwards would race the in-flight copy. In-place
-                # (clamp_) so output_tokens keeps aliasing _output_pack_buf and
-                # the get_packed_output_d2h data_ptr fast-path still fires -- and
-                # in-place on the forward's inference tensors is only legal inside
-                # inference mode, so re-enter it (maybe_inference_mode mirrors the
-                # forward and reduces to no_grad when inference mode is disabled,
-                # where output_tokens isn't an inference tensor anyway).
-                vocab_size = self.runtime_states.vocab_size
-                with maybe_inference_mode():
-                    output_tokens.clamp_(0, vocab_size - 1)
 
                 # The request ends are complete here: the stop conditions and
                 # the decode commit wrote them before the output copies.

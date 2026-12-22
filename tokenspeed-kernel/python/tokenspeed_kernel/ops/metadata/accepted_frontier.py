@@ -37,7 +37,10 @@ __all__ = ["advance_accepted_frontier"]
 _BLOCK = 128
 
 
-@triton.jit(do_not_specialize=["batch_size", "num_extends"])
+@triton.jit(
+    do_not_specialize=["batch_size", "num_extends", "token_count"],
+    do_not_specialize_on_alignment=["token_count"],
+)
 def _advance_accepted_frontier_kernel(
     req_pool_indices_ptr,
     input_lengths_ptr,
@@ -46,9 +49,12 @@ def _advance_accepted_frontier_kernel(
     batch_size,
     num_extends,
     padding_index,
+    output_tokens,
+    token_count,
+    vocab_size,
     BLOCK: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     row_mask = rows < batch_size
     slots = tl.load(req_pool_indices_ptr + rows, mask=row_mask, other=padding_index)
     input_lengths = tl.load(input_lengths_ptr + rows, mask=row_mask, other=0).to(
@@ -62,6 +68,16 @@ def _advance_accepted_frontier_kernel(
     deltas = tl.where(live, deltas, 0)
     valid = tl.load(valid_cache_lengths_ptr + slots, mask=live, other=0)
     tl.store(valid_cache_lengths_ptr + slots, valid + deltas, mask=live)
+    if output_tokens is not None:
+        # The packed predictions include unaccepted positions. Bound every
+        # token copied to the detokenizer, independently of live state slots.
+        mask = rows < token_count
+        tokens = tl.load(output_tokens + rows, mask=mask, other=0)
+        tl.store(
+            output_tokens + rows,
+            tl.minimum(tl.maximum(tokens, 0), vocab_size - 1),
+            mask=mask,
+        )
 
 
 def _advance_accepted_frontier_torch(
@@ -84,6 +100,8 @@ def advance_accepted_frontier(
     valid_cache_lengths: torch.Tensor,
     num_extends: int,
     padding_index: int,
+    *,
+    packed_output: tuple[torch.Tensor, int] | None = None,
 ) -> None:
     """Add each request's accepted tokens to its cache length.
 
@@ -100,9 +118,11 @@ def advance_accepted_frontier(
         valid_cache_lengths: ``[pool]`` int32 cache lengths, advanced in place.
         num_extends: Leading requests that are extends.
         padding_index: Slot value of a padding row.
+        packed_output: Optional pair of contiguous integer predictions and
+            vocabulary size. Clamp in place after all raw token readers finish.
 
     Returns:
-        None. ``valid_cache_lengths`` is updated in place.
+        None. Updates the frontier and any supplied predictions in place.
 
     Raises:
         ValueError: A tensor is not the shape, dtype or layout the update
@@ -125,11 +145,23 @@ def advance_accepted_frontier(
     if not 0 <= num_extends <= batch_size:
         raise ValueError(f"num_extends {num_extends} exceeds the batch of {batch_size}")
     tensors = [req_pool_indices, input_lengths, accept_lengths, valid_cache_lengths]
+    output_tokens, vocab_size = (
+        packed_output if packed_output is not None else (None, 0)
+    )
+    token_count = 0
+    if output_tokens is not None:
+        if output_tokens.dtype not in (torch.int32, torch.int64) or vocab_size <= 0:
+            raise ValueError(
+                "packed_output needs integer tokens and a positive vocabulary size"
+            )
+        token_count = output_tokens.numel()
+        tensors.append(output_tokens)
     if not all(t.is_contiguous() for t in tensors):
         raise ValueError("advance_accepted_frontier needs contiguous tensors")
     if any(t.device != req_pool_indices.device for t in tensors):
         raise ValueError("advance_accepted_frontier needs colocated tensors")
-    if batch_size == 0:
+    count = max(batch_size, token_count)
+    if count == 0:
         return
     if req_pool_indices.device.type not in ("cuda", "npu"):
         _advance_accepted_frontier_torch(
@@ -140,9 +172,11 @@ def advance_accepted_frontier(
             num_extends,
             padding_index,
         )
+        if output_tokens is not None:
+            output_tokens.clamp_(0, vocab_size - 1)
         return
 
-    _advance_accepted_frontier_kernel[(triton.cdiv(batch_size, _BLOCK),)](
+    _advance_accepted_frontier_kernel[(triton.cdiv(count, _BLOCK),)](
         req_pool_indices,
         input_lengths,
         accept_lengths,
@@ -150,6 +184,9 @@ def advance_accepted_frontier(
         batch_size,
         num_extends,
         padding_index,
+        output_tokens,
+        token_count,
+        vocab_size,
         BLOCK=_BLOCK,
         num_warps=4,
     )

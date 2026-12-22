@@ -321,6 +321,67 @@ def test_verify_stop_bitwise_matches_unfused_sequence(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("replay", [False, True])
+def test_all_nan_verify_preserves_raw_ids_until_frontier(replay):
+    from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
+
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.grammar.capturable_grammar import CapturableGrammarExecutor
+
+    fx = make_v1_fixture(1)
+    fx.pop("width")
+    fx["pairs"][:, 0, 0] = float("nan")
+    pack = torch.empty(9, dtype=torch.int32, device="cuda")
+    tokens, accepted = pack[:8], pack[8:]
+    indices = torch.empty_like(fx["candidates"])
+    ends = torch.empty_like(accepted)
+
+    def verify():
+        vocab_topk_merge_verify_stop(
+            **fx,
+            predicts=tokens,
+            accept_lengths=accepted,
+            accept_index=indices,
+            request_ends=ends,
+            ended_code=REQUEST_ENDED,
+        )
+
+    verify()
+    if replay:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            verify()
+        tokens.zero_()
+        graph.replay()
+    raw = tokens.clone()
+    assert raw[0].item() == -1
+    assert accepted.item() == 1
+    # HIP uses eager grammar. The capturable grammar reads on a side stream.
+    grammar = None
+    if torch.version.hip is None:
+        grammar = CapturableGrammarExecutor(1, 64, max_tokens_per_req=8)
+        grammar.schedule_post_sampler(tokens, accepted)
+    draft = DFlash._current_tokens_from_output(tokens, accepted, 0, 8)
+    if grammar is not None:
+        grammar.join_post_sampler()
+    advance_accepted_frontier(
+        fx["req_pool_indices"],
+        torch.ones_like(accepted),
+        accepted,
+        fx["valid_cache_lengths"],
+        0,
+        fx["padding_index"],
+        packed_output=(tokens, 64),
+    )
+    assert torch.equal(pack[:8], raw.clamp(0, 63))
+    assert draft.item() == -1
+    if grammar is not None:
+        assert grammar.output_tokens[0].item() == -1
+    assert pack[8].item() == 1
+    assert fx["valid_cache_lengths"][1].item() == 11
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("bs", [1, 2, 8, 16])
 @pytest.mark.parametrize("with_anchor", [False, True])
 def test_draft_prep_bitwise_matches_unfused_sequence(bs: int, with_anchor: bool):

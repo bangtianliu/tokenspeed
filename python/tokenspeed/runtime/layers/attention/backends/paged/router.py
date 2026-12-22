@@ -133,6 +133,8 @@ class PagedGroupView:
 
     page_table: torch.Tensor
     kernel_page_size: int
+    # The chain's inclusive lengths, only for a copy-only decode leaf.
+    row_lengths: torch.Tensor | None
 
 
 class CacheGroupRouter(AttentionBackend):
@@ -226,6 +228,8 @@ class CacheGroupRouter(AttentionBackend):
         self.invalidate_draft_table_cache(clear_graphs=True)
         self._offload_adapter = None
         self._stacks: GroupTableStacks | None = None
+        self._row_length_buffer: torch.Tensor | None = None
+        self._length_targets: dict[str, tuple[torch.Tensor, torch.Tensor] | None] = {}
         self._decode_views: dict[tuple[int, int], RouterDecodeWriteLocations] = {}
         # Published write locations: the decode slot (graph-recorded views,
         # refreshed in place) and the extend span (the stack's buffer, or fresh past it).
@@ -467,6 +471,15 @@ class CacheGroupRouter(AttentionBackend):
             device=self.device,
         )
         self._decode_views = {}
+        self._length_targets = {}
+        self._row_length_buffer = None
+        if not self.is_draft and self.spec_num_tokens > 1:
+            # Same attention_state lifetime as the table stacks. Align the
+            # first int32 of every group to 16 bytes even at odd capacities.
+            stride = (max_bs * self.spec_num_tokens + 3) // 4 * 4
+            self._row_length_buffer = torch.zeros(
+                (len(self.leaves), stride), dtype=torch.int32, device=self.device
+            )
         for leaf in self.leaves.values():
             leaf.init_cuda_graph_state(max_bs)
 
@@ -491,9 +504,18 @@ class CacheGroupRouter(AttentionBackend):
             The router remains the only geometry owner.
         """
         page_size = self.stacks.group_kernel_page_size(group_id)
+        rows = None
+        if (
+            self._row_length_buffer is not None
+            and self._length_targets.get(group_id) is not None
+        ):
+            rows = self._row_length_buffer[
+                self.stacks.index(group_id), : bs * self._decode_tokens_per_req
+            ]
         return PagedGroupView(
             page_table=self.stacks.table(group_id, bs),
             kernel_page_size=page_size,
+            row_lengths=rows,
         )
 
     # ------------------------------------------------------------------
@@ -813,6 +835,7 @@ class CacheGroupRouter(AttentionBackend):
         live_bs = 0 if forward_mode.is_idle() else bs
         self._check_live_delivery(live_bs, block_tables)
         self.stacks.fill(bs, live_bs, block_tables)
+        self._length_targets = {}
         self._extend_write_locations = None
         self._decode_request_offset = 0
         if forward_mode.is_extend_or_mixed() and num_extends > 0:
@@ -926,7 +949,9 @@ class CacheGroupRouter(AttentionBackend):
                 for gid, pair in targets.items()
                 if pair is not None
             },
+            row_lengths=self._row_length_buffer,
         )
+        self._length_targets = targets
         return targets
 
     def init_forward_metadata_capture_cuda_graph(

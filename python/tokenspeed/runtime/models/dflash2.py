@@ -55,6 +55,7 @@ from tokenspeed.runtime.models.dflash import (
     DFlashDecoderLayer,
     DFlashDraftModel,
     _get_dflash_layer_sliding_window,
+    _takes_fused_norm,
 )
 from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkAttention
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import (
@@ -473,6 +474,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             residual,
             pending_conv=None,
             defer_mlp_conv=False,
+            zero_residual=False,
         )
         assert pending is None
         return hidden_states, residual
@@ -484,6 +486,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         ctx: ForwardContext,
         residual: torch.Tensor | None,
         pending_conv: tuple[DFlashGroupedConv, torch.Tensor] | None,
+        zero_residual: bool,
     ) -> tuple[
         torch.Tensor, torch.Tensor, tuple[DFlashGroupedConv, torch.Tensor] | None
     ]:
@@ -497,6 +500,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             residual,
             pending_conv=pending_conv,
             defer_mlp_conv=True,
+            zero_residual=zero_residual,
         )
 
     def _forward_impl(
@@ -507,6 +511,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         residual: torch.Tensor | None,
         *,
         pending_conv: tuple[DFlashGroupedConv, torch.Tensor] | None,
+        zero_residual: bool,
         defer_mlp_conv: bool,
     ) -> tuple[
         torch.Tensor, torch.Tensor, tuple[DFlashGroupedConv, torch.Tensor] | None
@@ -515,7 +520,15 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             out, res = super().forward(positions, hidden_states, ctx, residual)
             return out, res, None
 
-        if residual is None:
+        if zero_residual:
+            assert residual is None and pending_conv is None
+            assert self.fused_reduce_norm is not None
+            hidden_states, residual = self.fused_reduce_norm.run_embedding(
+                hidden_states,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+            )
+        elif residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         elif pending_conv is not None:
@@ -641,13 +654,32 @@ class DFlash2DraftModel(DFlashDraftModel):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
         ctx: ForwardContext,
+        *,
+        input_embeds_reduced: bool,
     ) -> torch.Tensor:
         """The layers and the final norm. A block forward of one request that
         the monokernels serve launches every layer, and the last launch runs
         the final norm (``finish_step`` returns its output)."""
         state = self.monokernel_state
+        # Only the first partial embedding has a known zero addend. Replicated
+        # rows skip the reduction altogether and monokernels own their inputs.
+        zero_residual = (
+            not input_embeds_reduced
+            and state is None
+            and self.fused_reduce_norm is not None
+            and self.fused_reduce_norm.supports_embedding(hidden_states)
+            and not ctx.forward_mode.is_idle()
+            and _takes_fused_norm(
+                self.fused_reduce_norm,
+                hidden_states.shape[0],
+                self.layers[0].input_layernorm,
+            )
+        )
+        residual = None
+        if not input_embeds_reduced and not zero_residual:
+            residual = self._zeroed_residual(hidden_states)
+
         if state is None:
             pending_conv: tuple[DFlashGroupedConv, torch.Tensor] | None = None
             for layer in self.layers:
@@ -657,7 +689,9 @@ class DFlash2DraftModel(DFlashDraftModel):
                     ctx=ctx,
                     residual=residual,
                     pending_conv=pending_conv,
+                    zero_residual=zero_residual,
                 )
+                zero_residual = False
             if pending_conv is not None:
                 conv, coeff = pending_conv
                 if residual is None:

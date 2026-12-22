@@ -93,6 +93,7 @@ def torch_prepare_decode_tables(
     pages: tuple[int, ...],
     page_sizes: tuple[int, ...],
     targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
+    row_lengths: torch.Tensor | None = None,
 ) -> None:
     """Torch implementation of ``prepare_decode_tables``' in-place contract."""
     bs = lengths.numel()
@@ -124,6 +125,10 @@ def torch_prepare_decode_tables(
             floor: lengths if floor <= 1 else lengths.clamp_min(floor)
             for floor in {target[2] for _, target in copies}
         }
+        if row_lengths is not None:
+            for g, target in copies:
+                chain = floored[target[2]][:, None] - tokens_per_req + steps + 1
+                row_lengths[g, : bs * tokens_per_req].copy_(chain.flatten())
         torch._foreach_copy_(
             [buf for _, target in copies for buf in target[:2]],
             [

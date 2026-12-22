@@ -875,13 +875,16 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             index, served, state.tapped, state.store_taps
         )
         tree_mask = tree_verify_mask(leaf.tree_verify, chain, rows)
-        if tree_mask is None:
+        if tree_mask is not None:
+            # A tree's row t sits at vc + depth(t), not vc + t.
+            seq_len = state.tree_row_lengths(positions, rows)
+        elif view.row_lengths is not None and view.row_lengths.numel() == rows:
+            seq_len = view.row_lengths
+        else:
+            # Single-token decode or a chain narrower than the prepared window.
             seq_len = state.row_lengths(
                 group_id, leaf.forward_decode_metadata.seq_lens, requests, chain
             )
-        else:
-            # A tree's row t sits at vc + depth(t), not vc + t.
-            seq_len = state.tree_row_lengths(positions, rows)
         h_out = h.new_empty(rows, HIDDEN if whole_rows else owned)
         a_out = attention_input.new_empty(rows, HIDDEN)
         operands = dict(

@@ -1569,6 +1569,11 @@ These are sampler tests with constructed logits, not full-model acceptance tests
 
 ### Outputs are persistent-buffer slices on both paths
 
+Raw token IDs remain visible to diagnostics, grammar, drafting and cache
+updates. At the final frontier update the executor bounds the packed IDs
+for detokenization without breaking the alias used by the host copy.
+N-gram commits and strided outputs retain a separate in-place clamp.
+
 The forward's fifth output slot may carry fixed-width binary full-vocabulary
 rows and their sampled logprobs. Eager and graph decode use the same live-row
 slice; prompt and JSON Top-K lists remain eager-only. See
@@ -1906,6 +1911,11 @@ attached; this includes the inherited GDN/PLE staging budget and PLE commit
 rows.
 
 ## One block-table route: router + leaves
+
+For target chains the router can publish each token's inclusive length
+alongside the copy-only leaf's page table. The same decode fill refreshes
+this `attention_state` buffer in eager execution and before graph replay.
+Tree positions and narrower chains keep their own length calculation.
 
 The layering between the scheduler's block vocabulary and the kernels' page
 vocabulary is fixed, with exactly one conversion point:

@@ -42,11 +42,13 @@ from tokenspeed_kernel.ops.attention.prologue import (
     LatentKVCache,
     MLAExpandedKV,
     MLAPrologueOutput,
+    ProjectedQKV,
     RelativeHeadNorm,
     Rotary,
     gqa_prologue,
     latent_store,
     mla_prologue,
+    projected_gqa_prologue,
 )
 from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.platform import pdl_enabled
@@ -340,6 +342,42 @@ class PagedAttention(nn.Module):
             rmsnorm_output_gate.eps,
             pdl_enabled(),
         )
+
+    def forward_projected(
+        self,
+        projection: ProjectedQKV,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        **kwargs,
+    ) -> torch.Tensor:
+        """:meth:`forward` of the rows ``projection`` projects: the projection
+        and the prologue run as one ``projected_gqa_prologue``, which a solution
+        may fuse into the GEMM."""
+        if ctx.forward_mode.is_idle():
+            qkv = projection.project(projection.hidden)
+            q, k, v = qkv.split(
+                [
+                    self.tp_q_head_num * self.qk_head_dim,
+                    self.tp_k_head_num * self.qk_head_dim,
+                    self.tp_v_head_num * self.v_head_dim,
+                ],
+                dim=-1,
+            )
+            return self.attend(q, k, v, ctx, **kwargs)
+        norm, rotary = self._steps(positions)
+        out = projected_gqa_prologue(
+            projection,
+            norm=norm,
+            rotary=rotary,
+            cache=self._write_target(projection.hidden, ctx),
+            query_dtype=ctx.attn_backend.query_dtype(
+                self, ctx.forward_mode, projection.hidden.dtype
+            ),
+            return_kv=not ctx.forward_mode.is_decode(),
+            solution=None,
+            override=None,
+        )
+        return self.attend(out.q, out.k, out.v, ctx, **kwargs)
 
     def decode_kv_view(self, ctx: ForwardContext) -> "DecodeKVView | None":
         """This layer's paged cache and decode metadata, for a kernel that runs

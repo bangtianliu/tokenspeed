@@ -1068,7 +1068,8 @@ def test_a_draft_block_takes_the_last_launchs_final_norm(launches: str) -> None:
     model.final_norm = lambda hidden_states, residual, ctx: -hidden_states
     hidden = torch.zeros(2, 3)
 
-    out = model.run_decoder(torch.zeros(2), hidden, torch.zeros(2, 3), None)
+    model._residual_buffer = None
+    out = model.run_decoder(torch.zeros(2), hidden, None, input_embeds_reduced=False)
 
     want = normed if launches == "final norm" else -(hidden + 2)
     torch.testing.assert_close(out, want)

@@ -138,6 +138,7 @@ class InputBuffers:
             self._row_slots[1].fill_(self.execution_slot_padding)
             self._fresh_execution_slots = self._row_slots[0, :0]
             self._last_step_inputs_key: tuple | None = None
+            self._round_inputs_loaded: bool = False
             self.step_inputs_skipped: int = 0
             self.step_inputs_uploaded: int = 0
             self.execution_slots_buf = self._row_slots[1]
@@ -507,6 +508,7 @@ class InputBuffers:
         total_tokens: int,
         *,
         staging: StepStaging,
+        load_decode_round_inputs: bool = False,
     ):
         """The inputs the batch fixes on its own; a pending draft round reads
         and writes none of them (see ``load_round_inputs``).
@@ -514,6 +516,7 @@ class InputBuffers:
         ``staging`` is the forward's host staging (``StagingRing``): the row
         slots, input lengths and prep-tape registers upload from it, and its
         owner keeps it unwritten until this forward commits."""
+        self._round_inputs_loaded = False
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         # Request metadata still casts C++ vectors to lists on each read.
@@ -620,13 +623,43 @@ class InputBuffers:
         # directly, so the indexSelect + compute_position + seq_lens add are
         # all gone.
         if num_extends == 0 and batch_size > 0:
-            fused_decode_input_prep(
-                positions_ptr=self.positions_buf[:total_tokens],
-                seq_lens_out_ptr=self.seq_lens_buf[:batch_size],
-                req_pool_indices=req_pool_indices_device,
-                valid_cache_lengths=runtime_states.valid_cache_lengths,
-                uniform_input_length=total_tokens // batch_size,
-            )
+            width = runtime_states.future_input_map.shape[1]
+            if (
+                load_decode_round_inputs
+                and decode_input_ids is None
+                and self.ngram_previous_tokens_buf is None
+                and self.input_ids_buf.is_cuda
+                and runtime_states.future_input_map.dtype == torch.int32
+                and self.input_ids_buf.dtype == torch.int32
+                and total_tokens == batch_size * width
+            ):
+                from tokenspeed_kernel.ops.metadata import (
+                    gather_clamped_decode_inputs,
+                )
+
+                gather_clamped_decode_inputs(
+                    runtime_states.future_input_map,
+                    req_pool_indices_device,
+                    self.input_ids_buf[:total_tokens],
+                    runtime_states.input_vocab_size,
+                    (
+                        runtime_states.vocab_size
+                        if width > 1
+                        else runtime_states.input_vocab_size
+                    ),
+                    valid_cache_lengths=runtime_states.valid_cache_lengths,
+                    positions_out=self.positions_buf[:total_tokens],
+                    seq_lens_out=self.seq_lens_buf[:batch_size],
+                )
+                self._round_inputs_loaded = True
+            else:
+                fused_decode_input_prep(
+                    positions_ptr=self.positions_buf[:total_tokens],
+                    seq_lens_out_ptr=self.seq_lens_buf[:batch_size],
+                    req_pool_indices=req_pool_indices_device,
+                    valid_cache_lengths=runtime_states.valid_cache_lengths,
+                    uniform_input_length=total_tokens // batch_size,
+                )
             # Decode path's seq_lens / positions are done.
             valid_cache_lengths = None
         else:
@@ -730,6 +763,12 @@ class InputBuffers:
     ) -> None:
         """The inputs the previous draft round writes (decode ids, n-gram
         inputs), after ``fill_input_buffers`` and once that round completes."""
+        if self._round_inputs_loaded:
+            self._round_inputs_loaded = False
+            self.fill_ngram_inputs(
+                ngram_inputs, total_tokens, runtime_states, forward_op
+            )
+            return
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]

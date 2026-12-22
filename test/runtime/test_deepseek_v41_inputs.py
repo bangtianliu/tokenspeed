@@ -313,6 +313,50 @@ def _sample(ib, runtime, ids, num_extends, accept_lengths, has_drafter):
     )
 
 
+@pytest.mark.parametrize("ngram", [False, True])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_only_host_predictions_are_clamped(buffers, ngram, stride):
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+
+    ib, runtime = buffers
+    if not ngram:
+        runtime = RuntimeStates(5, VOCAB_SIZE, VOCAB_SIZE, 1, device=ib.device)
+    ex = ModelExecutor.__new__(ModelExecutor)
+    ex.runtime_states = runtime
+    ex.input_buffers = ib
+    ex.drafter = None
+    ib.fill_dummy_decode_buffers(3, 3)
+    slots = torch.arange(1, 4, dtype=torch.int64, device=ib.device)
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=3,
+        num_extends=0,
+        input_num_tokens=3,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 3, 1),
+    )
+    with torch.inference_mode():
+        pack = torch.full((3 * stride + 3,), 1, dtype=torch.int32, device=ib.device)
+        predictions = pack[: 3 * stride : stride]
+        predictions[0] = -1
+        predictions[1] = VOCAB_SIZE
+    raw = predictions.clone()
+    guard = NanGuard(3, ib.device)
+    guard.reset(3)
+    guard.merge_oov(predictions, ctx, VOCAB_SIZE)
+    accepts = pack[-3:]
+    ex._update_runtime_state(
+        slots, predictions, accepts, accepts, 0, output_layout=ctx.output_layout
+    )
+    assert guard.flags.tolist() == [1, 1, 0]
+    assert torch.equal(runtime.future_input_map[slots, 0], raw)
+    assert runtime.valid_cache_lengths[slots].tolist() == [1, 1, 1]
+    assert pack[: 3 * stride : stride].tolist() == [0, VOCAB_SIZE - 1, 1]
+    assert accepts.tolist() == [1, 1, 1]
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_chunked_prefill_and_pending_overlap_samples(buffers, overlap):
     ib, runtime = buffers

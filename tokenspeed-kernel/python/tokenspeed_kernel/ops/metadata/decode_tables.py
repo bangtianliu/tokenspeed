@@ -60,6 +60,7 @@ class _GroupBuffers(NamedTuple):
         "table_stride",
         "group_stride",
         "location_stride",
+        "row_length_stride",
         "tokens_per_req",
     ],
     do_not_specialize_on_alignment=[
@@ -67,6 +68,7 @@ class _GroupBuffers(NamedTuple):
         "table_stride",
         "group_stride",
         "location_stride",
+        "row_length_stride",
         "tokens_per_req",
     ],
 )
@@ -77,6 +79,8 @@ def _decode_tables_kernel(
     group_stride,
     locations,
     location_stride,
+    row_lengths,
+    row_length_stride,
     lengths,
     actual_bs,
     tokens_per_req,
@@ -131,6 +135,18 @@ def _decode_tables_kernel(
                     )
                 for start in range(0, tokens_per_req, BLOCK):
                     step = start + tl.arange(0, BLOCK)
+                    if COPIES[g]:
+                        if row_lengths is not None:
+                            # Match the leaf's floored length even on padding.
+                            # Write slots below use the original length.
+                            tl.store(
+                                row_lengths
+                                + g * row_length_stride.to(tl.int64)
+                                + row * tokens_per_req
+                                + step,
+                                value - tokens_per_req + step + 1,
+                                step < tokens_per_req,
+                            )
                     pos = tl.maximum(length - tokens_per_req + step, 0)
                     index = pos // PAGE_SIZES[g]
                     block = index // RATIOS[g]
@@ -171,6 +187,7 @@ def prepare_decode_tables(
     pages: tuple[int, ...],
     page_sizes: tuple[int, ...],
     targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
+    row_lengths: torch.Tensor | None = None,
 ) -> None:
     """Fill existing decode buffers; return None.
 
@@ -183,10 +200,24 @@ def prepare_decode_tables(
     Each target is None or a disjoint
     (length buffer, page table, length floor) tuple owned by its leaf. Destinations
     must not alias live sources or each other. Length floors <= 1 preserve the input.
+    Optional int32 ``row_lengths[group, token]`` receives the inclusive length of
+    each chain row for groups with a target, in request order including padding.
     Non-CUDA tensors use the Torch reference; GPU implementations use the registry.
     """
     if locations.dtype != torch.int64:
         raise ValueError("write locations require an int64 destination")
+    if row_lengths is not None and (
+        row_lengths.dtype != torch.int32
+        or row_lengths.device != tables.device
+        or row_lengths.ndim != 2
+        or row_lengths.shape[0] != len(sources)
+        or row_lengths.shape[1] < lengths.numel() * tokens_per_req
+        or row_lengths.stride(1) != 1
+        or row_lengths.stride(0) < lengths.numel() * tokens_per_req
+    ):
+        raise ValueError(
+            "row_lengths needs disjoint int32 rows covering the decode window"
+        )
     if not tables.is_cuda:
         from tokenspeed_kernel.numerics.torch.metadata import (
             torch_prepare_decode_tables,
@@ -204,6 +235,7 @@ def prepare_decode_tables(
             pages,
             page_sizes,
             targets,
+            row_lengths,
         )
         return
     kernel = select_kernel(
@@ -223,6 +255,7 @@ def prepare_decode_tables(
         pages,
         page_sizes,
         targets,
+        row_lengths,
     )
 
 
@@ -247,6 +280,7 @@ def triton_prepare_decode_tables(
     pages,
     page_sizes,
     targets,
+    row_lengths,
 ):
     """Portable implementation of :func:`prepare_decode_tables`."""
     groups = tuple(
@@ -273,6 +307,8 @@ def triton_prepare_decode_tables(
         tables.stride(0),
         locations,
         locations.stride(0),
+        row_lengths,
+        row_lengths.stride(0) if row_lengths is not None else 0,
         lengths,
         actual_bs,
         tokens_per_req,

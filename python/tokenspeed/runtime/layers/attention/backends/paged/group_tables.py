@@ -489,6 +489,7 @@ class GroupTableStacks:
         tokens_per_req: int,
         *,
         targets: Mapping[str, tuple[torch.Tensor, torch.Tensor, int]],
+        row_lengths: torch.Tensor | None = None,
     ) -> None:
         """Refresh tables, write slots and disjoint leaf buffers in place.
 
@@ -496,6 +497,8 @@ class GroupTableStacks:
         ``decode_buffer_targets``. Leaves without copy-only refreshes are absent.
         The existing buffers remain graph-stable; no intermediate table read
         is needed to derive write slots from the scheduler blocks.
+        When supplied, row_lengths receives the per-token lengths for these
+        same leaves in stack order.
         """
         if not 0 <= actual_bs <= bs <= self.max_bs:
             raise RuntimeError(f"invalid decode batch {actual_bs=} {bs=}")
@@ -530,6 +533,7 @@ class GroupTableStacks:
             pages=self._max_num_pages,
             page_sizes=self.page_sizes_cpu,
             targets=tuple(targets.get(gid) for gid in self.group_ids),
+            row_lengths=row_lengths,
         )
 
     def _fill_torch(

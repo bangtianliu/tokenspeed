@@ -36,6 +36,9 @@ def test_dynamic_shapes_do_not_compile(block_id):
     tables = torch.empty((1, 17, 80), dtype=torch.int32, device="cuda")
     locations = torch.empty((1, 17 * 8), dtype=torch.int64, device="cuda")
     lengths = torch.full((17,), 65, dtype=torch.int32, device="cuda")
+    rows = torch.empty((1, 17 * 8), dtype=torch.int32, device="cuda")
+    copied = torch.empty_like(lengths)
+    pages = torch.empty_like(tables[0])
 
     def refresh(bs, columns, width, offset):
         raw = torch.full(
@@ -52,7 +55,8 @@ def test_dynamic_shapes_do_not_compile(block_id):
             atom_pages_per_block=(8,),
             pages=(80,),
             page_sizes=(64,),
-            targets=(None,),
+            targets=((copied[:bs], pages[:bs], 8),),
+            row_lengths=rows,
         )
 
     refresh(1, 17, 1, 0)
@@ -60,6 +64,7 @@ def test_dynamic_shapes_do_not_compile(block_id):
         for args in ((3, 19, 4, 1), (16, 32, 8, 0), (17, 33, 3, 3)):
             refresh(*args)
     # Eight atom pages per block and 64 tokens per page: the wide case starts at 2**31.
+    assert rows[0, :51].tolist() == [63, 64, 65] * 17
     first_slot = block_id * 8 * 64
     torch.testing.assert_close(
         locations[0, :3],
@@ -118,6 +123,7 @@ def test_cpu_decode_buffers(actual_bs, width, atoms):
     source = raw.repeat_interleave(2, dim=1)[:, ::2]
     tables = torch.full((3, 4, 7), -99, dtype=torch.int32)
     locations = torch.full((3, 3 * width + 4), -99, dtype=torch.int64)
+    rows = torch.full_like(locations, -99, dtype=torch.int32)
     lengths = torch.tensor([1, 9, 100], dtype=torch.int32)
     targets = tuple(
         (
@@ -160,15 +166,25 @@ def test_cpu_decode_buffers(actual_bs, width, atoms):
         pages=pages,
         page_sizes=sizes,
         targets=targets,
+        row_lengths=rows,
     )
     torch.testing.assert_close(tables, expected_tables, atol=0, rtol=0)
     torch.testing.assert_close(locations, expected_locations, atol=0, rtol=0)
     for g, target in enumerate(targets):
+        assert (rows[g, 3 * width :] == -99).all()
+        if target is None:
+            assert (rows[g] == -99).all()
         if target is not None:
             expected_lengths = (
                 lengths.clamp_min(target[2]) if target[2] > 1 else lengths
             )
             torch.testing.assert_close(target[0], expected_lengths, atol=0, rtol=0)
+            expected = expected_lengths[:, None] + torch.arange(
+                1 - width, 1, dtype=torch.int32
+            )
+            torch.testing.assert_close(
+                rows[g, : 3 * width], expected.flatten(), atol=0, rtol=0
+            )
             torch.testing.assert_close(
                 target[1], expected_tables[g, :3, : pages[g]], atol=0, rtol=0
             )

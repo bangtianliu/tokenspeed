@@ -94,7 +94,8 @@ def test_fused_advance_rejects_mistyped_cache_lengths():
         advance_accepted_frontier(slots, inputs, accepts, valid.long(), 2, pool - 1)
 
 
-def test_fused_advance_compiles_once_across_batch_shapes():
+@pytest.mark.parametrize("pack", [False, True])
+def test_fused_advance_compiles_once_across_batch_shapes(pack):
     """Batch and extend counts change every round; none may key a new binary."""
     from tokenspeed_kernel.ops.metadata.accepted_frontier import (
         _advance_accepted_frontier_kernel,
@@ -110,8 +111,21 @@ def test_fused_advance_compiles_once_across_batch_shapes():
         torch_advance_accepted_frontier(
             slots, inputs, accepts, expected, num_extends, pool - 1
         )
-        advance_accepted_frontier(slots, inputs, accepts, valid, num_extends, pool - 1)
+        packed = torch.arange(batch * 8 + 4, dtype=torch.int32, device=_DEVICE) - 3
+        reference = packed.clone()
+        if pack:
+            reference[: batch * 8].clamp_(0, 63)
+        advance_accepted_frontier(
+            slots,
+            inputs,
+            accepts,
+            valid,
+            num_extends,
+            pool - 1,
+            packed_output=(packed[: batch * 8], 64) if pack else None,
+        )
         assert torch.equal(valid, expected)
+        assert torch.equal(packed, reference)
 
     run(7, 3)
     with assert_no_triton_compile(_advance_accepted_frontier_kernel):

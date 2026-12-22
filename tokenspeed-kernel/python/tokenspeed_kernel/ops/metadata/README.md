@@ -64,3 +64,11 @@ keeping page holes and padded requests zero. Positions and physical-slot
 arithmetic use int64; destinations retain their existing integer dtypes and
 storage addresses. Query width changes the columns gathered for each row and
 does not introduce per-request Python work.
+
+The optional row-length output uses the leaf's length after its floor,
+including padded requests. For width `k`, row `t` has length
+`leaf_length - k + t + 1`. Write locations still use the original length.
+
+`advance_accepted_frontier` can also clamp a contiguous prediction buffer
+in place for the host copy. It bounds every prediction, including the unused
+suffix of a verify, independently of which requests advance their frontier.
