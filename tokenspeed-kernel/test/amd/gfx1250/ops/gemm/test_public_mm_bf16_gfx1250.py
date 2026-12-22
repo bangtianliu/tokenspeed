@@ -22,9 +22,16 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import torch
-from utils import assert_warmup_covers, compiled_kernels, is_cdna5
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    compiled_kernels,
+    is_cdna5,
+)
 
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
@@ -174,6 +181,88 @@ def test_decode_tiles_match_reference(m, n, k, out_dtype) -> None:
         )
 
 
+def _check_dense_wmma_results(binary) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (
+        check_wmma_results_settled,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.tdm_checks import check_tdm_read_barriers
+
+    check_tdm_read_barriers(
+        binary.asm["amdgcn"],
+        num_warps=binary.metadata.num_warps,
+        private_gemv_weights=False,
+    )
+    # LLVM prints the encoded low bits followed by the physical VGPR name.
+    # Keep the latter so that v122 and v122 /*v378*/ remain distinct.
+    asm = re.sub(
+        r"\bv(?:\[\d+:\d+\]|\d+)\s*/\*(v(?:\[\d+:\d+\]|\d+))\*/",
+        r"\1",
+        binary.asm["amdgcn"],
+    )
+    assert "/*v" not in asm
+    check_wmma_results_settled(asm)
+
+
+@pytest.mark.parametrize(
+    ("block_m", "block_k", "buffers", "tiles", "split_k"),
+    [
+        (128, 128, 4, 320, 1),  # whole stages
+        (64, 256, 3, 160, 1),  # two stages per tile, six buffers
+        (64, 256, 3, 81, 2),  # first half-stage count past the unroll limit
+        (64, 128, 2, 161, 2),  # minimum ring, odd tail
+        (64, 128, 3, 165, 1),  # odd ring with a refill in the drain
+    ],
+)
+def test_long_k_projection(block_m, block_k, buffers, tiles, split_k) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        _launch_wmma_tdm_dense_tiles,
+        _wmma_tdm_dense_kernel,
+        gluon_wmma_dense_reduce_gfx1250,
+    )
+
+    def project(a, b):
+        out = a.new_empty((a.shape[0], b.shape[0]), dtype=torch.float32)
+        _launch_wmma_tdm_dense_tiles(
+            a,
+            b,
+            out,
+            block_m=block_m,
+            block_n=128,
+            block_k=block_k,
+            num_buffers=buffers,
+            split_k=split_k,
+            warp_bases=((0, 1), (1, 0)),
+            counters=None,
+        )
+        return out
+
+    m, n, k = block_m + 1, 256, split_k * tiles * block_k
+    generator = torch.Generator(device="cuda").manual_seed(k)
+    # Small integers make the full dot exact in FP32 in any reduction order.
+    a, b = (
+        torch.randint(-4, 5, (rows, k), device="cuda", generator=generator).bfloat16()
+        for rows in (m, n)
+    )
+    _wmma_tdm_dense_kernel.device_caches.clear()
+    assert torch.equal(project(a, b), a.float() @ b.float().T)
+    (binary,) = compiled_kernels(_wmma_tdm_dense_kernel)
+    _check_dense_wmma_results(binary)
+    with assert_no_triton_compile(
+        _wmma_tdm_dense_kernel, gluon_wmma_dense_reduce_gfx1250
+    ):
+        assert torch.equal(project(a[:-1], b), a[:-1].float() @ b.float().T)
+
+    # Insert zero tiles around the same random products. Removing whole K
+    # tiles keeps the order in each accumulator and the split boundaries.
+    keep = [0, 1, 5, 6, tiles // 2, tiles - 5, tiles - 2, tiles - 1]
+    short = _operands(m, n, split_k * len(keep) * block_k, seed=k)
+    for dst, src in zip((a, b), short, strict=True):
+        dst.zero_().view(-1, split_k, tiles, block_k)[:, :, keep, :] = src.view(
+            -1, split_k, len(keep), block_k
+        )
+    assert torch.equal(project(a, b), project(*short))
+
+
 def test_decode_tiles_cover_the_batch_with_64_row_tiles() -> None:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         _mm_a16w16_decode_tiles,
@@ -214,7 +303,6 @@ def test_projection_warmup_rows_compile_every_row_count(n, k) -> None:
         _wmma_tdm_dense_kernel,
         gluon_wmma_dense_reduce_gfx1250,
     )
-    from tokenspeed_kernel_amd.ops.gfx1250.tdm_checks import check_tdm_read_barriers
 
     max_rows = 512
     A, B = _operands(max_rows, n, k, seed=n + k)
@@ -233,8 +321,4 @@ def test_projection_warmup_rows_compile_every_row_count(n, k) -> None:
     binaries = compiled_kernels(_wmma_tdm_dense_kernel)
     assert binaries
     for binary in binaries:
-        check_tdm_read_barriers(
-            binary.asm["amdgcn"],
-            num_warps=binary.metadata.num_warps,
-            private_gemv_weights=False,
-        )
+        _check_dense_wmma_results(binary)

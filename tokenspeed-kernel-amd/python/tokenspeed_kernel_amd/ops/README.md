@@ -940,6 +940,16 @@ LDS while the current tile's WMMAs run. Each tile's two K halves accumulate
 separately and are summed after the loop, so the WMMAs do not form one long
 dependent chain.
 
+The dense kernel unrolls up to 160 TDM stages per K partition. This covers
+the 40960-wide context projection with four or eight column shards.
+Beyond that, unrolling the widest tiles produces tens of thousands of WMMA
+instructions. A loop repeats a whole ring of buffers (two rings if needed
+to preserve the alternating accumulators), then unrolls the remaining
+stages as the pipeline drains. Each wait allows two outstanding loads per
+later stage. An explicit TENSORcnt wait keeps that count across the loop
+backedge. The long loop follows each per-wave wait with a workgroup
+barrier so all producers finish before any wave reads the shared tile.
+
 Both paths accumulate in FP32 and round to BF16 once. Direct launches store
 that conversion from the producer. Split-K launches write one FP32 partial
 matrix per K partition, then a separate reduction sums those partials in FP32

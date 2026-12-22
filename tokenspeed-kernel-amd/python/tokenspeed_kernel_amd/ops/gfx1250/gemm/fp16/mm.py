@@ -27,6 +27,7 @@ import functools
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv
 
 _LARGEM_MIN_M = 512
 _LARGEM_BLOCK_M_CROSSOVER = 12288
@@ -62,6 +63,8 @@ _MID_M_SPLIT_K = (5, 4, 2)
 _LDS_BYTES = 320 * 1024
 # Requested TDM buffers; _dense_num_buffers caps them by K and LDS.
 _DENSE_BUFFERS = 8
+# Long K partitions otherwise expand into tens of thousands of WMMAs.
+_DENSE_UNROLL_LIMIT: gl.constexpr = gl.constexpr(160)
 # Paired gate+up holds two B rings alongside one A ring; six stages fit one
 # resident program in LDS with room to spare and measured best on MI455X.
 _PAIRED_SILU_BUFFERS = 6
@@ -142,6 +145,96 @@ def _dense_xcd_tile(pid_n, pid_split, pid_m, grid_n, grid_split, grid_m, NUM_XCD
         pid_n = column % grid_n
         pid_split = column // grid_n
     return pid_n, pid_split, pid_m
+
+
+@gluon.jit
+def _dense_wait(OUTSTANDING: gl.constexpr, STAGES: gl.constexpr):
+    if STAGES > _DENSE_UNROLL_LIMIT:
+        # The compiler can recount a TDM wait across a loop as zero.
+        gemv.tensor_wait(OUTSTANDING)
+        # The wait retires only this wave's loads. Other waves also write
+        # the tile that the next LDS reads consume.
+        gl.barrier()
+    else:
+        gl.amd.cdna5.tdm.async_wait(OUTSTANDING)
+
+
+@gluon.jit
+def _dense_k_steps(
+    a_desc,
+    b_desc,
+    a_smem,
+    b_smem,
+    k_base,
+    sums,
+    operands,
+    dot_layout_a: gl.constexpr,
+    dot_layout_b: gl.constexpr,
+    half_k: gl.constexpr,
+    STAGE_K: gl.constexpr,
+    HALF_STAGES: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    num_k_tiles: gl.constexpr,
+    START: gl.constexpr,
+    END: gl.constexpr,
+):
+    """Consume a full ring period or the final stages of one K partition."""
+    acc, acc_hi = sums
+    a_lo, b_lo = operands[0], operands[1]
+    if not HALF_STAGES:
+        a_hi, b_hi = operands[2], operands[3]
+    for tile in gl.static_range(START, END):
+        if tile + NUM_BUFFERS - 1 < num_k_tiles:
+            # This buffer held stage - 1, which is already in registers.
+            offset = (k_base + tile + NUM_BUFFERS - 1) * STAGE_K
+            buffer = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
+            gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(buffer))
+            gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(buffer))
+        if tile + 1 < num_k_tiles:
+            # Wait for tile + 1 only; later tiles' A/B pairs stay in flight.
+            _dense_wait(
+                2 * (min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1),
+                num_k_tiles,
+            )
+            buffer = (tile + 1) % NUM_BUFFERS
+            next_a_lo = (
+                a_smem.index(buffer).slice(0, half_k, 1).load(layout=dot_layout_a)
+            )
+            next_b_lo = (
+                b_smem.index(buffer)
+                .slice(0, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+            if not HALF_STAGES:
+                next_a_hi = (
+                    a_smem.index(buffer)
+                    .slice(half_k, half_k, 1)
+                    .load(layout=dot_layout_a)
+                )
+                next_b_hi = (
+                    b_smem.index(buffer)
+                    .slice(half_k, half_k, 1)
+                    .permute([1, 0])
+                    .load(layout=dot_layout_b)
+                )
+        if not HALF_STAGES:
+            acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
+            acc_hi = gl.amd.cdna5.wmma(a_hi, b_hi, acc_hi)
+        elif tile % 2 == 0:
+            acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
+        else:
+            acc_hi = gl.amd.cdna5.wmma(a_lo, b_lo, acc_hi)
+        if tile + 1 < num_k_tiles:
+            a_lo = next_a_lo
+            b_lo = next_b_lo
+            if not HALF_STAGES:
+                a_hi = next_a_hi
+                b_hi = next_b_hi
+    if HALF_STAGES:
+        return (acc, acc_hi), (a_lo, b_lo)
+    else:
+        return (acc, acc_hi), (a_lo, b_lo, a_hi, b_hi)
 
 
 @gluon.jit(
@@ -309,7 +402,7 @@ def _wmma_tdm_dense_kernel(
     half_k: gl.constexpr = BLOCK_K // 2
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
     acc_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
-    gl.amd.cdna5.tdm.async_wait(2 * (min(NUM_BUFFERS - 1, num_k_tiles) - 1))
+    _dense_wait(2 * (min(NUM_BUFFERS - 1, num_k_tiles) - 1), num_k_tiles)
     a_lo = a_smem.index(0).slice(0, half_k, 1).load(layout=dot_layout_a)
     b_lo = b_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
     if not HALF_STAGES:
@@ -320,54 +413,58 @@ def _wmma_tdm_dense_kernel(
             .permute([1, 0])
             .load(layout=dot_layout_b)
         )
-    for tile in gl.static_range(num_k_tiles):
-        if tile + NUM_BUFFERS - 1 < num_k_tiles:
-            # This buffer held stage - 1, which is already in registers.
-            offset = (k_base + tile + NUM_BUFFERS - 1) * STAGE_K
-            buffer = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
-            gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(buffer))
-            gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(buffer))
-        if tile + 1 < num_k_tiles:
-            # Wait for tile + 1 only; later tiles' A/B pairs stay in flight.
-            gl.amd.cdna5.tdm.async_wait(
-                2 * (min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1)
+        operands = (a_lo, b_lo, a_hi, b_hi)
+    else:
+        operands = (a_lo, b_lo)
+
+    # Begin each iteration at ring slot zero and, for half stages, on the
+    # low accumulator. Only the drain may run out of stages to prefetch.
+    period: gl.constexpr = NUM_BUFFERS * (2 if HALF_STAGES and NUM_BUFFERS % 2 else 1)
+    drain: gl.constexpr = (
+        (num_k_tiles - NUM_BUFFERS + 1) // period * period
+        if num_k_tiles > _DENSE_UNROLL_LIMIT
+        else 0
+    )
+    sums = (acc, acc_hi)
+    if drain > 0:
+        for start in range(0, drain, period):
+            sums, operands = _dense_k_steps(
+                a_desc,
+                b_desc,
+                a_smem,
+                b_smem,
+                k_base + start,
+                sums,
+                operands,
+                dot_layout_a,
+                dot_layout_b,
+                half_k,
+                STAGE_K,
+                HALF_STAGES,
+                NUM_BUFFERS,
+                num_k_tiles,
+                0,
+                period,
             )
-            buffer = (tile + 1) % NUM_BUFFERS
-            next_a_lo = (
-                a_smem.index(buffer).slice(0, half_k, 1).load(layout=dot_layout_a)
-            )
-            next_b_lo = (
-                b_smem.index(buffer)
-                .slice(0, half_k, 1)
-                .permute([1, 0])
-                .load(layout=dot_layout_b)
-            )
-            if not HALF_STAGES:
-                next_a_hi = (
-                    a_smem.index(buffer)
-                    .slice(half_k, half_k, 1)
-                    .load(layout=dot_layout_a)
-                )
-                next_b_hi = (
-                    b_smem.index(buffer)
-                    .slice(half_k, half_k, 1)
-                    .permute([1, 0])
-                    .load(layout=dot_layout_b)
-                )
-        if not HALF_STAGES:
-            acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
-            acc_hi = gl.amd.cdna5.wmma(a_hi, b_hi, acc_hi)
-        elif tile % 2 == 0:
-            acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
-        else:
-            acc_hi = gl.amd.cdna5.wmma(a_lo, b_lo, acc_hi)
-        if tile + 1 < num_k_tiles:
-            a_lo = next_a_lo
-            b_lo = next_b_lo
-            if not HALF_STAGES:
-                a_hi = next_a_hi
-                b_hi = next_b_hi
-    acc = acc + acc_hi
+    sums, _ = _dense_k_steps(
+        a_desc,
+        b_desc,
+        a_smem,
+        b_smem,
+        k_base,
+        sums,
+        operands,
+        dot_layout_a,
+        dot_layout_b,
+        half_k,
+        STAGE_K,
+        HALF_STAGES,
+        NUM_BUFFERS,
+        num_k_tiles,
+        drain,
+        num_k_tiles,
+    )
+    acc = sums[0] + sums[1]
     gl.amd.cdna5.tdm.async_wait(0)
 
     tile_m = off_m + gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
