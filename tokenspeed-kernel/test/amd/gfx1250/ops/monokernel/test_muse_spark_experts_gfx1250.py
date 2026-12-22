@@ -83,6 +83,7 @@ def experts_kernel(
     pre_gain,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
+    ROWS_IN_THREAD: gl.constexpr,
 ):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
@@ -94,10 +95,25 @@ def experts_kernel(
         moe_experts.xq_stage(mb, task, pre_gain, "xq")
     task, active = schedule.stage_task(PLAN, "ex1")
     if active:
-        moe_experts.ex1_stage(mb, task, w13, s13, s13_we, s13_wn, s13_se, s13_sn, "ex1")
+        # No icache.pad in this kernel: no prefetch.
+        moe_experts.ex1_stage(
+            mb,
+            task,
+            w13,
+            s13,
+            s13_we,
+            s13_wn,
+            s13_se,
+            s13_sn,
+            False,
+            ROWS_IN_THREAD,
+            "ex1",
+        )
     task, active = schedule.stage_task(PLAN, "ex2")
     if active:
-        moe_experts.ex2_stage(mb, task, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2")
+        moe_experts.ex2_stage(
+            mb, task, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, ROWS_IN_THREAD, "ex2"
+        )
 
 
 def _raw_experts(rank: int, device: torch.device):
@@ -176,10 +192,15 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
         w13, s13 = _swizzle_mxfp4(*_raw_experts(me, device)[:2])
         w2, s2 = _swizzle_mxfp4(*_raw_experts(me, device)[2:])
         group.finish_prepare()
-        for launch in range(2):
+        # Two inputs, each launched with both row bookkeepings
+        # (moe_experts._picked_rows's ROWS_IN_THREAD) on its own step: both
+        # must match the reference and give the same bits.
+        first = {}
+        for launch in range(4):
+            in_thread = launch % 2 == 1
             step = 10 + launch
             tag = launch_tag(step, 0)
-            g = torch.Generator().manual_seed(77 + launch)
+            g = torch.Generator().manual_seed(77 + launch // 2)
             pooled = torch.randn(rows, POOLED, generator=g).to(torch.bfloat16)
             gain = 1.0 + 0.1 * torch.randn(POOLED, generator=g)
             gain = gain.to(torch.bfloat16).float()
@@ -219,6 +240,7 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
                 gain.to(device),
                 plan.key,
                 me,
+                in_thread,
                 num_warps=dims.NUM_WARPS,
                 **extern_compile_options(),
             )
@@ -259,6 +281,10 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
                     copy=step & 1,
                 )
                 got = got.view(torch.bfloat16).view(WORLD, TOP_K, POOLED).cpu()
+                if in_thread:
+                    assert torch.equal(got.view(torch.int16), first[row]), row
+                else:
+                    first[row] = got.view(torch.int16).clone()
                 for src in range(WORLD):
                     exact, bound = want[src]
                     err = (got[src].double() - exact[row]).abs()

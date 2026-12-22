@@ -454,20 +454,6 @@ def gluon_muse_spark_layer_gfx1250(
         h_next,
         a_out,
     ) = moe_ops
-    (
-        w13,
-        s13,
-        w2,
-        s2,
-        s13_we,
-        s13_wn,
-        s13_se,
-        s13_sn,
-        s2_we,
-        s2_wn,
-        s2_se,
-        s2_sn,
-    ) = expert_ops
 
     PROJ: gl.constexpr = not schedule.has_stage(PLAN, "qkvg")
     if not PROJ:
@@ -581,18 +567,7 @@ def gluon_muse_spark_layer_gfx1250(
     if active:
         icache.ahead()
         moe_experts.slot_table_stage(mb, "slt")
-    task, active = schedule.stage_task(PLAN, "xq")
-    if active:
-        icache.ahead()
-        moe_experts.xq_stage(mb, task, pre_exp_gain, "xq")
-    task, active = schedule.stage_task(PLAN, "ex1")
-    if active:
-        icache.ahead()
-        moe_experts.ex1_stage(mb, task, w13, s13, s13_we, s13_wn, s13_se, s13_sn, "ex1")
-    task, active = schedule.stage_task(PLAN, "ex2")
-    if active:
-        icache.ahead()
-        moe_experts.ex2_stage(mb, task, w2, s2, s2_we, s2_wn, s2_se, s2_sn, RANK, "ex2")
+    moe_experts.experts_stages(mb, pre_exp_gain, expert_ops, RANK, WIN != 0)
     layer_tail(
         mb,
         pen_gain,
