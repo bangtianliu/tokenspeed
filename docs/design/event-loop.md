@@ -1085,7 +1085,12 @@ the separate discard-and-rebuild policy. These allocation scopes do not add
 another execution path or change the draining order.
 After the last forward drains, weight and KV release both drop the drafter's
 reference to that round's block tables. Metadata preparation publishes the
-next round's tables on resume.
+next round's tables on resume. Both releases also invalidate the cached
+decode tables, draft refresh key and step-input key. On steady pure decode
+the forward thread may reuse unchanged prep uploads for the published
+page tables and step inputs. State tables and page-ID diagnostics always
+require a fresh table build. Changing slots, page windows or spans forces a
+table refresh even if the scheduler reused the same host buffers.
 Per-forward packed cache tables join the same pool when built, including
 their shared-storage views retained by the backend after the last decode.
 Live forwards and prefill capture use the same managed table factory; target

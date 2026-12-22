@@ -137,6 +137,9 @@ class InputBuffers:
             self._row_slots = step_inputs["row_slots"].view(3, max_bs)
             self._row_slots[1].fill_(self.execution_slot_padding)
             self._fresh_execution_slots = self._row_slots[0, :0]
+            self._last_step_inputs_key: tuple | None = None
+            self.step_inputs_skipped: int = 0
+            self.step_inputs_uploaded: int = 0
             self.execution_slots_buf = self._row_slots[1]
             self.req_pool_indices_buf = self._row_slots[2]
             self._dummy_row_slots = self._row_slots[1:].clone()
@@ -414,6 +417,10 @@ class InputBuffers:
         bulk = torch.empty(off, dtype=torch.int8, pin_memory=True)
         return [bulk[o : o + n * dt.itemsize].view(dt) for o, n, dt in offsets]
 
+    def invalidate_step_inputs_cache(self) -> None:
+        """Clear remembered step-inputs upload key (called on any non-steady writer)."""
+        self._last_step_inputs_key = None
+
     def _upload_step_inputs(
         self,
         staging: StepStaging,
@@ -463,6 +470,7 @@ class InputBuffers:
 
     def reset_row_slots(self) -> None:
         """Restore execution slots to padding, request rows to 0, and clear fresh slots."""
+        self.invalidate_step_inputs_cache()
         self._fresh_execution_slots = self._row_slots[0, :0]
         self._row_slots[1:].copy_(self._dummy_row_slots)
 
@@ -522,14 +530,35 @@ class InputBuffers:
         fresh_execution_slots = list(
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
-        self._upload_step_inputs(
-            staging,
-            fresh_execution_slots=fresh_execution_slots,
-            execution_slots=execution_slots,
-            req_pool_indices=req_pool_indices,
-            input_lengths=input_lengths,
-            total_tokens=total_tokens,
+        step_inputs_key = (
+            (
+                tuple(execution_slots),
+                tuple(req_pool_indices),
+                tuple(input_lengths),
+                int(total_tokens),
+            )
+            if num_extends == 0 and not fresh_execution_slots
+            else None
         )
+        if (
+            step_inputs_key is not None
+            and step_inputs_key == self._last_step_inputs_key
+        ):
+            self._fresh_execution_slots = self._row_slots[0, :0]
+            self.step_inputs_skipped += 1
+        else:
+            # Clear before upload so an exception never leaves a stale key.
+            self._last_step_inputs_key = None
+            self._upload_step_inputs(
+                staging,
+                fresh_execution_slots=fresh_execution_slots,
+                execution_slots=execution_slots,
+                req_pool_indices=req_pool_indices,
+                input_lengths=input_lengths,
+                total_tokens=total_tokens,
+            )
+            self.step_inputs_uploaded += 1
+            self._last_step_inputs_key = step_inputs_key
         if runtime_states.has_request_token_history:
             self.prepare_request_token_history_inputs(
                 batch_size=batch_size,
@@ -870,6 +899,7 @@ class InputBuffers:
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
         """Prepare padded decode graph inputs for a rank with no real tokens."""
+        self.invalidate_step_inputs_cache()
         if self.ngram_previous_tokens_buf is not None:
             assert self.ngram_token_mask_buf is not None
             assert (

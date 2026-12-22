@@ -747,6 +747,10 @@ class ModelExecutor:
         self._cache_runtime_contract = token_to_kv_pool.arena.runtime_contract
         # Read once: scanning every page ID of every forward is a diagnostic.
         self._validate_page_ids: bool = envs.TOKENSPEED_VALIDATE_PAGE_IDS.get()
+        self._cached_decode_table_key: tuple | None = None
+        self._cached_decode_block_tables: dict[str, torch.Tensor] | None = None
+        self.decode_tables_skipped: int = 0
+        self.decode_tables_uploaded: int = 0
         self.draft_attn_backend = draft_attn_backend
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         self._draft_model_runner = draft_model_runner
@@ -1174,6 +1178,7 @@ class ModelExecutor:
         the pool when it was built, and this republishes what the executor
         holds itself and rebuilds the graph owners for the new arena.
         """
+        self.invalidate_decode_prep_cache()
         self.token_to_kv_pool = token_to_kv_pool
         # A rebind publishes a second pool; it gets the same fail-fast check.
         validate_scheduler_config(
@@ -2956,30 +2961,35 @@ class ModelExecutor:
         if self.drafter is not None:
             self.drafter.complete_round()
 
-    def _build_draft_table_key(self, forward_op, bs: int) -> tuple | None:
-        """Build an immutable host-bytes snapshot key for draft_attn_backend's
-        cache groups (own bytes copies, never aliasing reused staging buffers)."""
+    def invalidate_decode_prep_cache(self) -> None:
+        """Release cached block tables and invalidate the input and draft keys."""
+        self._cached_decode_table_key = None
+        self._cached_decode_block_tables = None
+        if self.input_buffers is not None:
+            self.input_buffers.invalidate_step_inputs_cache()
         from tokenspeed.runtime.layers.attention.backends.paged.router import (
             CacheGroupRouter,
         )
 
+        if isinstance(self.draft_attn_backend, CacheGroupRouter):
+            self.draft_attn_backend.invalidate_draft_table_cache(clear_graphs=False)
+
+    def _build_decode_table_key(self, forward_op, bs: int) -> tuple | None:
+        """Share an immutable key across published target and draft tables.
+        Return None when any published
+        group is a state group (mutated on-device by masked_state_tables),
+        when page-ID validation is active, or on non-decode/idle batches."""
         if (
             bs <= 0
             or forward_op.num_extends() != 0
-            or not isinstance(self.draft_attn_backend, CacheGroupRouter)
-            or self.draft_attn_backend._stacks is None
+            or self._validate_page_ids
+            or self._cache_runtime_contract is None
         ):
             return None
-        group_ids = self.draft_attn_backend.stacks.group_ids
-        # State groups are mutated in-place on device by masked_state_tables for
-        # stopped requests, so equal host bytes do not imply equal device tables.
-        state_group_ids = {
-            str(spec.group_id)
-            for spec in self._cache_runtime_contract.group_specs
-            if spec.attn_kind == "state"
-        }
-        if any(gid in state_group_ids for gid in group_ids):
+        specs = self._cache_runtime_contract.group_specs
+        if not specs or any(spec.attn_kind == "state" for spec in specs):
             return None
+        group_ids = tuple(str(spec.group_id) for spec in specs)
         windows = {
             str(k): v for k, v in forward_op.block_table_windows().items()
         }
@@ -3063,12 +3073,7 @@ class ModelExecutor:
                 device="cpu",
                 pin_memory=True,
             ).to(self.device, non_blocking=True)
-            from tokenspeed.runtime.layers.attention.backends.paged.router import (
-                CacheGroupRouter,
-            )
-
-            if isinstance(self.draft_attn_backend, CacheGroupRouter):
-                self.draft_attn_backend.invalidate_draft_table_cache(clear_graphs=False)
+            self.invalidate_decode_prep_cache()
             self.runtime_states.reset_states(rows, values)
             # KV offloading tags may still describe a previous owner or a
             # replaced history view; invalidate them without erasing history.
@@ -3151,28 +3156,49 @@ class ModelExecutor:
             cache_metadata = None
             block_tables = {}
             block_tables_cpu = {}
+            decode_table_key = self._build_decode_table_key(forward_op, bs)
             if bs > 0:
-                # Check the per-group tables' structure and pack them once for
-                # this batch; the page IDs only under the diagnostic.
-                cache_metadata = build_managed_cache_metadata(
-                    forward_op,
-                    memory_saver_adapter=self.memory_saver_adapter,
-                    device=self.device,
-                    contract=self._cache_runtime_contract,
-                    num_requests=bs,
-                    validate_page_ids=self._validate_page_ids,
-                    # Only an extend plans from host tables.
-                    host_tables=num_extends > 0,
-                    upload_staging=BlockTableUploadStage(
-                        host=staging.block_table_upload,
-                        stream=self.block_table_upload_stream,
-                    ),
-                )
-                block_tables = dict(cache_metadata.tables(active_forward_op=forward_op))
-                if num_extends > 0:
-                    block_tables_cpu = dict(
-                        cache_metadata.tables_cpu(active_forward_op=forward_op)
+                if (
+                    decode_table_key is not None
+                    and decode_table_key == self._cached_decode_table_key
+                    and self._cached_decode_block_tables is not None
+                ):
+                    block_tables = self._cached_decode_block_tables
+                    self.decode_tables_skipped += 1
+                else:
+                    # Clear before upload so an exception never leaves a stale key.
+                    self._cached_decode_table_key = None
+                    self._cached_decode_block_tables = None
+                    # Check the per-group tables' structure and pack them once for
+                    # this batch; the page IDs only under the diagnostic.
+                    cache_metadata = build_managed_cache_metadata(
+                        forward_op,
+                        memory_saver_adapter=self.memory_saver_adapter,
+                        device=self.device,
+                        contract=self._cache_runtime_contract,
+                        num_requests=bs,
+                        validate_page_ids=self._validate_page_ids,
+                        # Only an extend plans from host tables.
+                        host_tables=num_extends > 0,
+                        upload_staging=BlockTableUploadStage(
+                            host=staging.block_table_upload,
+                            stream=self.block_table_upload_stream,
+                        ),
                     )
+                    block_tables = dict(
+                        cache_metadata.tables(active_forward_op=forward_op)
+                    )
+                    if num_extends > 0:
+                        block_tables_cpu = dict(
+                            cache_metadata.tables_cpu(active_forward_op=forward_op)
+                        )
+                    self.decode_tables_uploaded += 1
+                    if decode_table_key is not None:
+                        self._cached_decode_table_key = decode_table_key
+                        self._cached_decode_block_tables = block_tables
+            else:
+                self._cached_decode_table_key = None
+                self._cached_decode_block_tables = None
             # What the batch fixes on its own is staged while a pending round still drafts.
             decode_input_ids = self.input_buffers.fill_input_buffers(
                 forward_op=forward_op,
@@ -3444,7 +3470,7 @@ class ModelExecutor:
                         ],
                         block_tables=block_tables,
                         block_tables_cpu=block_tables_cpu,
-                        draft_table_key=self._build_draft_table_key(forward_op, bs),
+                        draft_table_key=decode_table_key,
                         settle=settle,
                     )
                     if timing_enabled:

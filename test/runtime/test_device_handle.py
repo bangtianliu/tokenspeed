@@ -351,10 +351,10 @@ def _handle(trace, **kwargs):
             execution_stream="execution-stream",
             # Named in the submissions; the handle's own waits on it land in
             # the trace.
-            draft_attn_backend=None,
             default_stream=SimpleNamespace(
                 wait_stream=lambda stream: trace.append(("default waits", stream))
             ),
+            invalidate_decode_prep_cache=lambda: None,
             write_remote_spec_candidate_ids=lambda idx, ids: trace.append(
                 ("candidates", idx, list(ids))
             ),
@@ -1365,11 +1365,13 @@ class _LandingFenceDevice:
     observe them regardless of whether a forward ran in the plan.
     """
 
+    def invalidate_decode_prep_cache(self) -> None:
+        pass
+
     mode = "decode"
 
     def __init__(self):
         self.device = "cpu"
-        self.draft_attn_backend = None
         self.device_module = _LandingFenceDeviceModule()
         self.default_stream = _OrderedDeviceStream()
         self.execution_stream = _OrderedDeviceStream()
@@ -1957,8 +1959,10 @@ class _SleepDeviceModule:
 
 
 class _SleepExecutor:
-    draft_attn_backend = None
     """Only what the release/wake operations read off the executor."""
+
+    def invalidate_decode_prep_cache(self) -> None:
+        pass
 
     def __init__(self, trace) -> None:
         self.device = "cpu"
@@ -1970,7 +1974,7 @@ class _SleepExecutor:
         self.drafter = None
 
     def complete_pending_drafting(self) -> None:
-        # No pending round on the CPU.
+        # No drafter.
         pass
 
 
@@ -1996,7 +2000,14 @@ class _RegisteringDecodePeer:
 def test_drained_release_drops_the_drafters_last_block_tables(tag):
     import weakref
 
+    import numpy as np
+
+    from test.runtime.test_draft_table_refresh import _key, _make_router
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -2005,26 +2016,81 @@ def test_drained_release_drops_the_drafters_last_block_tables(tag):
         def __init__(self):
             self.model = torch.nn.Identity()
 
-    executor = _SleepExecutor([])
+    executor = object.__new__(ModelExecutor)
+    executor.device = "cpu"
+    executor.device_module = _SleepDeviceModule([])
+    executor.token_to_kv_pool = _SleepPool([])
     executor.model_runner = CpuRunner()
+    executor._draft_model_runner = None
+    executor.input_buffers = InputBuffers(
+        max_bs=1,
+        max_num_tokens=8,
+        state_write_padding_pool_index=1,
+        device="cpu",
+        reads_state_checkpoints=False,
+    )
     drafter = BaseDrafter(spec_num_tokens=8)
+    drafter.draft_seq_lens_buf = torch.tensor([16], dtype=torch.int32)
     executor.drafter = drafter
+    router, _ = _make_router()
+    executor.draft_attn_backend = router
+    runner = object.__new__(ForwardStepRunner)
+    runner.drafter = drafter
+    runner.max_tokens_per_req = drafter.spec_num_tokens
+    runner.sampling_backend = None
+    runner.attn_backend, _ = _make_router()
+    runner.draft_attn_backend = router
+    graph = (runner._cuda_graph_replay_variant(), 1)
+    router._fused_prep_in_captured_graphs.add(graph)
     handle = DeviceHandle(executor)
     adapter = TorchMemorySaverAdapter.create(False, device="cpu")
+    pages = np.array([[7, 9]], dtype=np.int32)
+    key = _key(1, 1, (0,), pages)
 
-    for step in range(2):
-        drafter.round_block_tables = {"kv": torch.tensor([[step]], dtype=torch.int32)}
-        table = weakref.ref(drafter.round_block_tables["kv"])
+    def refresh():
+        tables = {"full_attention": torch.from_numpy(pages.copy())}
+        executor._cached_decode_table_key = key[1]
+        executor._cached_decode_block_tables = tables
+        executor.input_buffers._last_step_inputs_key = ((0,), (0,), (8,), 8)
+        runner._prepare_decode_metadata(
+            1,
+            1,
+            torch.tensor([0]),
+            torch.tensor([16], dtype=torch.int32),
+            ForwardMode.DECODE,
+            use_graph=True,
+            settle=handle.settle,
+            block_tables=tables,
+            draft_table_key=key[1],
+        )
+        assert drafter.round_block_tables is tables
+        assert router.can_skip_draft_decode_refresh(key, graph_key=graph, use_graph=True)
+        actual = router.stacks.table("full_attention", 1)
+        assert torch.equal(actual[:, :2], tables["full_attention"])
+        assert actual[:, 2:].count_nonzero() == 0
+        return weakref.ref(tables["full_attention"])
+
+    table = refresh()
+    for _ in range(2):
         if tag == "weights":
             handle.release_weights(adapter)
         else:
             handle.prepare_kv_release()
         assert drafter.round_block_tables is None
         assert table() is None
+        # Simulate a discarded table. The same request and pages must refill it.
+        router.stacks.table("full_attention", 1).fill_(-1)
         if tag == "weights":
             handle.resume_weights(adapter)
         else:
             handle.finish_kv_resume(synchronize_before_registration=False)
+        assert executor._cached_decode_table_key is None
+        assert executor._cached_decode_block_tables is None
+        assert executor.input_buffers._last_step_inputs_key is None
+        assert not router.can_skip_draft_decode_refresh(
+            key, graph_key=graph, use_graph=True
+        )
+        table = refresh()
 
 
 def test_kv_release_quiesces_copies_and_deregisters_the_peer():

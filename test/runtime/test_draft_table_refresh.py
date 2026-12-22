@@ -248,6 +248,7 @@ def test_state_group_returns_no_draft_table_key_cpu():
     masked_state_tables), always rebuild the tables."""
     router, _ = _make_router(group_ids=("full_attention", "linear_state"))
     ex = object.__new__(ModelExecutor)
+    ex._validate_page_ids = False
     ex.draft_attn_backend = router
     ex._cache_runtime_contract = _contract(CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False), CacheGroupSpec("linear_state", "state", replayable=False))
     arr = np.array([[1, 2]], dtype=np.int32)
@@ -261,12 +262,13 @@ def test_state_group_returns_no_draft_table_key_cpu():
         },
         block_table_spans=lambda: {"full_attention": sp, "linear_state": sp},
     )
-    assert ex._build_draft_table_key(fop, 1) is None
+    assert ex._build_decode_table_key(fop, 1) is None
 
     # Non-state group only -> returns a valid key
+    ex._cache_runtime_contract = _contract(CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False))
     router_paged, _ = _make_router(group_ids=("full_attention",))
     ex.draft_attn_backend = router_paged
-    assert ex._build_draft_table_key(fop, 1) is not None
+    assert ex._build_decode_table_key(fop, 1) is not None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")

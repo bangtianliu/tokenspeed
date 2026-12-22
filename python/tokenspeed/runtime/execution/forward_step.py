@@ -1562,6 +1562,9 @@ class ForwardStepRunner:
             req_pool_indices = self._pad_graph_req_pool_indices(
                 active_req_pool_indices, padded_bs
             )
+            # Padding overwrites req_pool_indices_buf past bs, so the next
+            # step must re-upload step inputs rather than reusing it.
+            self.input_buffers.invalidate_step_inputs_cache()
             self.input_buffers.seq_lens_buf[:padded_bs].copy_(seq_lens)
             self.input_buffers.req_pool_indices_buf[:padded_bs].copy_(req_pool_indices)
             # Execution slots take no padding pass: the fill uploads every row

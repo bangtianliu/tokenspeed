@@ -1335,6 +1335,7 @@ class PrefillGraph:
         ib.positions_buf[:num_tokens].copy_(
             torch.cat([torch.arange(l, device=self.config.device) for l in seq_lens])
         )
+        ib.invalidate_step_inputs_cache()
         ib.req_pool_indices_buf[:bs].copy_(
             torch.arange(bs, dtype=ib.req_pool_indices_buf.dtype)
         )

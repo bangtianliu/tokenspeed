@@ -702,13 +702,7 @@ class DeviceHandle:
             # and a draft round still pending from the previous forward began
             # in that forward, behind the waits for that plan's load.
             if cache_ops:
-                from tokenspeed.runtime.layers.attention.backends.paged.router import (
-                    CacheGroupRouter,
-                )
-
-                draft_backend = executor.draft_attn_backend
-                if isinstance(draft_backend, CacheGroupRouter):
-                    draft_backend.invalidate_draft_table_cache(clear_graphs=False)
+                executor.invalidate_decode_prep_cache()
             l2.submit_load_backs(cache_ops, prerequisite_stream=executor.default_stream)
         # A landing -- a peer landing's READs or the D role's PD receive --
         # writes this plan's blocks from outside the streams, and its end is
@@ -994,13 +988,7 @@ class DeviceHandle:
         engine: a registration pins the physical pages the release frees.
         """
         self.settle()
-        from tokenspeed.runtime.layers.attention.backends.paged.router import (
-            CacheGroupRouter,
-        )
-
-        draft_backend = self._executor.draft_attn_backend
-        if isinstance(draft_backend, CacheGroupRouter):
-            draft_backend.invalidate_draft_table_cache(clear_graphs=False)
+        self._executor.invalidate_decode_prep_cache()
         self._executor.token_to_kv_pool.arena.synchronize()
         self._executor.device_module.synchronize()
         self._clear_draft_round_tables()
@@ -1033,13 +1021,7 @@ class DeviceHandle:
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
-        from tokenspeed.runtime.layers.attention.backends.paged.router import (
-            CacheGroupRouter,
-        )
-
-        draft_backend = self._executor.draft_attn_backend
-        if isinstance(draft_backend, CacheGroupRouter):
-            draft_backend.invalidate_draft_table_cache(clear_graphs=False)
+        self._executor.invalidate_decode_prep_cache()
         self._clear_draft_round_tables()
         controllers = self._peer_weight_controllers()
         backup = (
