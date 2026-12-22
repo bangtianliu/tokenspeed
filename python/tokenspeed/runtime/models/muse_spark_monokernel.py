@@ -81,6 +81,7 @@ import torch.distributed as dist
 from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
     FusedDecodeLayer,
     muse_spark_layer_decode,
+    muse_spark_layer_features,
     muse_spark_layer_rows_supported,
     muse_spark_stuck_record,
     muse_spark_stuck_record_supported,
@@ -96,6 +97,7 @@ from tokenspeed.runtime.models.monokernel import (
     unserved_error,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +155,10 @@ KERNEL_CONSTANTS = {
 }
 
 # Why a layer has no monokernel. The startup report groups layers by these.
-BOUNDARY_LAYER = "the first and last layers hand over to the embedding and LM head"
+BF16_EXPERTS_UNSERVED = (
+    "its routed experts are BF16 (the first and last layers), which the "
+    "kernel does not take (no bf16_experts feature)"
+)
 POOL_POST_DIFFER = (
     "the pooler is replicated and the post-expert projection is not, or the reverse"
 )
@@ -161,7 +166,6 @@ NOT_ONE_GROUP = "attention and MoE are not one tensor-parallel group with MoE TP
 OTHER_SHAPES = "model dimensions other than the kernel's"
 OTHER_CONSTANTS = "model constants other than the kernel's"
 NOT_BF16 = "a dense projection or norm gain is not BF16"
-NOT_SUPPORTED_EXPERTS = "the routed experts are not MXFP4"
 PACK_REFUSED = "the kernel's packer refused a tensor"
 OTHER_KV = (
     "the KV cache is neither BF16 nor FP8 e4m3 (--kv-cache-dtype): the kernels "
@@ -260,25 +264,20 @@ def kv_reasons(attention: torch.nn.Module) -> list[str]:
 
 
 def launches_layer(layer_id: int, layer_count: int) -> bool:
-    """Whether the decode monokernel runs layer ``layer_id`` of a backbone of
-    ``layer_count`` layers: every layer but the first and the last
-    (:data:`BOUNDARY_LAYER`). ``_MuseGatheredLinear`` lays out its weight by
-    this before the model loads, so it must agree with :func:`prepare_layer`."""
-    # TODO(bangtianliu): layers 0 and 61 (the first and last; they hand over
-    # to the embedding and the LM head, and are this checkpoint's layers with
-    # BF16 routed experts) keep the regular path for now. Fusing them changes
-    # their summation order, a numerics change that needs accuracy evidence
-    # first, and a fused build gave no clear served gain. Revisit with
-    # accuracy evidence.
-    return 0 < layer_id < layer_count - 1
+    """Whether the decode monokernel may run layer ``layer_id`` of a backbone
+    of ``layer_count`` layers: every layer. The first and the last, this
+    checkpoint's layers with BF16 routed experts, launch where the kernel
+    takes BF16 experts (``bf16_experts``) and keep the regular code elsewhere
+    (:data:`BF16_EXPERTS_UNSERVED`). ``_MuseGatheredLinear`` lays out its
+    weight by this before the model loads; either way serves a layer that
+    keeps the regular code (it only keeps column shards across nodes)."""
+    return 0 <= layer_id < layer_count
 
 
 def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list[str]:
     """Pack decoder layer ``index`` of ``model`` for the monokernel, or say
     why not (a list of reasons)."""
     layers = model.layers
-    if not launches_layer(index, len(layers)):
-        return [BOUNDARY_LAYER]
     layer = layers[index]
     attn, mlp = layer.self_attn, layer.mlp
     window = model.config.sliding_window[index]
@@ -288,12 +287,17 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
         _bf16(p)
         for p in (attn.qkv_proj, attn.o_proj, mlp.pre_expert_proj, mlp.post_expert_proj)
     ]
+    # The last layer's launch ends with the final norm where the others end
+    # with the next layer's input norm.
+    next_norm = (
+        layers[index + 1].input_layernorm if index + 1 < len(layers) else model.norm
+    )
     gains = [
         _gain(n)
         for n in (
             layer.pre_feedforward_layernorm,
             layer.post_feedforward_layernorm,
-            layers[index + 1].input_layernorm,
+            next_norm,
             mlp.pre_expert_norm,
             mlp.post_expert_norm,
         )
@@ -302,9 +306,13 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
         return [NOT_BF16]
     if kv_reasons(attn.attn):
         return kv_reasons(attn.attn)
-    if not mlp.quantized_experts:
-        return [NOT_SUPPORTED_EXPERTS]
-    experts = _experts(mlp.experts)
+    max_rows = launch_rows(model.config.decode_monokernel_max_rows)
+    if mlp.quantized_experts:
+        experts = _experts(mlp.experts)
+    elif "bf16_experts" in (muse_spark_layer_features(max_rows=max_rows) or ()):
+        experts = (mlp.experts.w13_weight.data, mlp.experts.w2_weight.data)
+    else:
+        return [BF16_EXPERTS_UNSERVED]
     _, o, pool, post = dense
     # A launched layer's pool and post are replicated within one node and
     # column-parallel shards across nodes (``_MuseGatheredLinear``); the packer
@@ -316,7 +324,6 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     # The fused projection may hold every rank's rows (rank major, for large
     # batches); the kernel reads this rank's q | k | v | gate rows.
     qkvg = attn.qkv_proj._local_weight()
-    max_rows = launch_rows(model.config.decode_monokernel_max_rows)
     try:
         fused = _pack(
             model,
@@ -512,6 +519,19 @@ def row_lengths(
     return (seq_lens[:requests, None] + offsets[None, :]).reshape(-1)
 
 
+def allocate_taps(shape: tuple[int, int, int], device: torch.device) -> torch.Tensor:
+    """The draft taps' zeroed BF16 buffer of ``shape`` (rows, taps, 8192), in
+    the memory saver's ``runtime_states`` region: a persistent runtime tensor
+    whose storage a ``weights`` release unmaps and its resume restores at the
+    same address with the same contents (``docs/design/event-loop.md``)."""
+    saver = TorchMemorySaverAdapter.create(
+        enable=global_server_args_dict["enable_memory_saver"],
+        device=global_server_args_dict["device"],
+    )
+    with saver.named_region("runtime_states"):
+        return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+
+
 class MuseSparkMonokernelState(MonokernelState):
     """The state that all Muse Spark layer launches of a backbone share.
 
@@ -557,6 +577,9 @@ class MuseSparkMonokernelState(MonokernelState):
         # The layers whose entering residual a draft reads.
         self.tapped = frozenset(taps)
         self.tap_slots: dict[int, int] = self.store_tap_slots(fused, taps)
+        if rank == 0 and taps:
+            path = "the launches store them" if self.tap_slots else "regular capture"
+            logger.info(f"Decode monokernel draft taps {sorted(taps)}: {path}")
         # Where a launch's poll that gives up writes what it waited for
         # before the trap: a file per rank with a record directory (it
         # outlives the process), else pinned memory. None where the kernels
@@ -581,9 +604,7 @@ class MuseSparkMonokernelState(MonokernelState):
         # peer writes or reads it.
         taps_shape = self.taps_shape(fused, taps)
         self.taps: torch.Tensor | None = (
-            None
-            if taps_shape is None
-            else torch.zeros(taps_shape, dtype=torch.bfloat16, device=device)
+            None if taps_shape is None else allocate_taps(taps_shape, device)
         )
         self.bases = iris_group.bases.to(device)
         # Hidden columns a rank owns between two launches: the group's share.
@@ -752,8 +773,11 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
     class.
 
     Every layer of the backbone is of that class. The first and the last
-    layer keep the regular code (:data:`BOUNDARY_LAYER`): they hand over to
-    the embedding and to the LM head, and their experts are BF16. A launch
+    layer, whose experts are BF16, launch where the kernel takes BF16
+    experts (:data:`BF16_EXPERTS_UNSERVED`). The first gets no attention
+    input from the forward and norms its residual rows itself, as the
+    regular layer does; the last ends with the final norm's rows, which the
+    forward does not read (it norms the residual it returns). A launch
     takes and returns the regular layer's boundary, the whole FP32 residual
     rows and the next layer's BF16 attention input, except between two
     launches of a kernel without the ``whole_residual`` feature: there the
@@ -791,7 +815,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
-        attention_input: torch.Tensor,
+        attention_input: torch.Tensor | None,
         attention_input_fp8: tuple[torch.Tensor, torch.Tensor] | None,
         next_input_layernorm: torch.nn.Module | None,
         owned_global_rows: int | None,
@@ -808,6 +832,12 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             # a launch's MAX_ROWS.
             raise RuntimeError("Muse Spark monokernel: an owned-row forward")
         rows = hidden_states.shape[0]
+        if attention_input is None:
+            # The first layer: the forward passes no attention input, and
+            # the regular layer norms its residual rows (whole on every rank)
+            # with this same call.
+            norm = self.input_layernorm
+            attention_input = norm(hidden_states, norm.weight.dtype)
         if attention_input_fp8 is not None:
             # A launch projects in BF16 and would drop the copy.
             raise RuntimeError(
@@ -930,8 +960,9 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
     """Pack each launching layer of ``model`` (a ``MuseSparkModel`` built
     with the monokernel layer class) after loading.
 
-    Every layer but the first and the last must have a launch: the switch
-    never serves a layer without its kernel.
+    Every layer must have a launch, but for the BF16-experts layers on a
+    kernel without ``bf16_experts``: the switch never serves another layer
+    without its kernel.
 
     Raises:
         ValueError: A layer other than a boundary layer cannot be packed.
@@ -944,7 +975,7 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         if isinstance(prepared, FusedDecodeLayer):
             layer.fused = prepared
             continue
-        if prepared != [BOUNDARY_LAYER]:
+        if prepared != [BF16_EXPERTS_UNSERVED]:
             unserved[index] = prepared
     name = type(model).__name__
     if not unserved:
@@ -960,9 +991,8 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
     reserve_monokernel_heap(model)
     served = [layer.fused for layer in layers if layer.fused is not None]
     logger.info(
-        f"Decode monokernel: {len(served)} of {len(layers)} {name} layers (the "
-        "first and the last keep the regular code), launches of up to "
-        f"{min((f.max_rows for f in served), default=0)} rows"
+        f"Decode monokernel: {len(served)} of {len(layers)} {name} layers, "
+        f"launches of up to {min((f.max_rows for f in served), default=0)} rows"
     )
 
 
@@ -1007,6 +1037,7 @@ __all__ = [
     "MAX_ROWS",
     "MuseSparkMonokernelLayer",
     "MuseSparkMonokernelState",
+    "allocate_taps",
     "enable_decode_monokernels",
     "hands_whole_rows",
     "launches_layer",

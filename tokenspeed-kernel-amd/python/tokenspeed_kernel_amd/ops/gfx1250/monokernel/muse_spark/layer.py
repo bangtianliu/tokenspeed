@@ -28,7 +28,8 @@ stages, in the order a CTA runs its tasks (see each module):
 * attention: qkvg, gate, head, attn, merge (``qkvg``, ``attention``);
 * output projection and attention tail: oproj, tail1, tail2 (``attn_tail``);
 * routing and pooler: router, topk, pool, pred (``moe_route``, ``moe_pool``);
-* experts: slt, xq, ex1, ex2 (``moe_experts``);
+* experts: slt, xq, ex1, ex2 (``moe_experts``; ``moe_experts_bf16`` for
+  the BF16 experts of the first and last layers);
 * combine, post-expert projection and boundary: comb1, comb2, unpool, unr,
   out (``moe_tail``).
 
@@ -45,15 +46,18 @@ not ported yet.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, stuck
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import FCD_SPLIT, Plan, Stage
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache, mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     attn_tail,
     dims,
     moe_experts,
+    moe_experts_bf16,
     moe_pool,
     moe_route,
     moe_tail,
@@ -122,14 +126,17 @@ VERIFY_BASES = {
 # 127, so the gate tasks leave them for CTAs 192 .. 255. A launch that ends
 # with the next layer's projection (qnext, 160 tasks of 256 KiB of weights)
 # places it on CTAs 96 .. 255: their last earlier task is unpool, comb or
-# ex2, and the out tasks after the qnext loads use little LDS. Before a
-# full-attention layer, the launch also runs the first halves of the next
-# layer's gate tasks (gnext, 64 tasks of 256 KiB) on CTAs 0 .. 63, the CTAs
-# without a qnext task, and the next launch only the second halves
-# (gatec): its full attention shares CTAs 192 .. 255 with the gate, and
-# waited ~2.4 us behind the whole 512 KiB stream. Up to GATE_SPLIT_ROWS rows
-# only: at 16 rows the attention, not the gate, ends last on those CTAs, and
-# the split launch measured ~0.8 us slower (single GPU).
+# ex2, and the out tasks after the qnext loads use little LDS. The launch
+# also runs the first halves of the next layer's gate tasks (gnext, 64 tasks
+# of 256 KiB at TP4, 32 at TP8) from CTA 0, CTAs without a qnext or out
+# task, and the next launch only the second halves (gatec), whichever kind
+# either layer is: the gate weights and work do not depend on the kind. A
+# full layer's attention shares CTAs 192 .. 255 with the gate, and waited
+# ~2.4 us behind the whole 512 KiB stream. A sliding layer's merge waits for
+# the gate's sums: at TP8, 8 rows, the whole gate ended 1.6-1.8 us after its
+# attention (one rank, traced). Up to GATE_SPLIT_ROWS rows only: at 16 rows
+# a full layer's attention, not the gate, ends last on those CTAs, and the
+# split launch measured ~0.8 us slower (single GPU).
 GATE_SPLIT_ROWS = 8
 # The head tasks (4 a row) end before the gate's CTAs: attention polls
 # head's q, k and v, so a head task queued behind a gate task (~9 us of
@@ -145,6 +152,129 @@ HAND_OFF_BASES = {
     "qnext": 96,
     "gnext": 0,
 }
+# At TP8 a sliding hand-off launch of at most 8 rows moves xq off the pool
+# CTAs, to CTAs 176 ..: under HAND_OFF_BASES xq's tasks (2 a row) take CTAs
+# 144 .., which also run the pool tasks (144 .. 175 at TP8), and each queued
+# behind its CTA's pool GEMV. At 176 merge, o_proj and the tail have ended
+# before cg lands (one rank, sliding 8 rows: span -0.75 us). The placement
+# follows the measured layout of each kind: full layers (span +1.87 us) and 16
+# rows (+1.53 us) start their ex1 tasks on those CTAs behind xq, so they keep
+# 144. TP4's pool takes CTAs 144 .. 207, so TP4 keeps 144 too.
+SLIDING_XQ_BASE_TP8 = 176
+# At TP8 a hand-off launch of at most 8 rows moves unr (8 tasks a row) off
+# CTAs 0 .., to CTAs 192 .. (past the sliding xq's 176 .. 191): on CTAs 0 ..
+# each unr task queued behind its CTA's unpool task, which runs late on the
+# attention CTAs (unr READY ~1.1 us late at TP8). At 8 rows on one rank the
+# full and sliding spans changed within noise. At 16 rows unr
+# would wrap into unpool's CTAs, and TP4's pool takes CTAs 144 .. 207: both
+# keep base 0.
+HAND_OFF_UNR_BASE_TP8 = 192
+
+
+# Die-group placement (Stage.fcd), experiment only: "P2" puts the tail
+# chain (tail1, tail2, pool, pred, xq) on die group 0 and the route chain
+# (router, and topk and slt where they share the router's CTAs) on group 1,
+# at up to 8 rows; "P1" spreads the attention front over both groups by KV
+# head (head, attn, merge, gate and, at 4 o_proj K parts, oproj). Empty
+# keeps the original plan, key and code.
+FCD_PLACEMENT: tuple[str, ...] = ()
+FCD_TAIL = ("tail1", "tail2", "pool", "pred", "xq")
+
+
+def _group_index(base: int) -> int:
+    """The in-group index of the die-group CTAs that start where ``base``
+    does (4 of each 8 CTAs belong to a group)."""
+    return 4 * (base // 8)
+
+
+def _fcd_place(g: Plan) -> tuple[Stage, ...]:
+    """Stages of plan ``g`` with the ``FCD_PLACEMENT`` changes."""
+    by = {st.name: st for st in g.stages}
+    new = dict(by)
+    if "P2" in FCD_PLACEMENT and g.rows <= 8:
+        for name in FCD_TAIL:
+            st = by[name]
+            base = _group_index(st.base)
+            if name == "xq" and st.base == SLIDING_XQ_BASE_TP8:
+                # Off the pool's group CTAs (72 .. 103 of group 0), as
+                # SLIDING_XQ_BASE_TP8 keeps it off the pool's CTAs.
+                base = 104
+            new[name] = replace(st, fcd=0, base=base)
+        router = by["router"]
+        span = set(g.stage_ctas("router"))
+        new["router"] = replace(router, fcd=1, base=_group_index(router.base))
+        for name in ("topk", "slt"):
+            st = by[name]
+            if set(g.stage_ctas(name)) <= span:
+                new[name] = replace(st, fcd=1, base=_group_index(st.base))
+    if "P1" in FCD_PLACEMENT:
+        front = _fcd_front(g, by)
+        if front:
+            trial = replace(
+                g, stages=tuple({**new, **front}[st.name] for st in g.stages)
+            )
+            if _same_attention_split(g, trial):
+                new.update(front)
+    return tuple(new[st.name] for st in g.stages)
+
+
+def _fcd_front(g: Plan, by: dict) -> dict:
+    """The attention front by KV head: head ``h``'s head, attn, merge and
+    gate tasks (and o_proj's K parts of its q heads, at 4 parts) on die
+    group ``h``, at the original in-group CTA of each stage. Empty when
+    the front does not split in two (not 2 KV heads a rank, or a stage of
+    more tasks than the grid)."""
+    kv = dims.kv_heads_of(g.world)
+    names = [n for n in ("head", "attn", "merge", "gate", "gatec", "oproj") if n in by]
+    if kv != 2 or any(by[n].tasks > g.grid for n in names):
+        return {}
+    splits = attention.plan_splits(g.key)
+    block = attention.split_block(g.key, splits)
+    inner = {
+        "head": 1,
+        "attn": block,
+        "merge": dims.q_heads_of(g.world) // kv,
+    }
+    out = {}
+    for name in ("head", "attn", "merge"):
+        st = by[name]
+        out[name] = replace(
+            st, fcd=FCD_SPLIT, fcd_inner=inner[name], base=_group_index(st.base)
+        )
+    for name in ("gate", "gatec"):
+        if name not in by:
+            continue
+        st = by[name]
+        base = _group_index(st.base)
+        attn = by["attn"]
+        late = set(g.stage_ctas(name))
+        n = len(late)
+        if attention._late_block(g.key, splits):
+            # The gate holds attention's last block of splits of each head:
+            # keep it on those attention tasks' CTAs (attn task tasks - n is
+            # head 0's first of the block, at the same index in both groups).
+            o, i = divmod(attn.tasks - n, 2 * block)
+            base = (out["attn"].base + o * block + i) % (g.grid // 2)
+        out[name] = replace(st, fcd=FCD_SPLIT, fcd_inner=st.tasks // kv, base=base)
+    oproj = by["oproj"]
+    ksplit = oproj.tasks // int(attn_tail.OPROJ_BLOCKS)
+    if ksplit % kv == 0:
+        out["oproj"] = replace(
+            oproj, fcd=FCD_SPLIT, fcd_inner=ksplit // kv, base=_group_index(oproj.base)
+        )
+    return out
+
+
+def _same_attention_split(g: Plan, p: Plan) -> bool:
+    """Whether plan ``p`` preserves plan ``g``'s attention splits for bitwise
+    agreement. Which splits shed pages depends on the gate tasks' CTAs."""
+    s = attention.plan_splits(g.key)
+    pick = (
+        attention.split_block,
+        attention._late_splits,
+        attention.late_pages_one_pass,
+    )
+    return all(f(g.key, s) == f(p.key, s) for f in pick)
 
 
 def _tail_and_route(
@@ -165,24 +295,27 @@ def layer_plan(
     *,
     world: int,
     full: bool,
+    experts_bf16: bool,
     rows: int,
     chain: int,
     proj_in: bool,
     proj_out: bool,
-    next_full: bool,
 ) -> Plan:
     """The plan of one rank of a group of ``world`` ranks (``dims.WORLDS``)
-    for a full-attention (``full``) or sliding-window layer of ``rows``
+    for a full-attention (``full``) or sliding-window layer, with BF16
+    (``experts_bf16``: the checkpoint's first and last layers,
+    :mod:`.moe_experts_bf16`) or MXFP4 routed experts, of ``rows``
     token rows: requests of ``chain`` tokens each, 1 for decode,
     ``k + 1`` for a speculative verify of ``k`` draft tokens. ``proj_in``:
     the launch's q | k | v projection comes from the previous launch (no
     qkvg stage). ``proj_out``: the launch ends with the next layer's
-    projection (qnext) and, when the next layer is ``next_full`` (up to
-    ``GATE_SPLIT_ROWS`` rows), the first halves of its gate tasks (gnext). A full layer's ``proj_in``
-    launch then runs only the second halves (gatec, on top of the gnext
-    sums in ``proj_in``): the runtime passes ``proj_in`` to a full layer
-    only from a launch that ran with ``proj_out`` and ``next_full``. Both
-    past one row only."""
+    projection (qnext) and, up to ``GATE_SPLIT_ROWS`` rows, the first
+    halves of its gate tasks (gnext). A ``proj_in`` launch of up to
+    ``GATE_SPLIT_ROWS`` rows then runs only the second halves (gatec, on
+    top of the gnext sums in ``proj_in``), on either kind of layer: the
+    runtime passes ``proj_in`` only from the forward's previous launch,
+    which ran with ``proj_out`` and the same rows. Both past one row
+    only."""
     dims.check_world(world)
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
@@ -190,24 +323,48 @@ def layer_plan(
         )
     if (proj_in or proj_out) and rows == 1:
         raise ValueError("the projection hand-off serves launches past one row")
-    splits = attention.FULL_SPLITS if full else attention.sliding_splits(rows, chain)
+    splits = (
+        attention.full_splits(world) if full else attention.sliding_splits(rows, chain)
+    )
     # Both kinds of layer lay the regions out alike (sized for the full
     # layer's splits): consecutive launches of either kind share a scratch.
     regions = (
         qkvg.regions(world)
-        + attention.regions(attention.FULL_SPLITS, world)
+        + attention.regions(attention.full_splits(world), world)
         + attn_tail.regions(world)
         + moe_route.regions(world)
         + moe_pool.regions(world)
         + moe_experts.regions(world)
+        # BF16-experts launches use these too (moe_experts_bf16.H1_AT).
         + moe_tail.regions(world)
     )
     b = BASES if rows == 1 else HAND_OFF_BASES if proj_in or proj_out else VERIFY_BASES
+    tp8_hand_off = world == 8 and b is HAND_OFF_BASES and rows <= 8
+    if tp8_hand_off and not full:
+        b = {**b, "xq": SLIDING_XQ_BASE_TP8}
+    if tp8_hand_off:
+        b = {**b, "unr": HAND_OFF_UNR_BASE_TP8}
+    # The previous launch ran gnext exactly when this one runs gatec: both
+    # follow from the hand-off and the rows, which the forward's launches
+    # share (next_stages below).
+    gate_split = rows <= GATE_SPLIT_ROWS
+    gatec = proj_in and gate_split
+    # A one-request full layer's gatec takes the grid's last CTAs (192 at
+    # TP4, 224 at TP8), so the attention splits it delays are the last block
+    # of every KV head's splits (attention.split_block) and shed
+    # attention.LATE_PAGES_LAST_ONE_PASS_* pages. Under base 192 at TP8 the 32
+    # gatec CTAs held only KV head 1's splits 64 .. 95, and splits 64 .. 127
+    # of both heads shed 16 pages: 24 pages a split against 8, and the first
+    # half ended ~4.5 us later. Several requests' attention takes more than
+    # one round of the grid and sheds nothing, so their gatec stays at 192.
+    # A sliding layer sheds no pages and keeps the gate's placement.
+    if full and gatec and rows == chain:
+        b = {**b, "gate": GRID - qkvg.gate_tasks_of(world)}
     stages = (
         qkvg.stages(
             {k: b[k] for k in ("qkvg", "gate")},
             not proj_in,
-            proj_in and full and rows <= GATE_SPLIT_ROWS,
+            gatec,
             world,
         )
         + attention.stages(
@@ -227,7 +384,7 @@ def layer_plan(
             moe_route.stages({k: b[k] for k in ("router", "topk")}, rows),
         )
         + moe_pool.stages({k: b[k] for k in ("pool", "pred")}, rows, world)
-        + moe_experts.stages(
+        + (moe_experts_bf16 if experts_bf16 else moe_experts).stages(
             {k: b[k] for k in ("slt", "xq", "ex1", "ex2")}, rows, world
         )
         + moe_tail.stages(
@@ -236,14 +393,14 @@ def layer_plan(
         + (
             qkvg.next_stages(
                 {k: b[k] for k in ("qnext", "gnext")},
-                next_full and rows <= GATE_SPLIT_ROWS,
+                gate_split,
                 world,
             )
             if proj_out
             else ()
         )
     )
-    return Plan(
+    plan = Plan(
         grid=GRID,
         stages=stages,
         regions=regions,
@@ -260,6 +417,11 @@ def layer_plan(
         sentinels=moe_route.sentinels(world),
         sentinel_rows=MAX_ROWS,
     )
+    # TP8 only: the die groups and P1's two KV heads a rank are TP8's, and
+    # only TP8 was checked bitwise.
+    if FCD_PLACEMENT and world == 8:
+        plan = replace(plan, stages=_fcd_place(plan))
+    return plan
 
 
 @gluon.jit
@@ -273,6 +435,8 @@ def _unr_out(
     h_next,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
+    tap,
+    tap_row,
 ):
     """The CTA's unr and out tasks."""
     task, active = schedule.stage_task(PLAN, "unr")
@@ -282,7 +446,9 @@ def _unr_out(
     task, active = schedule.stage_task(PLAN, "out")
     if active:
         icache.ahead()
-        moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, "out")
+        moe_tail.out_stage(
+            mb, task, post_gain, beta2, in_gain, a_out, h_next, "out", tap, tap_row
+        )
 
 
 @gluon.jit
@@ -300,10 +466,13 @@ def layer_tail(
     w_next,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
+    tap=None,
+    tap_row=0,
 ):
     """The CTA's tasks of the layer's tail: comb1 .. out and, with a qnext
     stage, the next layer's projection (``moe_tail``, ``qkvg``). A function
-    of its own so that a single-GPU bench can run the tail alone."""
+    of its own so that a single-GPU bench can run the tail alone. ``tap``,
+    ``tap_row``: the draft's tap of the residual output (``out_stage``)."""
     u_task, u_active = schedule.stage_task(PLAN, "unpool")
     up_desc, up_ring = moe_tail.unpool_ring(w_post, schedule.world(PLAN))
     task, active = schedule.stage_task(PLAN, "comb1")
@@ -347,7 +516,7 @@ def layer_tail(
         if active:
             icache.ahead()
             moe_tail.out_stage(
-                mb, task, post_gain, beta2, in_gain, a_out, h_next, "out"
+                mb, task, post_gain, beta2, in_gain, a_out, h_next, "out", tap, tap_row
             )
         if q_active:
             icache.ahead()
@@ -357,7 +526,19 @@ def layer_tail(
                 icache.ahead()
                 qkvg.gnext_finish(mb, g_task, desc, ring, proj_out, "gnext")
     else:
-        _unr_out(mb, post_gain, alpha2, beta2, in_gain, a_out, h_next, PLAN, RANK)
+        _unr_out(
+            mb,
+            post_gain,
+            alpha2,
+            beta2,
+            in_gain,
+            a_out,
+            h_next,
+            PLAN,
+            RANK,
+            tap,
+            tap_row,
+        )
 
 
 @gluon.constexpr_function
@@ -388,6 +569,8 @@ def gluon_muse_spark_layer_gfx1250(
     stuck_rec=None,
     trace_buf=None,
     tree_mask=None,
+    tap=None,
+    tap_row=0,
 ):
     """One decode step of one layer on rank ``RANK``.
 
@@ -411,8 +594,12 @@ def gluon_muse_spark_layer_gfx1250(
     ``tree_mask``: None for chained rows, or int64 ``[rows]`` ancestor-or-self
     bitmasks of a tree verify's rows (``attention.attn_stage``; ``seq_len``
     then holds each row's position plus one).
-    ``expert_ops``: (w13, w13 scales, w2, w2 scales, then the 8 strides:
-    w13's expert and row strides, its scales', then w2's and its scales').
+    ``tap``: None, or a draft's tap: BF16 rows at ``tap + r tap_row`` that get
+    ``bf16`` of the residual output, every column on every rank.
+    ``expert_ops``: MXFP4 experts: (w13, w13 scales, w2, w2 scales, then the
+    8 strides: w13's expert and row strides, its scales', then w2's and its
+    scales'). BF16 experts (a ``PLAN`` of :func:`.moe_experts_bf16.planned`):
+    (w13, w2, w13's expert stride, w2's).
     ``proj_in``: int32 ``[rows, qkvg.proj_words(world)]``, the q | k | v projection
     that the previous launch's qnext stored, read when ``PLAN`` has no qkvg
     stage. ``proj_out``, ``w_next``: where the qnext tasks store the next
@@ -454,7 +641,6 @@ def gluon_muse_spark_layer_gfx1250(
         h_next,
         a_out,
     ) = moe_ops
-
     PROJ: gl.constexpr = not schedule.has_stage(PLAN, "qkvg")
     if not PROJ:
         task, active = schedule.stage_task(PLAN, "qkvg")
@@ -567,7 +753,12 @@ def gluon_muse_spark_layer_gfx1250(
     if active:
         icache.ahead()
         moe_experts.slot_table_stage(mb, "slt")
-    moe_experts.experts_stages(mb, pre_exp_gain, expert_ops, RANK, WIN != 0)
+    if moe_experts_bf16.planned(PLAN):
+        moe_experts_bf16.experts_stages(mb, pre_exp_gain, expert_ops, RANK)
+    else:
+        # Sliding layers find a slot's first picking row in every thread
+        # (moe_experts._picked_rows); full layers measured slower with it.
+        moe_experts.experts_stages(mb, pre_exp_gain, expert_ops, RANK, WIN != 0)
     layer_tail(
         mb,
         pen_gain,
@@ -582,7 +773,10 @@ def gluon_muse_spark_layer_gfx1250(
         w_next,
         PLAN,
         RANK,
+        tap,
+        tap_row,
     )
     trace.flush(table, trace_buf)
-    # Last in the code: the stages' prefetches stay inside it (icache).
+    # The end padding (assembled after the function wherever this sits):
+    # the stages' prefetches stay inside the code object (icache).
     icache.pad()

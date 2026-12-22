@@ -163,6 +163,27 @@ def _bf16_word(lo, hi):
 
 
 @gluon.jit
+def _bf16_half_of_stored(x):
+    """FP32 ``x`` rounded to BF16 (nearest, ties to even) by integer
+    arithmetic on its bits, in the low 16 bits of an int32: a NaN keeps its
+    sign and payload's top bits, quieted, as a BF16 conversion gives it."""
+    b = x.to(gl.int32, bitcast=True)
+    # Arithmetic shifts: the final mask keeps only the low 16 bits.
+    top = b >> 16
+    nan = (b & 0x7FFFFFFF) > 0x7F800000
+    return gl.where(nan, top | 0x40, (b + 0x7FFF + (top & 1)) >> 16) & 0xFFFF
+
+
+@gluon.jit
+def _bf16_word_of_stored(lo, hi):
+    """:func:`_bf16_word` of FP32 values as stored: unlike a conversion,
+    the integer rounding cannot fuse with the arithmetic that computes
+    ``lo`` and ``hi`` (a fused FMA and conversion rounds the exact result
+    once, which differs at BF16 halfway points)."""
+    return _bf16_half_of_stored(lo) | (_bf16_half_of_stored(hi) << 16)
+
+
+@gluon.jit
 def _lo(word):
     return (word << 16).to(gl.float32, bitcast=True)
 
@@ -292,7 +313,7 @@ def unpool_stage(
         issued: whether :func:`unpool_issue` already ran for ``task`` (in
             the CTA's comb1 task); otherwise it runs here.
         PREFETCH: prefetch the stage's code (:func:`icache.ahead`). Only a
-            kernel that ends with :func:`icache.pad` may: elsewhere the
+            kernel that calls :func:`icache.pad` may: elsewhere the
             prefetch can reach past the code object and fault the launch,
             whether or not the kernel set ``MODE.SCALAR_PREFETCH_EN``.
     """
@@ -314,14 +335,6 @@ def unpool_stage(
     if PREFETCH:
         icache.ahead()
     xs = gemv.row_buffer(UBK, UK // UBK)
-    # Throttle: the 256 unpool CTAs wait here for most of the expert work.
-    # When cmb came from the peers, all their waves spinning on its
-    # system-scope pairs delayed the peers' stores into this rank by
-    # milliseconds (at one row); ex2's puts still arrive meanwhile. Wave 0
-    # waits first, on the last pair of each half of the part's K range
-    # (two comb tasks up to 8 rows), in the last row.
-    lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
-    mb.row(R - 1).pre_poll("cmb", k0 // 2 + (lanes % 2 + 1) * (UK // 4) - 1)
     gemv.store_pair_rows(xs, mb, "cmb", k0)
     gemv.lds_barrier()
     mb.stamp(STAGE, trace.READY)
@@ -451,12 +464,16 @@ def out_stage(
     a_out,
     h_next,
     STAGE: gl.constexpr,
+    tap=None,
+    tap_row=0,
 ):
     """Out task ``task``: next attention input values ``512 (task % 16) ..``
     of row ``task // 16`` to ``a_out`` (BF16 ``[rows, 8192]``), from every
     rank's ``ffn``. The residual ``h''`` of the same columns goes to
     ``h_next`` (FP32 ``[rows, 8192]``): every rank holds whole rows, which
-    the next launch's attention tail reads.
+    the next launch's attention tail reads. With ``tap`` (a draft's tap: BF16,
+    row ``r`` at ``tap + r tap_row``), ``bf16(h'')`` of the same columns goes
+    there too, on every rank.
 
     Args:
         post_gain: FP32 ``bf16(w + 1)`` of the post-FFN norm, all 8192
@@ -492,7 +509,15 @@ def out_stage(
     y_hi = _hi(pw) * post_hi
     h_lo = gl.fma(b_lo, y_lo * inv, ah_lo.to(gl.float32, bitcast=True))
     h_hi = gl.fma(b_hi, y_hi * inv, ah_hi.to(gl.float32, bitcast=True))
-    word = _bf16_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
+    if tap is None:
+        word = _bf16_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
+    else:
+        # The tap's uses of h'' change instruction selection: the compiler
+        # then fuses the last multiply into the conversion. Rounding the
+        # FP32 products by integer arithmetic cannot fuse, and rounds as the
+        # untapped build's conversion does (nearest, ties to even), so a_out
+        # (and qnext's rows) stay bitwise equal to that build's.
+        word = _bf16_word_of_stored(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
     gl.store(
         a_out.to(gl.pointer_type(gl.int32), bitcast=True) + row * (HIDDEN // 2) + i,
         word,
@@ -505,4 +530,13 @@ def out_stage(
     at = h_next + row * HIDDEN + c
     gl.store(at, h_lo)
     gl.store(at + 1, h_hi)
+    if tap is not None:
+        # bf16 of h_next's stored FP32 values, as the regular capture
+        # rounds them: a conversion here would fuse into the FMA above and
+        # round the exact h'' instead.
+        t_at = tap + row.to(gl.int64) * tap_row
+        gl.store(
+            t_at.to(gl.pointer_type(gl.int32), bitcast=True) + i,
+            _bf16_word_of_stored(h_lo, h_hi),
+        )
     mb.stamp(STAGE, trace.END)

@@ -30,7 +30,9 @@ reads every weight in place, as the regular path holds it:
   rank: a rank reads the rows it computes, a contiguous view;
 * the MXFP4 experts in the layout of the regular gluon MoE
   (``preprocess_gluon_mxfp4_gfx1250_moe_weights``: gate and up rows
-  interleaved, then ``_swizzle_mxfp4``);
+  interleaved, then ``_swizzle_mxfp4``), or the BF16 experts of the first
+  and last layers as the regular BF16 MoE holds them (w13 ``[E, 2 inter,
+  4096]``: gate rows, then up rows; w2 ``[E, 4096, inter]``);
 * the residual gate coefficients, views of the regular path's storage, which
   it re-derives in place when weights reload.
 
@@ -81,11 +83,12 @@ class LayerWeights:
     router: torch.Tensor  # FP32 [EXPERTS, OWNED]
     router_bias: torch.Tensor  # FP32 [EXPERTS]
     pool: torch.Tensor  # BF16 [POOL_OWNED, HIDDEN]
-    # The gluon MXFP4 MoE's preprocessed expert codes and scales.
+    # The gluon MXFP4 MoE's preprocessed expert codes and scales, or the BF16
+    # experts (no scales: None).
     w13: torch.Tensor
-    w13s: torch.Tensor
+    w13s: torch.Tensor | None
     w2: torch.Tensor
-    w2s: torch.Tensor
+    w2s: torch.Tensor | None
     pre_exp_gain: torch.Tensor  # FP32 [POOLED]
     pen_gain: torch.Tensor  # FP32 [POOLED], post-expert norm: comb reads it all
     post: torch.Tensor  # BF16 [OWNED, POOLED]
@@ -93,6 +96,11 @@ class LayerWeights:
     alpha2: torch.Tensor  # FP32 [OWNED]
     beta2: torch.Tensor  # FP32 [HIDDEN]: every rank's out stage reads it all
     in_gain: torch.Tensor  # FP32 [HIDDEN], the next layer's input norm
+
+    @property
+    def experts_bf16(self) -> bool:
+        """Whether the layer's routed experts are BF16 (``moe_experts_bf16``)."""
+        return self.w13s is None
 
     def kernel_args(
         self,
@@ -140,6 +148,10 @@ class LayerWeights:
             h_out,
             a_out,
         )
+        if self.experts_bf16:
+            # Whole rows of K, contiguous (pack_layer): the expert strides.
+            expert_ops = (self.w13, self.w2, self.w13.stride(0), self.w2.stride(0))
+            return attn_ops, page_table.stride(0), moe_ops, expert_ops
         # Each tensor's expert stride and its row stride (the layouts keep the
         # K-packed bytes, or the scales, contiguous within a row).
         expert_ops = (
@@ -164,6 +176,39 @@ def _mismatch(name: str, t: torch.Tensor, shape: tuple, dtype: torch.dtype) -> l
     if tuple(t.shape) == shape and t.dtype == dtype:
         return []
     return [f"{name}: expected {dtype} {shape}, got {t.dtype} {tuple(t.shape)}"]
+
+
+def _mxfp4_expert_errors(w13, w13s, w2, w2s) -> list:
+    """The problems of MXFP4 experts (``pack_layer``'s ``experts``)."""
+    errors = []
+    if w13.shape[0] != EXPERTS or w2.shape[0] != EXPERTS:
+        errors.append(
+            f"experts: expected {EXPERTS} experts, got {w13.shape[0]} and {w2.shape[0]}"
+        )
+    # The expert stages read these with buffer loads, whose byte offset (the
+    # expert's offset plus the in-expert one) is 32-bit: every byte of each
+    # tensor must lie below 2^31.
+    for name, t in (("w13", w13), ("w13 scales", w13s), ("w2", w2), ("w2 scales", w2s)):
+        end = 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
+        if end * t.element_size() > 2**31:
+            errors.append(
+                f"experts: {name} spans past 2^31 bytes, past a buffer load's offset"
+            )
+    return errors
+
+
+def _bf16_expert_errors(world: int, w13: torch.Tensor, w2: torch.Tensor) -> list:
+    """The problems of BF16 experts (``pack_layer``'s ``experts``). The
+    stages address an expert from its own 64-bit base (``moe_experts_bf16``),
+    so no tensor-wide 32-bit bound applies: a whole TP4 w13 is 4 GiB."""
+    INTER = dims.inter_of(world)
+    bf16 = torch.bfloat16
+    errors = _mismatch("w13", w13, (EXPERTS, 2 * INTER, POOLED), bf16)
+    errors += _mismatch("w2", w2, (EXPERTS, POOLED, INTER), bf16)
+    for name, t in (("w13", w13), ("w2", w2)):
+        if not t.is_contiguous():
+            errors.append(f"experts: {name}: the kernel reads contiguous rows in place")
+    return errors
 
 
 def pack_layer(
@@ -214,7 +259,10 @@ def pack_layer(
             ("rank_shard": pooled rows ``pool_rows rank ..`` and hidden rows
             ``owned rank ..``). The kernel reads the same rows either way.
         experts: ``(w13, w13 scales, w2, w2 scales)`` of the rank's MXFP4
-            expert shards as the regular gfx1250 gluon MoE prepared them.
+            expert shards as the regular gfx1250 gluon MoE prepared them, or
+            ``(w13, w2)`` of its BF16 shards (the first and last layers):
+            contiguous BF16 ``[256, 2 inter, 4096]`` (gate rows, then up
+            rows) and ``[256, 4096, inter]``.
         pre_exp_gain, pen_gain: FP32 ``[4096]`` gains of the pre-expert and
             post-expert norms.
         post: BF16 post-expert projection: ``[8192, 4096]`` when
@@ -259,20 +307,13 @@ def pack_layer(
     for name, t in (("qkvg", qkvg), ("o", o), ("pool", pool), ("post", post)):
         if not t.is_contiguous():
             errors.append(f"{name}: the kernel reads contiguous rows in place")
-    w13, w13s, w2, w2s = experts
-    if w13.shape[0] != EXPERTS or w2.shape[0] != EXPERTS:
-        errors.append(
-            f"experts: expected {EXPERTS} experts, got {w13.shape[0]} and {w2.shape[0]}"
-        )
-    # The expert stages read these with buffer loads, whose byte offset (the
-    # expert's offset plus the in-expert one) is 32-bit: every byte of each
-    # tensor must lie below 2^31.
-    for name, t in (("w13", w13), ("w13 scales", w13s), ("w2", w2), ("w2 scales", w2s)):
-        end = 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
-        if end * t.element_size() > 2**31:
-            errors.append(
-                f"experts: {name} spans past 2^31 bytes, past a buffer load's offset"
-            )
+    if len(experts) == 2:
+        errors += _bf16_expert_errors(world, *experts)
+        w13, w2 = experts
+        w13s = w2s = None
+    else:
+        errors += _mxfp4_expert_errors(*experts)
+        w13, w13s, w2, w2s = experts
     if errors:
         raise ValueError("; ".join(errors))
     own = slice(rank * OWNED, (rank + 1) * OWNED)

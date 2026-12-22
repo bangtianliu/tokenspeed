@@ -49,8 +49,9 @@ MAX_ROWS = layer.MAX_ROWS
 def proj_words(world: int) -> int:
     """int32 words of a token row of a projection hand-off buffer (proj_in /
     proj_out) of a rank of ``world``: FP32 partial sums of 8 K parts of the
-    rank's q | k | v rows (2560 at TP4), then (before a full-attention
-    layer) gnext's sums of the gate tasks' first halves."""
+    rank's q | k | v rows (2560 at TP4), then (up to
+    ``layer.GATE_SPLIT_ROWS`` rows) gnext's sums of the gate tasks' first
+    halves."""
     return qkvg.proj_words_of(world)
 
 
@@ -58,25 +59,25 @@ def proj_words(world: int) -> int:
 def layer_plan(
     world: int,
     full: bool,
+    experts_bf16: bool,
     rows: int,
     chain: int,
     proj_in: bool,
     proj_out: bool,
-    next_full: bool,
 ) -> Plan:
     """The plan of one launch of a rank of ``world``: one per (kind of
-    layer, rows, chain, whether
-    it reads the previous launch's projection, whether it ends with the next
-    layer's, whether that next layer is a full-attention one), a
-    compile-time argument of the kernel."""
+    layer, its experts' type, rows, chain, whether it reads the previous
+    launch's projection, whether it ends with the next layer's), a
+    compile-time argument of the kernel. The next layer's kind does not enter: its gate split is the
+    same on either kind (``layer.layer_plan``)."""
     return layer.layer_plan(
         world=world,
         full=full,
+        experts_bf16=experts_bf16,
         rows=rows,
         chain=chain,
         proj_in=proj_in,
         proj_out=proj_out,
-        next_full=proj_out and next_full,
     )
 
 
@@ -92,9 +93,11 @@ def scratch_pairs(world: int, full: bool, max_rows: int) -> int:
     """The int64 mailbox pairs that launches of 1 to ``max_rows`` rows of a
     layer of this kind need. The scratch depends on the rows, not on how they
     chain, and every plan lays the regions out alike (sized for the full
-    layer's splits), so one scratch serves both kinds of layer."""
+    layer's splits; BF16 experts use the MXFP4 experts' regions), so one
+    scratch serves every kind of layer."""
     return max(
-        layer_plan(world, full, rows, rows, i, o, o).scratch_pairs
+        layer_plan(world, full, bf16, rows, rows, i, o).scratch_pairs
+        for bf16 in (False, True)
         for rows in range(1, max_rows + 1)
         for i, o in hand_offs(rows)
     )
@@ -326,6 +329,8 @@ def launch_gluon_muse_spark_layer_gfx1250(
     cos_sin: torch.Tensor | None,
     compile_only: bool,
     tree_mask: torch.Tensor | None = None,
+    tap: torch.Tensor | None = None,
+    tap_slot: int | None = None,
 ) -> None:
     """One step of one rank's layer for the rows of whole requests (a decode
     row each, or a speculative verify's ``chain`` consecutive tokens), on
@@ -375,6 +380,11 @@ def launch_gluon_muse_spark_layer_gfx1250(
             (a DFlash2 tree verify). ``seq_len`` then holds each row's
             position plus one (its depth past the root's), and ``slot`` its
             verify-window slot. None compiles the chain's code.
+        tap: None, or a BF16 ``[rows+, slots, 8192]`` buffer (a draft's
+            taps): the launch stores ``bf16`` of the residual after the layer
+            (``h_out``) into slot ``tap_slot``, every column on every rank,
+            the value the regular capture rounds. None compiles no store.
+        tap_slot: The tap's slot, or None without ``tap``.
         compile_only: Only compile the launch, without running it: the caller
             compiles on every rank, synchronizes them, then launches (a
             launch polls its peers for about a minute before it traps).
@@ -439,6 +449,20 @@ def launch_gluon_muse_spark_layer_gfx1250(
             raise ValueError(
                 f"tree_mask: a tree verify of 2 to 16 rows a request, got {chain}"
             )
+    if (tap is None) != (tap_slot is None):
+        raise ValueError("tap and tap_slot come together")
+    if tap is not None and (
+        tap.dtype != torch.bfloat16
+        or tap.dim() != 3
+        or tap.shape[0] < rows
+        or tap.shape[2] != HIDDEN
+        or not 0 <= tap_slot < tap.shape[1]
+        or not tap.is_contiguous()
+    ):
+        raise ValueError(
+            f"tap: contiguous BF16 [>={rows}, slots, {HIDDEN}] with slot "
+            f"{tap_slot} in range, got {tap.dtype} {tuple(tap.shape)}"
+        )
     for name, t in (("proj_in", proj_in), ("proj_out", proj_out)):
         if t is not None and (
             rows == 1
@@ -467,22 +491,22 @@ def launch_gluon_muse_spark_layer_gfx1250(
         and proj_in.data_ptr() == proj_out.data_ptr()
     ):
         raise ValueError("proj_in and proj_out: two buffers (the launch reads one)")
-    # Every sliding launch that hands off runs the next layer's gnext tasks,
-    # also before a sliding layer (whose gate stage ignores their sums), so
-    # all sliding launches run one binary. Alternating binaries costs each
-    # launch a refill of the instruction path that grows with how long ago
-    # its binary last ran (pattern bench, 8 rows, 131k: the sliding launch
-    # before a full one ran 101-105 us with a binary of its own and 86.7 us
-    # with the shared one, the same as the other sliding launches; gnext's
-    # own work costs ~1 us).
+    # Every launch that hands off runs the next layer's gnext tasks, and
+    # every launch that takes the hand-off continues them (gatec), whichever
+    # kind either layer is: one binary a kind and hand-off, so the next
+    # layer's kind selects none. Alternating binaries costs each launch a
+    # refill of the instruction path that grows with how long ago its binary
+    # last ran (pattern bench, 8 rows, 131k: the sliding launch before a full
+    # one ran 101-105 us with a binary of its own and 86.7 us with the shared
+    # one, the same as the other sliding launches).
     plan = layer_plan(
         world,
         weights.full,
+        weights.experts_bf16,
         rows,
         chain,
         proj_in is not None,
         proj_out is not None,
-        warm_next is not None and (warm_next.full or not weights.full),
     )
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(
@@ -522,6 +546,9 @@ def launch_gluon_muse_spark_layer_gfx1250(
     )
     # A tree verify compiles its own binary; a chain's takes no mask operand.
     extra = {} if tree_mask is None else {"tree_mask": tree_mask}
+    if tap is not None:
+        # A tapped launch compiles the store; the slot's columns are a view.
+        extra |= {"tap": tap[:, tap_slot], "tap_row": tap.stride(0)}
     if compile_only:
         kernel = layer.gluon_muse_spark_layer_gfx1250.warmup(
             *args,

@@ -50,6 +50,7 @@ __all__ = [
     "muse_spark_draft_head_scratch_pairs",
     "muse_spark_draft_layer_decode",
     "muse_spark_layer_decode",
+    "muse_spark_layer_features",
     "muse_spark_draft_supported",
     "muse_spark_stuck_record",
     "muse_spark_layer_rows_supported",
@@ -78,7 +79,9 @@ class FusedDecodeLayer:
             (``h`` and ``h_out`` are always whole rows, so ``whole_rows``
             is always set), ``draft_tap`` (``tap``), ``projection_hand_off``
             (``proj_in`` / ``proj_out``), ``warm_next`` and ``tree_mask``
-            (a tree verify's ancestor masks).
+            (a tree verify's ancestor masks); and ``bf16_experts``, a layer
+            prepare that also takes BF16 routed experts (the checkpoint's
+            first and last layers).
         proj_words: int32 words of a token row of the ``proj_in`` /
             ``proj_out`` buffers the decode kernel takes (its own layout of
             the projection), 0 for a kernel without the hand-off.
@@ -132,6 +135,22 @@ def _prepare(
     )
 
 
+def muse_spark_layer_features(
+    *, max_rows: int, solution: str | None = None
+) -> frozenset[str] | None:
+    """The features (:attr:`FusedDecodeLayer.features`) of the Muse Spark
+    layer decode kernel that serves ``max_rows`` here, before any layer is
+    packed; None when no kernel serves them and no ``solution`` was forced
+    (as :func:`prepare_muse_spark_layer`)."""
+    try:
+        decode = _select("muse_spark_layer_decode", max_rows, solution)
+    except NoKernelFoundError:
+        if solution is not None:
+            raise
+        return None
+    return KernelRegistry.get().get_by_name(decode.name).features
+
+
 def prepare_muse_spark_layer(
     *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
 ) -> FusedDecodeLayer | None:
@@ -146,9 +165,11 @@ def prepare_muse_spark_layer(
             replicated or this rank's column-parallel rows (gfx950 takes
             only "replicated").
             ``experts`` holds the routed experts' ``(w13, w13 scales, w2, w2
-            scales)`` as the regular gluon MXFP4 MoE prepared them; the
-            kernel reads their storage in place. ``experts_kernel`` names
-            the regular MoE's apply kernel, whose weight layout that is.
+            scales)`` as the regular gluon MXFP4 MoE prepared them, or, for
+            a kernel with the ``bf16_experts`` feature, ``(w13, w2)`` of
+            BF16 experts as the regular BF16 MoE holds them; the kernel
+            reads their storage in place. ``experts_kernel`` names the
+            regular MoE's apply kernel, whose weight layout that is.
         max_rows: The most token rows a launch will serve: up to two
             requests' rows, each 1 (decode) or ``k + 1`` (a speculative
             verify of ``k`` draft tokens), one request's after the other's.

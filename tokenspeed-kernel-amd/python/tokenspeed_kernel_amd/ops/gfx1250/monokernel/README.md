@@ -13,7 +13,8 @@ only what differs on gfx1250.
 | `trace.py` | Per-wave LDS event stamps, read from the gfx12 realtime clock. |
 | `gemv.py` | BF16 decode GEMV: TDM streams row-major weight tiles through an LDS ring, and WMMA multiplies up to 16 rows. It returns its sums through `settled`, which waits until the last WMMA has completed: LLVM orders a later LDS or memory read of a WMMA's result only by a count of the VALU ops issued after it, and a WMMA can complete after those, so a store could take the sums before the last K slice. The Muse Spark launcher refuses a layer with such a read (`check_wmma_results_settled`). |
 | `mxgemv.py` | MXFP4 decode GEMV: the same ring over the regular path's gfx1250 expert weights (E2M1 bytes and preshuffled E8M0 scales), times up to 16 MXFP4 rows with scaled WMMA. |
-| `muse_spark/` | Muse Spark stages at TP4 (`dims.py`): `qkvg.py` (q, k, v and gate projection), `attn_tail.py` (`o_proj` reduced on every rank, K-split on sliding-window layers, and the post-attention norms; every rank keeps whole residual rows, so neither norm crosses the fabric), `moe_route.py` (router and top-8; one int64 max per pass in place of gfx950's wave64 DPP asm), `moe_pool.py` (the pooler, K-split with a reduce hop on the GPU), `moe_experts.py` (MXFP4 experts on `mxgemv.py`; the K-half combine runs in the second half's tasks instead of a separate exr stage) `moe_tail.py` (combine on every rank from ex2's partials put to all ranks, so the post-expert norm needs no fabric exchange; K-split post-expert projection with an on-GPU reduce; layer boundary), `attention.py` (head, attn on a TDM page ring with WMMA, merge) and `layer.py` (every stage as one persistent launch). A stage must not spill VGPRs: a spilling monokernel miscompiles on gfx1250 (lanes of a put dropped, or HSA exception 0x1016), so check `ScratchSize` in the compiled `.amdgcn` after changing a stage. The layer's CTAs wait on each other, so the whole grid must be resident: the launcher refuses a build whose LLVM `; Occupancy` (waves a SIMD) is below what the grid needs on the device's CUs (`check_occupancy`). A stage whose many CTAs wait long on a peer region must throttle its poll (`Mailbox.pre_poll`: wave 0 spins on one pair per producer, then the full poll): thousands of waves spinning on system-scope loads delay the peers' stores into the rank by milliseconds (the unpool poll at one row did). Flag polls throttle this way inside `poll_flags`. Each follows its gfx950 module, with tasks sized for 128-row GEMV tiles. |
+| `bfgemv.py` | BF16 expert GEMV steps (the BF16 experts of Muse Spark's first and last layers): `mxgemv.py`'s ring and step interface over the regular BF16 MoE's `w13` / `w2`, with WMMA that accumulates in place, so a column's sum is the regular BF16 expert stages' bit for bit. |
+| `muse_spark/` | Muse Spark stages at TP4 or TP8 (`dims.py`; the group size `world` is explicit in every plan, and a rank's widths derive from it, TP8 halving each rank's heads, owned columns and expert slice while sums over ranks still run in rank order): `qkvg.py` (q, k, v and gate projection), `attn_tail.py` (`o_proj` reduced on every rank, K-split on sliding-window layers, and the post-attention norms; every rank keeps whole residual rows, so neither norm crosses the fabric), `moe_route.py` (router and top-8; one int64 max per pass in place of gfx950's wave64 DPP asm), `moe_pool.py` (the pooler, K-split with a reduce hop on the GPU), `moe_experts.py` (MXFP4 experts on `mxgemv.py`; the K-half combine runs in the second half's tasks instead of a separate exr stage), `moe_experts_bf16.py` (the BF16 experts of the first and last layers on `bfgemv.py`, in the MXFP4 experts' regions; see "BF16 experts") `moe_tail.py` (combine on every rank from ex2's partials put to all ranks, so the post-expert norm needs no fabric exchange; K-split post-expert projection with an on-GPU reduce; layer boundary), `attention.py` (head, attn on a TDM page ring with WMMA, merge; attn writes the launch's k and v to LDS before it polls q, and past 8 tokens a request runs its softmax in two passes of 64 WMMA rows, which keeps 16-row launches free of spills) and `layer.py` (every stage as one persistent launch). A stage must not spill VGPRs: a spilling monokernel miscompiles on gfx1250 (lanes of a put dropped, or HSA exception 0x1016), so check `ScratchSize` in the compiled `.amdgcn` after changing a stage. A stage whose many CTAs wait long on a peer region must throttle its poll (`Mailbox.pre_poll`: wave 0 spins on one pair per producer, then the full poll): thousands of waves spinning on system-scope loads delay the peers' stores into the rank by milliseconds (the unpool poll at one row did). Flag polls throttle this way inside `poll_flags`. Each follows its gfx950 module, with tasks sized for 128-row GEMV tiles. |
 
 `plan.py`, `schedule.py` and `stuck.py` don't depend on the architecture.
 Kernels import them from `ops/gfx950/monokernel`.
@@ -68,6 +69,23 @@ sizes:
   their own projection adds four.
 - With the hand-off, the gate tasks leave CTAs 0 .. 127 to attention and
   move to 192 .. 255, and qnext runs on 96 .. 255 (`HAND_OFF_BASES`).
+- Up to 8 rows (`GATE_SPLIT_ROWS`) the gate splits across the two launches
+  too, on either kind of layer: the first launch's gnext tasks (CTAs 0 ..,
+  which run no qnext or out task) store the FP32 accumulators of each gate
+  task's first half after the q | k | v words, and the next launch's gatec
+  tasks stream only the second half on top of them, bit for bit the whole
+  gate's sums. A full layer's attention shares the gate's CTAs; a sliding
+  layer's merge waits for the gate's sums.
+- A full layer's attention splits on the gate's CTAs start late and take
+  fewer pages (`attention._late_splits`). A request's attention tasks take
+  the same block of splits of every KV head (`attention.split_block`), so
+  when the late CTAs are the grid's last they hold the last splits of every
+  head. A one-request full layer's gatec therefore takes the grid's last
+  CTAs (192 .. 255 at TP4, 224 .. 255 at TP8), and at TP8 16 splits of each
+  head shed `LATE_PAGES_LAST_ONE_PASS_TP8` pages. Under base 192 at TP8 the
+  32 gatec tasks held only one head's splits, and the shed covered both
+  heads' upper half (24 against 8 pages a split; the first half ended ~4.5
+  us later; 2.2 us a full layer at 131k, 8 rows).
 
 At 8 rows, length 3000 (all experts routable, two weight sets), the
 sliding-window layer went from 108.0 to 102.3 us. The full-attention layer
@@ -112,6 +130,48 @@ pays a poll, a barrier and its puts besides its weights. ex2 therefore runs
 slots in series a lane (26 distinct experts at 8 rows: 2 slots a lane, not
 4). This took the 8-row bench (all experts routable) from about 100 to 95
 us on the sliding-window layer and from 106 to 103 us on the full one.
+Up to 8 rows, an ex1 lane waits only for the xq flags of the rows its
+slots picked (the slot table is in LDS by then), not for every row's: a
+slow xq row holds up only the lanes that need it. The other rows' xq may
+still be stale when it loads them; they feed GEMV rows whose results are
+not written. This took 1.2 us off the 8-row sliding-window launch at TP8
+(358400 tokens) and left the full one unchanged. Past 8 rows the slot
+table and xq land together, and ex1 polls every row's flags in the slot
+words' round trip.
+An ex2 step is half a task's columns over all of K: 128 whole rows of w2
+(512 bytes each), so each step loads one contiguous 64 KiB tile and one
+contiguous 4 KiB scale row, as ex1's steps are shaped, instead of half of
+each of 256 rows.
+
+## BF16 experts
+
+The checkpoint's first and last layers keep BF16 routed experts. Their
+launches (`layer_plan(experts_bf16=True)`) run `moe_experts_bf16.py`'s xq,
+ex1 and ex2. These read the regular BF16 MoE's `w13_weight` `[E, 2 inter,
+4096]` (gate rows, then up rows) and `w2_weight` `[E, 4096, inter]` in place,
+and use the same slot table and lanes as the MXFP4 layers.
+
+An expert's partials match the regular BF16 expert stages
+(`ops/moe/_triton/bf16.py`, `_route_outputs`) bit for bit, for the same
+normed BF16 rows:
+- each output column is one chain of in-place-accumulating 16x16x32 WMMAs over
+  all of K, in K order;
+- the intermediate is `gate * (1 / (1 + exp(-gate))) * up`, the regular
+  stage's float order, rounded once to BF16.
+
+Because of that, ex1 never splits K across tasks: a split would add two partial
+sums, which the regular path does not. Instead each task streams the gate rows
+and the up rows of its 128 intermediate columns side by side.
+
+ex2 reads each slot's rows from LDS once for its 256 output columns: each wave
+owns 32 columns, two 16-column WMMA slices (`bfgemv.acc_layout`). LDS
+bandwidth bounds these steps, so this cuts a slot's LDS reads by a quarter.
+Column tiling does not change a bit.
+
+The stages keep the rows and the intermediates in the MXFP4 experts' `p1`
+region (`H1_AT`), which only the MXFP4 ex1 uses, and the xq flags in `xqf`.
+So every launch lays out the same scratch, and the MXFP4 builds are
+instruction-identical to a tree without these stages.
 
 ## Tests
 

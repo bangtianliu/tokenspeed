@@ -38,13 +38,14 @@ token at position ``L0 + t``.
   Row ``t`` attends keys ``max(0, L0 + t - WINDOW + 1) .. L0 + t`` (from 0
   on a full layer). The splits share the pages of the cached keys before
   ``L0`` (from row 0's first key), a whole number of pages each; a page's
-  K and V tiles come through a ring of ``NBUF`` pages, so two pages load
-  while one is computed, and the first two load before the projection's
-  poll. A full layer's one pass at 5-8 rows pipelines its pages by one
-  (the next page's q.k after this page's p.v) through a ring of
-  ``NBUF + 1``. The keys and values widen to BF16 (exactly, from FP8) for BF16
-  WMMAs. The cached keys take a base-2 softmax of fixed reference 0 (no
-  running maximum: the norms bound a score, see attn_stage), with no masks
+  K and V tiles come through a ring of ``NBUF`` pages (``FULL_NBUF`` on a
+  full layer), so all but one load while one is computed, and those load
+  before the projection's poll. A full layer's one pass at 5-8 rows
+  pipelines its pages by one (the next page's q.k after this page's p.v)
+  through a ring of ``FULL_NBUF + 1``. The keys and values widen to BF16
+  (exactly, from FP8) for BF16 WMMAs. The cached keys take a base-2
+  softmax of fixed reference 0 (no running maximum: the norms bound a
+  score, see attn_stage), with no masks
   on a page every row sees in full. The last split also takes the
   launch's tokens, as one more page, continuing it as an online softmax.
   A task publishes FP32 ``acc / l`` and the LSE of its 8 q heads of each
@@ -73,7 +74,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import HEAD_DIM
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.qkvg import (
@@ -90,6 +91,13 @@ HEAD = HEAD_DIM
 GROUP = gl.constexpr(dims.HEADS // dims.KV_HEADS_ALL)
 PAGE = gl.constexpr(64)  # tokens a KV page, and the keys of a step
 NBUF = gl.constexpr(3)
+# A full layer's ring: its splits stream many pages each, and a split's page
+# loop is bound by its loads' latency, not by bandwidth (~20 GB/s a CTA at
+# TP8 131k, 2.1 TB/s in all). Two more pages in flight: attention ended
+# ~0.7-1.0 us earlier at TP8 131k r8 (in-process A/B with swapped arms,
+# bit-identical outputs); 6 gained no more. A sliding split takes about one
+# page, so its ring stays at NBUF.
+FULL_NBUF = gl.constexpr(5)
 # A full layer reads each request's whole cache once a step (~67 MB a 131k request on a TP4 rank, FP8): loaded
 # non-temporal, as the weight streams are (gemv.WEIGHT_CACHE), so it does not evict the activations and scratch the
 # stages hand off through, nor the sliding layers' windows. A sliding layer keeps the default policy: its window is
@@ -106,9 +114,72 @@ QK_SCALE = gl.constexpr(0.125 * 1.4426950408889634)  # exp2 softmax of q.k / 8
 # merge stays short). A full layer's 64 splits of 4 KV heads fill the
 # 256-CTA grid for one request at TP4.
 SLIDING_SPLITS = 32
-# At TP8 the 2 KV heads' 128 tasks take half the grid; 128 splits would
-# fill it but double the merge's partials (not measured yet).
-FULL_SPLITS = 64
+# A full layer's splits by group size: 64 splits of TP4's 4 KV heads fill
+# the 256-CTA grid. At TP8, 64 splits of its 2 KV heads took half the grid;
+# 128 fill it, halving each split's pages: attention ended ~1.4-1.9 us
+# earlier at 131k r8 (in-process A/B with swapped arms), although 32 of the
+# splits start behind gatec (_late_splits) and the merge sums twice the
+# partials. Another summation order than 64 splits.
+FULL_SPLITS = {4: 64, 8: 128}
+# On (merge_wave0 leaves sliding one-row launches out): the merge's split
+# flags are polled by wave 0 alone, while
+# the CTA's other waves wait at the barrier after the poll (the flag-poll rule
+# of docs/design/monokernel.md), and each split's flag sits on its own cache
+# line of ``pflag``. Every wave then loads the partials past the caches and
+# loads the gate's pairs again, so no value comes from the poll's outputs.
+# The same words in the same reduction order: bit for bit the default path.
+# Off: one poll in which every wave spins on its splits' flags and the gate.
+MERGE_WAVE0_POLL = gl.constexpr(True)
+# Bytes of a cache line (gfx1250's L2 line) and of a tagged pair, and the
+# pairs of a line: the flag stride of ``pflag`` under the knob.
+CACHE_LINE_BYTES = 128
+PAIR_BYTES = 8
+LINE_PAIRS = gl.constexpr(CACHE_LINE_BYTES // PAIR_BYTES)
+
+
+@gluon.constexpr_function
+def merge_wave0(plan, splits):
+    """Whether a launch of ``plan`` (``splits`` attention splits a request)
+    takes the wave-0 merge poll: under ``MERGE_WAVE0_POLL``, every launch
+    but a sliding one of one row and a full one of more than 8 rows. Span
+    change, one rank at TP8, 16-block A/Bs: sliding 1 row +0.45 us,
+    8 rows -0.85, 16 rows -4.6 and -4.9 (two runs); full 1 row -0.30,
+    8 rows -0.44, 16 rows +0.55. A sliding launch has fewer splits
+    than a full one. Off at TP8 (world 8): two-box TP8 ABBA over cut 1,
+    8 rows hand-off, the merge ends 0.5-0.8 us sooner but the combine
+    1-2 us later (+0.1 us sliding, +0.6 full a launch), while one rank
+    alone showed a gain. ``pflag`` keeps the knob's stride in every
+    launch, so all kinds lay out the scratch alike."""
+    world = schedule.world(plan)
+    full = int(splits) == FULL_SPLITS[world]
+    rows = schedule.rows(plan)
+    return (
+        bool(MERGE_WAVE0_POLL.value)
+        and world != 8
+        and (rows <= 8 if full else rows > 1)
+    )
+
+
+def pflag_stride() -> int:
+    """Pairs from one split's flag to the next in ``pflag``: a cache line
+    each under ``MERGE_WAVE0_POLL``, else adjacent."""
+    return int(LINE_PAIRS) if MERGE_WAVE0_POLL.value else 1
+
+
+@gluon.constexpr_function
+def _wave_all_layout(n, num_warps):
+    """A 1-D layout of ``n`` elements that every wave holds whole (``n /
+    32`` a lane, or replicated lanes when ``n < 32``), so one wave can poll
+    all of them."""
+    return gl.BlockedLayout([max(n // 32, 1)], [32], [num_warps], [0])
+
+
+def full_splits(world: int) -> int:
+    """Splits of each request's attention on a full layer of a rank of
+    ``world`` (:data:`FULL_SPLITS`)."""
+    return FULL_SPLITS[dims.check_world(world)]
+
+
 # A launch of more than one request gives each request's sliding window
 # fewer splits, so its attention tasks stay on as few CTAs as one request's
 # 32 do (4 heads x 32 = 128, CTAs 0 .. 127): at 16 rows of two 8-token
@@ -136,7 +207,8 @@ def regions(splits: int, world: int) -> tuple[tuple[str, int], ...]:
     return (
         ("part", splits * kv * group * head),  # FP32 words (half the region)
         ("lse", splits * heads),  # FP32 words (half the region)
-        ("pflag", splits * kv),  # a flag per attn task, in its request's first row
+        # a flag per attn task, in its request's first row (pflag_stride apart)
+        ("pflag", splits * kv * pflag_stride()),
         ("z", heads * head // 2),  # BF16 pairs
         ("qn", heads * head // 2),  # normed, rotated q: BF16 pairs (head_stage)
         (
@@ -189,6 +261,66 @@ LATE_STAGES = ("gate", "gatec")
 # too few pages shed leaves the late splits last, too many the early ones.
 LATE_PAGES_ONE_PASS = gl.constexpr(16)
 LATE_PAGES_TWO_PASSES = gl.constexpr(13)
+# One pass, when the late CTAs are the grid's last (_late_block): TP8's
+# gatec (32 tasks of 256 KiB) delays its CTAs' attention ~2.3 us, at ~0.28 us
+# a page (per-CTA traces of a TP8 131k full layer, 8 rows, FP8 cache).
+LATE_PAGES_LAST_ONE_PASS_TP4 = gl.constexpr(16)
+LATE_PAGES_LAST_ONE_PASS_TP8 = gl.constexpr(8)
+
+
+@gluon.constexpr_function
+def _late_ctas(p) -> set[int]:
+    """CTAs of plan ``p`` that run a ``LATE_STAGES`` stage before attn."""
+    names = [st.name for st in p.stages]
+    late = set()
+    for st in p.stages[: names.index("attn")]:
+        if st.name in LATE_STAGES:
+            late.update(p.stage_ctas(st.name))
+    return late
+
+
+@gluon.constexpr_function
+def _late_block(plan, SPLITS):
+    """The late splits' block of a request's attention tasks, when the late
+    CTAs hold exactly the last ``n / kv`` splits of every KV head: the
+    request's last ``n`` tasks (``n`` late CTAs, a multiple of ``kv``) under
+    blocks of ``n / kv`` splits. 0 otherwise (several requests or grid
+    rounds, or late CTAs elsewhere)."""
+    p = plan.plan
+    attn = p.stages[[st.name for st in p.stages].index("attn")]
+    kv = dims.kv_heads_of(p.world)
+    late = _late_ctas(p)
+    n = len(late)
+    tasks = kv * int(SPLITS)
+    if attn.tasks != tasks or attn.tasks > p.grid or n == 0 or n % kv:
+        return 0
+    if int(SPLITS) % (n // kv):
+        return 0
+    if late != {p.stage_cta("attn", t) for t in range(tasks - n, tasks)}:
+        return 0
+    return n // kv
+
+
+@gluon.constexpr_function
+def split_block(plan, SPLITS):
+    """Consecutive splits of one KV head a request's attention tasks take
+    before the next head's (:func:`_split_of_py`): the late block when the
+    late CTAs are the request's last tasks (:func:`_late_block`), else
+    ``SPLITS / kv``."""
+    b = _late_block(plan, SPLITS)
+    return b if b else int(SPLITS) // dims.kv_heads_of(plan.plan.world)
+
+
+@gluon.constexpr_function
+def late_pages_one_pass(plan, SPLITS):
+    """Pages a late split sheds in one pass: :data:`LATE_PAGES_LAST_ONE_PASS_TP4` or
+    ``_TP8`` when the late CTAs are the grid's last, else
+    :data:`LATE_PAGES_ONE_PASS`."""
+    if _late_block(plan, SPLITS):
+        if plan.plan.world == 8:
+            return int(LATE_PAGES_LAST_ONE_PASS_TP8)
+        return int(LATE_PAGES_LAST_ONE_PASS_TP4)
+    return int(LATE_PAGES_ONE_PASS)
 
 
 @gluon.constexpr_function
@@ -202,12 +334,11 @@ def plan_splits(plan):
 
 
 @gluon.constexpr_function
-def _split_of_py(u, splits, kv):
+def _split_of_py(u, b, kv):
     """Split of a request's attention task ``u`` of ``kv`` KV heads: the
-    tasks take blocks of ``splits // kv`` consecutive splits of one head,
-    the heads in turn, so each ``1 / kv`` of the tasks (of the CTAs) holds
-    that share of every head's splits."""
-    b = splits // kv
+    tasks take blocks of ``b`` (:func:`split_block`) consecutive splits of
+    one head, the heads in turn, so each ``b * kv`` tasks (CTAs) hold the
+    same ``b`` splits of every head."""
     return u // (b * kv) * b + u % b
 
 
@@ -218,19 +349,16 @@ def _late_splits(plan, SPLITS):
     ``_split_of(u)``); 0 when the attention tasks take more than one round
     of the grid."""
     p = plan.plan
-    names = [st.name for st in p.stages]
-    attn = p.stages[names.index("attn")]
+    attn = p.stages[[st.name for st in p.stages].index("attn")]
     if attn.tasks > p.grid:
         return 0
-    late = set()
-    for st in p.stages[: names.index("attn")]:
-        if st.name in LATE_STAGES:
-            late.update((st.base + t) % p.grid for t in range(st.tasks))
+    late = _late_ctas(p)
     kv = dims.kv_heads_of(p.world)
+    b = split_block(plan, SPLITS)
     first = int(SPLITS)
     for t in range(attn.tasks):
-        if (attn.base + t) % p.grid in late:
-            first = min(first, _split_of_py(t % (kv * int(SPLITS)), int(SPLITS), kv))
+        if p.stage_cta("attn", t) in late:
+            first = min(first, _split_of_py(t % (kv * int(SPLITS)), b, kv))
     return int(SPLITS) - first
 
 
@@ -539,6 +667,29 @@ def _physical(table, page, last):
 
 
 @gluon.jit
+def _physical_issue(table, page, last):
+    """Start a scalar load of logical page ``page``'s table entry (as
+    :func:`_physical`); the result is valid only after
+    :func:`_physical_wait`. The launch never writes ``table``, so the scalar
+    cache cannot hold a stale entry (the dispatch invalidates it)."""
+    return gl.inline_asm(
+        "s_load_b32 $0, $1, 0x0",
+        "=s,s",
+        [table + gl.minimum(page, last)],
+        gl.int32,
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def _physical_wait(entry):
+    """The table entry :func:`_physical_issue` loaded, as an int64 page."""
+    return gl.inline_asm(
+        "s_wait_kmcnt 0x0", "=s,0", [entry], gl.int32, is_pure=False
+    ).to(gl.int64)
+
+
+@gluon.jit
 def _issue_physical(
     KV_STRIDE: gl.constexpr,
     CACHE: gl.constexpr,
@@ -733,7 +884,8 @@ def attn_stage(
     PIPELINED: gl.constexpr = (
         (PASSES == 1) & (LAYER_WINDOW == 0) & (nw == 2 * (QP // 16))
     )
-    RING: gl.constexpr = NBUF + 1 if PIPELINED else NBUF
+    DEPTH: gl.constexpr = FULL_NBUF if LAYER_WINDOW == 0 else NBUF
+    RING: gl.constexpr = DEPTH + 1 if PIPELINED else DEPTH
     qk_mma: gl.constexpr = _mma(QP, PAGE, nw)
     pv_mma: gl.constexpr = _mma(QP, HEAD, nw)
     q_op: gl.constexpr = gl.DotOperandLayout(0, qk_mma, 8)
@@ -750,7 +902,7 @@ def attn_stage(
     WORLD: gl.constexpr = schedule.world(mb.plan)
     KV_HEADS: gl.constexpr = dims.kv_heads(WORLD)
     KV_STRIDE: gl.constexpr = dims.kv_width(WORLD)  # cache elements a slot
-    BLOCK: gl.constexpr = SPLITS // KV_HEADS
+    BLOCK: gl.constexpr = split_block(mb.plan, SPLITS)
     req = task // (KV_HEADS * SPLITS)
     u = task % (KV_HEADS * SPLITS)
     g = u // BLOCK % KV_HEADS
@@ -778,7 +930,9 @@ def attn_stage(
         # splits E pages each, late ones E - SHED (at least 0), which still
         # cover every page.
         SHED: gl.constexpr = (
-            LATE_PAGES_TWO_PASSES if PASSES == 2 else LATE_PAGES_ONE_PASS
+            LATE_PAGES_TWO_PASSES
+            if PASSES == 2
+            else late_pages_one_pass(mb.plan, SPLITS)
         )
         EARLY: gl.constexpr = SPLITS - LATE
         E = (page_hi - page_lo + LATE * SHED + SPLITS - 1) // SPLITS
@@ -1141,8 +1295,11 @@ def attn_stage(
                 .to(gl.bfloat16),
                 gl.zeros([2, QP, HK], gl.float32, qk3),
             )
-            physical = _physical(table, p0 + RING - 1, last)
-            for page in range(p0, p1):
+            physical = _physical_wait(_physical_issue(table, p0 + RING - 1, last))
+            # Only the last page of the last split can extend past L0; peel
+            # it out so the hot loop stays branch-free and mask-free.
+            full_p1 = gl.maximum(p0, gl.minimum(p1, L0 // PAGE))
+            for page in range(p0, full_p1):
                 b = (page - p0) % RING
                 # Every wave is done with the slot the next load refills (the
                 # page before this one's).
@@ -1158,27 +1315,22 @@ def attn_stage(
                     k_ring.index(ahead),
                     v_ring.index(ahead),
                 )
-                # The page table entry for the next step's load, read a step
-                # ahead, off the step's chain (393k, 8 rows: -2 us; the other
-                # loops measured no gain).
-                physical = _physical(table, page + RING, last)
                 # The next page's tiles are in once the pages after it are the
                 # only loads in flight; another wave loaded part of each tile.
                 # Past the split it is a repeat of the last page, whose scores
                 # go unused.
                 tdm.async_wait(2 * (RING - 2))
                 gl.barrier()
+                # A scalar load of the next page's table entry (avoids vector
+                # load + v_readfirstlane stall and address-VGPR xcnt stall);
+                # waited for at the end of the step.
+                entry = _physical_issue(table, page + RING, last)
                 # This page's p.v first, then the next page's q.k: the V and K
                 # operands are not live at once.
                 values3 = (
                     v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(gl.bfloat16)
                 )
                 p3 = gl.exp2(scores3 * QK_SCALE)
-                if page * PAGE + PAGE > L0:
-                    # Slots past L0 may hold anything, NaN included: their
-                    # weights are 0, and 0 * NaN would poison the sum.
-                    p3 = gl.where(page * PAGE + key3 < L0, p3, 0.0)
-                    values3 = gl.where(page * PAGE + vkey3 < L0, values3, 0.0)
                 lp3 = lp3 + p3
                 acc3 = cdna5.wmma(
                     gl.convert_layout(p3.to(gl.bfloat16), p_op3), values3, acc3
@@ -1191,6 +1343,23 @@ def attn_stage(
                 ).to(gl.bfloat16)
                 scores3 = cdna5.wmma(
                     q_halves, keys3, gl.zeros([2, QP, HK], gl.float32, qk3)
+                )
+                physical = _physical_wait(entry)
+            if full_p1 < p1:
+                # Peeled partial tail page (slots past L0 may hold anything,
+                # NaN included: zero both weights and values).
+                b = (full_p1 - p0) % RING
+                tdm.async_wait(0)
+                gl.barrier()
+                values3 = (
+                    v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(gl.bfloat16)
+                )
+                p3 = gl.exp2(scores3 * QK_SCALE)
+                p3 = gl.where(full_p1 * PAGE + key3 < L0, p3, 0.0)
+                values3 = gl.where(full_p1 * PAGE + vkey3 < L0, values3, 0.0)
+                lp3 = lp3 + p3
+                acc3 = cdna5.wmma(
+                    gl.convert_layout(p3.to(gl.bfloat16), p_op3), values3, acc3
                 )
             # The cross-wave sums may use the ring's LDS as scratch.
             tdm.async_wait(0)
@@ -1362,7 +1531,10 @@ def attn_stage(
     _store_pass(mb, acc, l, m, 0, base, s, g, C)
     if PASSES == 2:
         _store_pass(mb, acc1, l1, m1, QP, base, s, g, C)
-    mb.raise_flag("pflag", mb.row_offset(base) + g * SPLITS + s)
+    if merge_wave0(mb.plan, SPLITS):
+        mb.raise_flag("pflag", mb.row_offset(base) + (g * SPLITS + s) * LINE_PAIRS)
+    else:
+        mb.raise_flag("pflag", mb.row_offset(base) + g * SPLITS + s)
     mb.stamp(STAGE, trace.END)
 
 
@@ -1436,17 +1608,72 @@ def _merge_load(mb, task, SPLITS: gl.constexpr):
     gj = gl.arange(0, HEAD // 2, gl.SliceLayout(1, gq))[:, None]
     gk = gl.arange(0, KSPLIT, gl.SliceLayout(0, gq))[None, :]
     g_at = gk * GATE_COLS + h * HEAD + 2 * gj
-    # One tagged poll for the flags and the gate's quarters: two polls in a
-    # row would add a round trip on the merge's critical path.
-    _, got_glo, got_ghi = mb.poll_many(
-        ("pflag", "gate", "gate"), (flag0 + g * SPLITS + s, g_at, g_at + 1)
-    )
-    # Every split's flag is in: the words load after the poll returned.
-    gl.barrier()
+    if merge_wave0(mb.plan, SPLITS):
+        # attn raised split s of group g at (g SPLITS + s) LINE_PAIRS.
+        got_glo, got_ghi = _merge_wave0_wait(
+            mb, flag0 + g * SPLITS * LINE_PAIRS, h, GATE_COLS, SPLITS
+        )
+    else:
+        # One tagged poll for the flags and the gate's quarters: two polls in a
+        # row would add a round trip on the merge's critical path.
+        _, got_glo, got_ghi = mb.poll_many(
+            ("pflag", "gate", "gate"), (flag0 + g * SPLITS + s, g_at, g_at + 1)
+        )
+        # Every split's flag is in: the words load after the poll returned.
+        gl.barrier()
     p_lo = mb.load_words("part", part).to(gl.float32, bitcast=True)
     p_hi = mb.load_words("part", part + 1).to(gl.float32, bitcast=True)
     lse = mb.load_words("lse", s * Q_HEADS + h).to(gl.float32, bitcast=True)
     return mb, h, j, gk, p_lo, p_hi, lse, got_glo, got_ghi
+
+
+@gluon.jit
+def _merge_wave0_wait(mb, flag_first, h, GATE_COLS: gl.constexpr, SPLITS: gl.constexpr):
+    """:func:`_merge_load`'s wait under ``MERGE_WAVE0_POLL``: wave 0 polls
+    the ``SPLITS`` flags (``flag_first`` is split 0's; they lie
+    ``LINE_PAIRS`` apart)
+    and the gate's quarters in one tagged poll while the other waves skip
+    it, the CTA meets at a barrier, and every wave loads the gate's pairs
+    as :func:`_merge_load`'s default poll returns them. Returns their
+    payloads ``(lo, hi)`` in that poll's ``[pair, quarter]`` layout.
+
+    Ordering: wave 0's poll returns only after its loads saw every flag;
+    the barrier holds the other waves' loads until then. The partials were
+    stored write-through and their stores had landed before the flag was
+    put (``raise_flag``), and the waves load them past the caches
+    (``load_words``), so no cache holds a stale copy to invalidate. The
+    gate's pairs are tagged: every wave checks its pairs' tags
+    (``poll_preloaded``), since a cached load may still return the previous
+    launch's pair."""
+    nw: gl.constexpr = gl.num_warps()
+    fl: gl.constexpr = _wave_all_layout(SPLITS, nw)
+    split = gl.arange(0, SPLITS, fl)
+    GP: gl.constexpr = HEAD // 2 * KSPLIT  # pairs of each gate tensor
+    gw: gl.constexpr = _wave_all_layout(GP, nw)
+    e = gl.arange(0, GP, gw)
+    # e = pair * KSPLIT + quarter: the default poll's [pair, quarter] order.
+    g_all = (e % KSPLIT) * GATE_COLS + h * HEAD + 2 * (e // KSPLIT)
+    lanes = gl.arange(0, 32 * nw, mailbox.lane_layout(nw))
+    # The payloads are discarded: the other waves skip the loop, so theirs
+    # are undefined, and the values come from the loads below.
+    mb.poll_many_waves(
+        ("pflag", "gate", "gate"),
+        (flag_first + split * LINE_PAIRS, g_all, g_all + 1),
+        (lanes < 32).to(gl.int32),
+    )
+    # Every split's flag is in, as wave 0 saw it: the loads issue after.
+    gl.barrier()
+    gq: gl.constexpr = gl.BlockedLayout([1, KSPLIT], [32, 1], [nw, 1], [1, 0])
+    gj = gl.arange(0, HEAD // 2, gl.SliceLayout(1, gq))[:, None]
+    gk = gl.arange(0, KSPLIT, gl.SliceLayout(0, gq))[None, :]
+    g_at = gk * GATE_COLS + h * HEAD + 2 * gj
+    # The pairs must carry the launch's tag: a cached (``.cg``) load can
+    # return another launch's pair even after wave 0's poll saw this one's
+    # (each L2 half of MI455X caches its own copy), so check the tags as
+    # load_pairs requires, polling again only for stale pairs.
+    loaded = mb.load_pairs(("gate", "gate"), (g_at, g_at + 1))
+    lo, hi = mb.poll_preloaded(("gate", "gate"), (g_at, g_at + 1), loaded)
+    return lo, hi
 
 
 @gluon.jit

@@ -18,10 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Muse Spark attention stages (head, attn, merge) of one gfx1250 TP4 rank,
-for one decode row or the chained rows of a speculative verify."""
+"""Muse Spark attention stages (head, attn, merge) of one gfx1250 rank (TP4,
+and TP8 full layers), for one decode row or the chained rows of a
+speculative verify."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import muse_spark_reference as ref
 import pytest
@@ -52,7 +55,42 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
 WORLD = 4
 HEAD, HEADS, KV_HEADS, GROUP, PAGE = 64, 32, 4, 8, 64
 K_ROW, V_ROW, GATE_ROW, QKVG = 2048, 2304, 2560, 4608
-SLIDING, FULL = attention.SLIDING_SPLITS, attention.FULL_SPLITS
+SLIDING, FULL = attention.SLIDING_SPLITS, attention.full_splits(WORLD)
+
+
+@dataclass(frozen=True)
+class _Shape:
+    """A rank's attention shapes at group size ``world``: its q and KV heads,
+    and where k, v and the gate start in a row of the qkvg projection."""
+
+    world: int
+    heads: int
+    kv_heads: int
+    k_row: int
+    v_row: int
+    gate_row: int
+    qkvg: int
+
+
+def _shape(world: int) -> _Shape:
+    return _Shape(
+        world,
+        dims.q_heads_of(world),
+        dims.kv_heads_of(world),
+        dims.k_row_of(world),
+        dims.v_row_of(world),
+        dims.gate_row_of(world),
+        dims.qkvg_of(world),
+    )
+
+
+# A full layer's hand-off launch runs a gate weight stream before attention
+# on these CTAs (layer_plan): the gate at TP4, its second halves (gatec, 32
+# tasks) at TP8.
+_LATE_GATE = {4: Stage("gate", 64, 192), 8: Stage("gate", 32, 192)}
+# Where layer.layer_plan places a one-request TP8 full layer's gatec: the
+# grid's last CTAs. _LATE_GATE's 192 at TP8 is a 16-row launch's whole gate.
+_LATE_GATE_LAST = {8: Stage("gate", 32, 224)}
 
 
 @gluon.jit
@@ -127,19 +165,25 @@ def attention_kernel(
             attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
 
 
-def _plan(splits: int, rows: int, chain: int, late_gate: bool = False) -> Plan:
-    """``late_gate``: a gate stage on CTAs 192 .. 255 before attention, as a
-    full layer's launch places it (the kernel does not run it; attention
-    gives the splits on those CTAs fewer pages)."""
-    late = (Stage("gate", 64, 192),) if late_gate else ()
+def _plan(
+    splits: int, rows: int, chain: int, late_gate: bool | str, world: int
+) -> Plan:
+    """``late_gate``: a gate stage before attention on the CTAs a full
+    layer's launch places it (:data:`_LATE_GATE`, or with ``"last"``
+    :data:`_LATE_GATE_LAST`; the kernel does not run it; attention gives the
+    splits on those CTAs fewer pages)."""
+    if late_gate == "last":
+        late = (_LATE_GATE_LAST[world],)
+    else:
+        late = (_LATE_GATE[world],) if late_gate else ()
     return Plan(
         grid=256,
-        world=WORLD,
+        world=world,
         stages=late
         + attention.stages(
-            {"head": 0, "attn": 0, "merge": 0}, splits, rows, chain, True, WORLD
+            {"head": 0, "attn": 0, "merge": 0}, splits, rows, chain, True, world
         ),
-        regions=qkvg_stage.regions(WORLD) + attention.regions(splits, WORLD),
+        regions=qkvg_stage.regions(world) + attention.regions(splits, world),
         rows=rows,
         chain=chain,
         external=("qkvg", "gate"),
@@ -163,10 +207,13 @@ def tree_masks(parents: list[int]) -> list[int]:
     return masks
 
 
-def _attention_z(qkvg, k_cache, v_cache, table, length, window, cs, parents=None):
-    """``ref.attention_z`` at TP4: the gated head-norm output of the rows of
-    one request (``qkvg [rows, 4608]``), its exact value and error bound,
-    and the rows' K and V ``[rows, 4, 64]``. ``parents``: the rows are the
+def _attention_z(
+    qkvg, k_cache, v_cache, table, length, window, cs, shape, parents=None
+):
+    """``ref.attention_z`` of a rank of ``shape``: the gated head-norm output
+    of the rows of one request (``qkvg [rows, shape.qkvg]``), its exact value
+    and error bound, and the rows' K and V ``[rows, shape.kv_heads, 64]``.
+    ``parents``: the rows are the
     nodes of a token tree (row ``t`` at ``length - 1 + depth(t)``, seeing
     its ancestors and itself), else a chain."""
     rope = window != 0
@@ -180,7 +227,7 @@ def _attention_z(qkvg, k_cache, v_cache, table, length, window, cs, parents=None
     k = torch.stack(
         [
             ref.norm_rope(
-                qkvg[t, K_ROW:V_ROW].view(KV_HEADS, HEAD),
+                qkvg[t, shape.k_row : shape.v_row].view(shape.kv_heads, HEAD),
                 1.0,
                 cs[depth[t]],
                 rope,
@@ -189,25 +236,27 @@ def _attention_z(qkvg, k_cache, v_cache, table, length, window, cs, parents=None
             for t in range(rows)
         ]
     )
-    v = qkvg[:, V_ROW:GATE_ROW].view(rows, KV_HEADS, HEAD).to(kv_dtype)
+    v = qkvg[:, shape.v_row : shape.gate_row].view(rows, shape.kv_heads, HEAD)
+    v = v.to(kv_dtype)
     first = max(0, L0 - window + 1) if window else 0
     cached = torch.arange(first, L0)
     cached_slots = table[cached // PAGE].long() * PAGE + cached % PAGE
     keys, values = k_cache[cached_slots].float(), v_cache[cached_slots].float()
-    z_exact = torch.empty(rows, HEADS, HEAD)
-    z_error = torch.empty(rows, HEADS, HEAD)
+    z_exact = torch.empty(rows, shape.heads, HEAD)
+    z_error = torch.empty(rows, shape.heads, HEAD)
     for t in range(rows):
         q = ref.norm_rope(
-            qkvg[t, :K_ROW].view(HEADS, HEAD),
+            qkvg[t, : shape.k_row].view(shape.heads, HEAD),
             5.473006248474121,
             cs[depth[t]],
             rope,
             torch.bfloat16,
         )
-        gate = torch.sigmoid(qkvg[t, GATE_ROW:].view(HEADS, HEAD).double())
+        gate = qkvg[t, shape.gate_row :].view(shape.heads, HEAD)
+        gate = torch.sigmoid(gate.double())
         seen = max(0, L0 + depth[t] - window + 1 - first) if window else 0
         own = [u for u in range(rows) if masks[t] >> u & 1]
-        for kv in range(KV_HEADS):
+        for kv in range(shape.kv_heads):
             heads = slice(kv * GROUP, (kv + 1) * GROUP)
             a, da = ref.verify_attention(
                 q[heads],
@@ -291,6 +340,7 @@ def test_attention_matches_the_regular_path_math(
         kv_dtype,
         page_base=0,
         position_base=0,
+        world=WORLD,
         pair_merge=True,
     )
 
@@ -319,6 +369,7 @@ def test_a_long_context_attends_its_full_pages_unmasked(
         kv_dtype,
         page_base=0,
         position_base=0,
+        world=WORLD,
         pair_merge=True,
     )
 
@@ -345,7 +396,7 @@ def test_two_merge_rounds_loaded_ahead_merge_as_one_a_round(
         out = {}
         _check_attention(
             length, window, splits, rows, requests, kv_dtype, 0, 0,
-            out=out, pair_merge=pair_merge,
+            out=out, world=WORLD, pair_merge=pair_merge,
         )  # fmt: skip
         outs.append(out["z"])
     assert torch.equal(outs[0], outs[1])
@@ -379,6 +430,43 @@ def test_splits_behind_a_gate_stage_take_fewer_pages(length, rows, kv_dtype):
         page_base=0,
         position_base=0,
         late_gate=True,
+        world=WORLD,
+        pair_merge=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "length, rows, late_gate, kv_dtype",
+    [
+        # The hand-off launch: 32 of the 256 splits start behind gatec and
+        # take fewer pages (_late_splits); one pass, the pipelined ring.
+        (131072, 8, True, torch.float8_e4m3fn),
+        (40000, 8, True, torch.bfloat16),
+        # Gatec on the grid's last CTAs (layer.layer_plan): the last 16
+        # splits of both KV heads start late and shed fewer pages.
+        (131072, 8, "last", torch.float8_e4m3fn),
+        (40000, 8, "last", torch.bfloat16),
+        # One row (no hand-off): every split on time, the ring unpipelined.
+        (131072, 1, False, torch.float8_e4m3fn),
+        # Two passes of 16 rows.
+        (131072, 16, False, torch.float8_e4m3fn),
+    ],
+)
+def test_tp8_full_attention_fills_the_grid(length, rows, late_gate, kv_dtype):
+    """A TP8 rank's full layer: 128 splits of its 2 KV heads take all 256
+    CTAs (attention.full_splits), each split's pages through the full
+    layer's deeper ring, and the merge sums 128 partials a head."""
+    _check_attention(
+        length,
+        0,
+        attention.full_splits(8),
+        rows,
+        1,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        late_gate=late_gate,
+        world=8,
         pair_merge=True,
     )
 
@@ -391,7 +479,16 @@ def test_splits_of_many_pages_attend_in_two_key_halves(rows, kv_dtype):
     loop, in one pass (5 rows) or two (12). Two requests of different
     lengths, so their last pages are partly filled."""
     _check_attention(
-        40000, 0, FULL, rows, 2, kv_dtype, page_base=0, position_base=0, pair_merge=True
+        40000,
+        0,
+        FULL,
+        rows,
+        2,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        world=WORLD,
+        pair_merge=True,
     )
 
 
@@ -411,6 +508,7 @@ def test_a_16_token_request_attends_in_two_passes(length, window, splits, kv_dty
         kv_dtype,
         page_base=0,
         position_base=0,
+        world=WORLD,
         pair_merge=True,
     )
 
@@ -433,6 +531,7 @@ def test_attention_reaches_pages_past_2_31_cache_elements(
         kv_dtype,
         page_base=FAR_PAGE,
         position_base=0,
+        world=WORLD,
         pair_merge=True,
     )
 
@@ -451,6 +550,7 @@ def test_sliding_attention_reaches_rope_rows_past_2_31_elements():
         torch.bfloat16,
         page_base=0,
         position_base=FAR_POSITION,
+        world=WORLD,
         pair_merge=True,
     )
 
@@ -468,6 +568,7 @@ def _check_attention(
     out=None,
     late_gate=False,
     *,
+    world,
     pair_merge,
 ):
     """One launch of ``requests`` requests of ``rows`` tokens against the
@@ -477,7 +578,9 @@ def _check_attention(
     ancestor masks; ``[]`` passes the chain's masks), else chained rows.
     ``out``: a dict that receives the launch's z payloads, written K and V
     rows, and the inputs of a reference tree verify. ``pair_merge``: merge
-    two rounds as the layer does past 256 merge tasks (``attention_kernel``)."""
+    two rounds as the layer does past 256 merge tasks (``attention_kernel``).
+    ``world``: the rank's group size, its heads and projection rows."""
+    shape = _shape(world)
     assert position_base % PAGE == 0
     assert position_base == 0 or (window and length >= window)
     rope = window != 0
@@ -497,8 +600,10 @@ def _check_attention(
     table = torch.zeros(requests, width, dtype=torch.int32)
     for b, t in enumerate(tables):
         table[b, : len(t)] = t
-    k_cache = torch.randn(pages + 2, PAGE, KV_HEADS, HEAD, generator=g).to(kv_dtype)
-    v_cache = torch.randn(pages + 2, PAGE, KV_HEADS, HEAD, generator=g).to(kv_dtype)
+    k_cache = torch.randn(pages + 2, PAGE, shape.kv_heads, HEAD, generator=g)
+    k_cache = k_cache.to(kv_dtype)
+    v_cache = torch.randn(pages + 2, PAGE, shape.kv_heads, HEAD, generator=g)
+    v_cache = v_cache.to(kv_dtype)
     # The cache slots past every request's keys hold NaN: the kernel loads
     # whole pages and must not let a masked key's value reach the sum.
     for b in range(requests):
@@ -507,7 +612,7 @@ def _check_attention(
         k_cache[pg, tail % PAGE] = float("nan")
         v_cache[pg, tail % PAGE] = float("nan")
     R = requests * rows
-    qkvg = torch.randn(R, QKVG, generator=g).to(torch.bfloat16)
+    qkvg = torch.randn(R, shape.qkvg, generator=g).to(torch.bfloat16)
     cs = ref.rope_rows(position_base, max(ends) + 1 - position_base)
     # A verify writes row t's KV at the window's slot L0 + t; a tree row
     # sits at position L0 + depth(t) (its seq_len, RoPE and window).
@@ -531,7 +636,7 @@ def _check_attention(
         ]
     )
 
-    plan = _plan(splits, R, rows, late_gate)
+    plan = _plan(splits, R, rows, late_gate, world)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     step = 5
     tag = launch_tag(step, 0)
@@ -539,8 +644,8 @@ def _check_attention(
     # so their FP32 sum is the BF16 value.
     for row in range(R):
         for region, part in (
-            ("qkvg", qkvg[row, :GATE_ROW]),
-            ("gate", qkvg[row, GATE_ROW:]),
+            ("qkvg", qkvg[row, : shape.gate_row]),
+            ("gate", qkvg[row, shape.gate_row :]),
         ):
             q = (part.float() / 4).view(torch.int32)
             fill(scratch, plan, region, torch.cat([q, q, q, q]).cuda(), tag, row=row)
@@ -568,12 +673,14 @@ def _check_attention(
     if out is not None:
         out["z"] = torch.stack(
             [
-                payloads(scratch, plan, "z", HEADS * HEAD // 2, tag, row=row).cpu()
+                payloads(
+                    scratch, plan, "z", shape.heads * HEAD // 2, tag, row=row
+                ).cpu()
                 for row in range(R)
             ]
         )
-        out["k"] = kc.view(-1, KV_HEADS, HEAD)[slots + page_base * PAGE].cpu()
-        out["v"] = vc.view(-1, KV_HEADS, HEAD)[slots + page_base * PAGE].cpu()
+        out["k"] = kc.view(-1, shape.kv_heads, HEAD)[slots + page_base * PAGE].cpu()
+        out["v"] = vc.view(-1, shape.kv_heads, HEAD)[slots + page_base * PAGE].cpu()
         out.update(
             qkvg=qkvg,
             kc=kc,
@@ -588,22 +695,23 @@ def _check_attention(
     for b in range(requests):
         k, v, z_exact, z_error = _attention_z(
             qkvg[b * rows : (b + 1) * rows],
-            k_cache.view(-1, KV_HEADS, HEAD),
-            v_cache.view(-1, KV_HEADS, HEAD),
+            k_cache.view(-1, shape.kv_heads, HEAD),
+            v_cache.view(-1, shape.kv_heads, HEAD),
             tables[b],
             lengths[b],
             window,
             cs[lengths[b] - 1 - position_base :],
+            shape,
             None if parents is None else parents[b],
         )
         for t in range(rows):
             row = b * rows + t
-            got = payloads(scratch, plan, "z", HEADS * HEAD // 2, tag, row=row)
+            got = payloads(scratch, plan, "z", shape.heads * HEAD // 2, tag, row=row)
             err = (got.view(torch.bfloat16).cpu().float() - z_exact[t]).abs()
             assert torch.all(err <= z_error[t]), float((err / z_error[t]).max())
             slot = slots[row] + page_base * PAGE
-            got_k = kc.view(-1, KV_HEADS, HEAD)[slot].cpu()
-            got_v = vc.view(-1, KV_HEADS, HEAD)[slot].cpu()
+            got_k = kc.view(-1, shape.kv_heads, HEAD)[slot].cpu()
+            got_v = vc.view(-1, shape.kv_heads, HEAD)[slot].cpu()
             step_k = 2**-7 if kv_dtype == torch.bfloat16 else 2**-3
             torch.testing.assert_close(
                 got_k.float(), k[t].float(), rtol=step_k, atol=1e-2
@@ -674,6 +782,7 @@ def test_tree_attention_matches_the_math(
         page_base=0,
         position_base=0,
         trees=trees,
+        world=WORLD,
         pair_merge=True,
     )
 
@@ -698,6 +807,7 @@ def test_chain_shaped_tree_is_the_chain_bit_for_bit(length, window, splits, kv_d
         0,
         trees=None,
         out=chain,
+        world=WORLD,
         pair_merge=True,
     )
     _check_attention(
@@ -711,6 +821,7 @@ def test_chain_shaped_tree_is_the_chain_bit_for_bit(length, window, splits, kv_d
         0,
         trees=[[], []],
         out=tree,
+        world=WORLD,
         pair_merge=True,
     )
     assert torch.equal(chain["z"], tree["z"])
@@ -762,6 +873,7 @@ def test_tree_matches_the_regular_tree_verify_kernel(length, window, splits, kv_
         0,
         trees=[TREES["branch"], TREES["lattice"]],
         out=out,
+        world=WORLD,
         pair_merge=True,
     )
     rope = window != 0
@@ -813,5 +925,15 @@ def test_a_16_node_tree_attends_in_two_passes(length, window, splits, kv_dtype):
     their rows' depths and ancestor masks."""
     parents = [-1, 0, 0, 1, 1, 2, 3, 5, 4, 8, 6, 9, 9, 10, 12, 14]
     _check_attention(
-        length, window, splits, 16, 1, kv_dtype, 0, 0, trees=[parents], pair_merge=True
+        length,
+        window,
+        splits,
+        16,
+        1,
+        kv_dtype,
+        0,
+        0,
+        trees=[parents],
+        world=WORLD,
+        pair_merge=True,
     )

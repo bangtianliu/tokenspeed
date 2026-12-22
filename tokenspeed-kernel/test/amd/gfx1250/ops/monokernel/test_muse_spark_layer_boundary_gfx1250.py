@@ -83,9 +83,11 @@ def _regular_tensors(me: int, full: bool, sh: dict, dev) -> dict:
     canonical FP32 ``[8192, 256]`` router, every gain and coefficient whole,
     and the experts as the gluon MoE prepared them."""
     pages = sh["pages"]
-    w = layer_test._rank_weights(me, pages, torch.bfloat16)
-    ranks = [layer_test._rank_weights(r, pages, torch.bfloat16) for r in range(WORLD)]
-    w13, s13, w2, s2 = (t.to(dev) for t in layer_test._raw_experts(me))
+    w = layer_test._rank_weights(me, pages, torch.bfloat16, WORLD)
+    ranks = [
+        layer_test._rank_weights(r, pages, torch.bfloat16, WORLD) for r in range(WORLD)
+    ]
+    w13, s13, w2, s2 = (t.to(dev) for t in layer_test._raw_experts(me, WORLD))
     return {
         "world": WORLD,
         "rank": me,
@@ -114,6 +116,34 @@ def _regular_tensors(me: int, full: bool, sh: dict, dev) -> dict:
     }
 
 
+def _step_operands(me: int, sh: dict, length: int, rows: int, chain: int, dev) -> dict:
+    """Rank ``me``'s operands of one step of ``rows // chain`` requests;
+    every request shares the test's page table."""
+    requests = rows // chain
+    end = length + rows - 1
+    cs = ref.rope_rows(0, end + 1).to(dev)
+    w = layer_test._rank_weights(me, sh["pages"], torch.bfloat16, WORLD)
+    k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
+    positions = torch.arange(length - 1, end)
+    slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
+    table = sh["table"][None].expand(requests, -1).contiguous().to(dev)
+    # Row t of request b sits at the test's position of row t.
+    seq_len = (positions + 1).to(torch.int32).view(requests, chain).to(dev)
+    if requests > 1:
+        seq_len = seq_len[:1].expand(requests, -1)
+        slots = slots[:chain].repeat(requests)
+    return dict(
+        h=sh["h"].contiguous().to(dev),
+        a=sh["a_in"].to(dev),
+        seq_len=seq_len.reshape(-1).contiguous(),
+        slot=slots.to(torch.int32).to(dev),
+        page_table=table,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cos_sin=cs,
+    )
+
+
 def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
@@ -133,36 +163,20 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
             tensors=_regular_tensors(me, full, sh, dev), max_rows=max(rows, 8)
         )
         assert prepared.features == frozenset(
-            {"whole_rows", "whole_residual", "projection_hand_off", "tree_mask"}
+            {
+                "whole_rows",
+                "whole_residual",
+                "draft_tap",
+                "projection_hand_off",
+                "tree_mask",
+            }
         )
         assert prepared.proj_words == proj_words(WORLD)
         scratch = ctx.zeros((prepared.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
 
-        # One step's operands; every request shares the test's page table.
-        requests = rows // chain
-        end = length + rows - 1
-        cs = ref.rope_rows(0, end + 1).to(dev)
-        w = layer_test._rank_weights(me, sh["pages"], torch.bfloat16)
-        k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
-        positions = torch.arange(length - 1, end)
-        slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
-        table = sh["table"][None].expand(requests, -1).contiguous().to(dev)
-        # Row t of request b sits at the test's position of row t.
-        seq_len = (positions + 1).to(torch.int32).view(requests, chain).to(dev)
-        if requests > 1:
-            seq_len = seq_len[:1].expand(requests, -1)
-            slots = slots[:chain].repeat(requests)
-        operands = dict(
-            h=sh["h"].contiguous().to(dev),
-            a=sh["a_in"].to(dev),
-            seq_len=seq_len.reshape(-1).contiguous(),
-            slot=slots.to(torch.int32).to(dev),
-            page_table=table,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            cos_sin=cs,
-        )
+        operands = _step_operands(me, sh, length, rows, chain, dev)
+        cs = operands["cos_sin"]
         step = torch.full((1,), 5, dtype=torch.int32, device=dev)
         # Serving's stuck-poll record, pinned memory: a launch that runs
         # through leaves it empty.
@@ -211,11 +225,11 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         plan = layer.layer_plan(
             world=WORLD,
             full=full,
+            experts_bf16=False,
             rows=rows,
             chain=chain,
             proj_in=False,
             proj_out=False,
-            next_full=False,
         )
         layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
             scratch, step, 1, group.bases, attn_ops, table_stride, moe_ops,
@@ -292,17 +306,12 @@ def test_the_packer_refuses_a_group_or_experts_the_kernel_does_not_read():
         )
 
 
-@pytest.mark.parametrize(
-    "operand, refused", [("tap", "tap"), ("warm_next", "warm_next without proj_out")]
-)
-def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand, refused):
-    """The gfx1250 layer stores no draft tap and warms nothing (it takes the
-    next layer only for its projection, proj_out): the decode op raises
-    rather than drop such an operand."""
+def test_a_launch_refuses_warm_next_without_proj_out():
+    """The gfx1250 layer warms nothing (it takes the next layer only for
+    its projection, proj_out): the decode op raises rather than drop the
+    operand."""
     prepared = prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=8)
-    given = dict(tap=None, warm_next=None, proj_in=None)
-    given[operand] = prepared if operand == "warm_next" else torch.zeros(1)
-    with pytest.raises(ValueError, match=f"does not take {refused}"):
+    with pytest.raises(ValueError, match="does not take warm_next without proj_out"):
         prepared.decode(
             weights=prepared.weights,
             scratch=None,
@@ -311,12 +320,67 @@ def test_a_launch_refuses_the_operands_the_kernel_does_not_take(operand, refused
             layer_index=1,
             chain=1,
             whole_rows=True,
+            tap=None,
             tap_slot=None,
+            warm_next=prepared,
+            proj_in=None,
             proj_out=None,
             stuck_rec=None,
             compile_only=True,
-            **given,
         )
+
+
+def test_a_launch_takes_a_draft_tap_of_its_rows_and_refuses_others():
+    """A tap is a contiguous BF16 ``[>= rows, slots, 8192]`` buffer with its
+    slot: the launch compiles the tap's store for one, and refuses any
+    other operand rather than store past it or round into another dtype."""
+    dev = torch.device("cuda")
+    sh = layer_test._shared(0, 3000, 1)
+    prepared = prepare_muse_spark_layer(tensors=_one_rank_tensors(), max_rows=8)
+    operands = _step_operands(0, sh, 3000, 1, 1, dev)
+
+    def compile_with(tap, tap_slot):
+        muse_spark_layer_decode(
+            prepared,
+            **operands,
+            h_out=torch.empty(1, HIDDEN, device=dev),
+            a_out=torch.empty(1, HIDDEN, dtype=torch.bfloat16, device=dev),
+            scratch=torch.zeros(prepared.scratch_pairs, dtype=torch.int64, device=dev),
+            step=torch.full((1,), 5, dtype=torch.int32, device=dev),
+            peer_bases=torch.zeros(WORLD, dtype=torch.int64, device=dev),
+            layer_index=2,
+            chain=1,
+            whole_rows=True,
+            tap=tap,
+            tap_slot=tap_slot,
+            warm_next=None,
+            proj_in=None,
+            proj_out=None,
+            stuck_rec=None,
+            compile_only=True,
+        )
+
+    def taps(*shape, dtype=torch.bfloat16):
+        return torch.zeros(*shape, dtype=dtype, device=dev)
+
+    compile_with(taps(1, 3, HIDDEN), 1)
+    # More rows than the launch's (a buffer sized for the largest step).
+    compile_with(taps(4, 3, HIDDEN), 2)
+    with pytest.raises(ValueError, match="tap and tap_slot come together"):
+        compile_with(taps(1, 3, HIDDEN), None)
+    with pytest.raises(ValueError, match="tap and tap_slot come together"):
+        compile_with(None, 1)
+    for tap, tap_slot in (
+        (taps(1, 3, HIDDEN, dtype=torch.float32), 1),
+        (taps(1, HIDDEN), 0),
+        (taps(0, 3, HIDDEN), 1),
+        (taps(1, 3, HIDDEN // 2), 1),
+        (taps(1, 3, HIDDEN), 3),
+        (taps(1, 3, HIDDEN), -1),
+        (taps(1, 3, 2 * HIDDEN)[:, :, ::2], 1),
+    ):
+        with pytest.raises(ValueError, match=r"tap: contiguous BF16 \[>=1, slots"):
+            compile_with(tap, tap_slot)
 
 
 def test_the_layer_serves_two_requests_verifies_and_no_more():

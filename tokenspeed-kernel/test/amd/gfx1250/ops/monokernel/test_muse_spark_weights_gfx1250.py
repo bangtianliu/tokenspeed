@@ -117,3 +117,55 @@ def test_the_packer_refuses_a_layout_that_does_not_match_the_shapes():
         )
     with pytest.raises(ValueError, match="pool_post_layout: expected one of"):
         weights.pack_layer(**shared, rank=0, pool_post_layout="sharded")
+
+
+def _bf16_experts(world: int, inter: int | None = None) -> tuple[torch.Tensor, ...]:
+    """BF16 experts as the regular BF16 MoE holds them, on the meta device
+    (a TP4 w13 is 4 GiB): ``[E, 2 inter, 4096]`` and ``[E, 4096, inter]``."""
+    inter = dims.inter_of(world) if inter is None else inter
+    meta = dict(dtype=torch.bfloat16, device="meta")
+    return (
+        torch.empty(EXPERTS, 2 * inter, POOLED, **meta),
+        torch.empty(EXPERTS, POOLED, inter, **meta),
+    )
+
+
+@pytest.mark.parametrize("world", dims.WORLDS)
+def test_bf16_experts_pack_in_place_and_pass_their_expert_strides(world):
+    w13, w2 = _bf16_experts(world)
+    shared = {**_shared(world), "experts": (w13, w2)}
+    packed = weights.pack_layer(**shared, rank=0, pool_post_layout="replicated")
+    assert packed.experts_bf16
+    assert packed.w13 is w13 and packed.w2 is w2
+    t = torch.empty(0)
+    names = ("h", "a", "seq_len", "slot", "page_table", "k_cache", "v_cache")
+    names += ("cos_sin", "h_out", "a_out")
+    *_, expert_ops = packed.kernel_args(**{n: t for n in names})
+    assert len(expert_ops) == 4
+    assert expert_ops[0] is w13 and expert_ops[1] is w2
+    assert expert_ops[2:] == (2 * dims.inter_of(world) * POOLED, POOLED * dims.inter_of(world))
+    mx = weights.pack_layer(**_shared(world), rank=0, pool_post_layout="replicated")
+    assert not mx.experts_bf16
+
+
+def test_the_packer_refuses_bf16_experts_of_another_rank_width():
+    w13, w2 = _bf16_experts(8, inter=1024)  # TP4's width at TP8
+    with pytest.raises(ValueError, match=r"w13: expected .*\(256, 1024, 4096\)"):
+        weights.pack_layer(
+            **{**_shared(8), "experts": (w13, w2)}, rank=0, pool_post_layout="replicated"
+        )
+
+
+@pytest.mark.parametrize("world", dims.WORLDS)
+@pytest.mark.parametrize("rows", [1, 8, 16])
+def test_a_bf16_experts_plan_shares_the_mxfp4_plans_scratch(world, rows):
+    """Consecutive launches of either experts' layers share one scratch:
+    the BF16 plan lays out the same regions (its stages use the MXFP4
+    experts' p1 and xqf) and reads its rows from p1."""
+    from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import layer
+
+    kw = dict(world=world, full=False, rows=rows, chain=rows, proj_in=False, proj_out=False)
+    mx = layer.layer_plan(experts_bf16=False, **kw)
+    bf = layer.layer_plan(experts_bf16=True, **kw)
+    assert bf.regions == mx.regions and bf.scratch_pairs == mx.scratch_pairs
+    assert "p1" in bf.stage("ex1").reads and "xq" in mx.stage("ex1").reads

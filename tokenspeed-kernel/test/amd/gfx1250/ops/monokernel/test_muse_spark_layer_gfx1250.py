@@ -19,7 +19,8 @@
 # SOFTWARE.
 
 """A whole Muse Spark decode layer as one persistent launch per gfx1250 TP4
-rank, against a torch reference of the layer.
+rank, against a torch reference of the layer; and one rank of a TP8 group
+on one GPU, the other ranks' puts published from the host.
 
 Each stage's own test bounds its numerics tightly; this test checks the
 composition: every hand-off between stages, the placement and the peer
@@ -61,6 +62,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     attention,
     dims,
     layer,
+    moe_tail,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
     check_asm_registers,
@@ -71,9 +73,10 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # 
     proj_words,
 )
 
-WORLD, HIDDEN, POOLED, OWNED, INTER = 4, 8192, 4096, 2048, 1024
-HEAD, HEADS, KV_HEADS, GROUP, PAGE = 64, 32, 4, 8, 64
-Q, K_ROW, V_ROW, GATE_ROW, QKVG = 2048, 2048, 2304, 2560, 4608
+# The TP4 group of the 4-GPU test; the one-GPU test emulates a rank of
+# either group (dims gives each group's shards).
+WORLD, HIDDEN, POOLED, OWNED = 4, 8192, 4096, 2048
+HEAD, KV_HEADS, GROUP, PAGE = 64, 4, 8, 64
 EXPERTS, TOP_K = 16, 8  # the bias routes to these 16 only
 
 
@@ -106,25 +109,29 @@ def _shared(launch: int, length: int, rows: int) -> dict:
     )
 
 
-def _rank_weights(rank: int, pages: int, kv_dtype: torch.dtype) -> dict:
+def _rank_weights(rank: int, pages: int, kv_dtype: torch.dtype, world: int) -> dict:
+    """Rank ``rank``'s shards of a group of ``world``."""
     g = torch.Generator().manual_seed(1000 + rank)
+    q, kv = dims.q_of(world), dims.kv_heads_of(world)
 
     def bf(*shape, k):
         return (torch.randn(*shape, generator=g) / k**0.5).to(torch.bfloat16)
 
     return dict(
-        w_qkvg=bf(QKVG, HIDDEN, k=HIDDEN),
-        w_o=bf(HIDDEN, Q, k=Q),
-        w_pool=bf(POOLED // WORLD, HIDDEN, k=HIDDEN),
-        w_post=bf(OWNED, POOLED, k=POOLED),
-        k_cache=torch.randn(pages * PAGE, KV_HEADS, HEAD, generator=g).to(kv_dtype),
-        v_cache=torch.randn(pages * PAGE, KV_HEADS, HEAD, generator=g).to(kv_dtype),
+        w_qkvg=bf(dims.qkvg_of(world), HIDDEN, k=HIDDEN),
+        w_o=bf(HIDDEN, q, k=q),
+        w_pool=bf(dims.pool_rows_of(world), HIDDEN, k=HIDDEN),
+        w_post=bf(dims.owned_of(world), POOLED, k=POOLED),
+        k_cache=torch.randn(pages * PAGE, kv, HEAD, generator=g).to(kv_dtype),
+        v_cache=torch.randn(pages * PAGE, kv, HEAD, generator=g).to(kv_dtype),
     )
 
 
-def _raw_experts(rank: int):
+def _raw_experts(rank: int, world: int):
+    """Rank ``rank``'s raw MXFP4 expert shards of a group of ``world``."""
     g = torch.Generator().manual_seed(500 + rank)
     kw = dict(dtype=torch.uint8, generator=g)
+    INTER = dims.inter_of(world)
     w13 = torch.randint(0, 256, (EXPERTS, 2 * INTER, POOLED // 2), **kw)
     s13 = torch.randint(122, 127, (EXPERTS, 2 * INTER, POOLED // 32), **kw)
     w2 = torch.randint(0, 256, (EXPERTS, POOLED, INTER // 2), **kw)
@@ -132,10 +139,43 @@ def _raw_experts(rank: int):
     return w13, s13, w2, s2
 
 
-def _z(qkvg, k_cache, v_cache, table, length, window, cs):
-    """One rank's BF16 attention output ``z [rows, 2048]`` with the regular
-    path's roundings (the attention output and z). The launch's own k and
-    v round to the cache's dtype, as the kernel writes and reads them."""
+def _bf16_experts(rank: int, world: int):
+    """Rank ``rank``'s BF16 expert shards of a group of ``world``, as the
+    regular BF16 MoE holds them: w13 ``[E, 2 inter, 4096]`` (gate rows, then
+    up rows) and w2 ``[E, 4096, inter]``."""
+    g = torch.Generator().manual_seed(700 + rank)
+    INTER = dims.inter_of(world)
+    w13 = torch.randn(EXPERTS, 2 * INTER, POOLED, generator=g) / 32
+    w2 = torch.randn(EXPERTS, POOLED, INTER, generator=g) / 16
+    return w13.to(torch.bfloat16), w2.to(torch.bfloat16)
+
+
+def _bf16_expert_partials(experts, pooled, gain, ids) -> torch.Tensor:
+    """A rank's BF16 route partials ``[rows, 8, 4096]`` of BF16 ``experts``
+    (:func:`_bf16_experts`), in FP32 from the pre-expert norm's BF16 rows:
+    ``silu(gate) * up`` rounded to BF16, then its down projection."""
+    x = pooled.float()
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * gain.to(x.device)
+    x = x.to(torch.bfloat16).float()
+    w13, w2 = (t.to(x.device) for t in experts)
+    inter = w2.shape[2]
+    out = torch.empty(ids.shape[0], TOP_K, POOLED, device=x.device)
+    for e in ids.unique().tolist():
+        for row, k in (ids == e).nonzero().tolist():
+            acc = w13[e].float() @ x[row]
+            gate, up = acc[:inter], acc[inter:]
+            h = (gate * torch.sigmoid(gate) * up).to(torch.bfloat16).float()
+            out[row, k] = w2[e].float() @ h
+    return out.to(torch.bfloat16)
+
+
+def _z(qkvg, k_cache, v_cache, table, length, window, cs, world):
+    """One rank's BF16 attention output ``z [rows, q_of(world)]`` with the
+    regular path's roundings (the attention output and z). The launch's own
+    k and v round to the cache's dtype, as the kernel writes and reads them."""
+    HEADS, KV_HEADS = dims.q_heads_of(world), dims.kv_heads_of(world)
+    K_ROW, V_ROW = dims.k_row_of(world), dims.v_row_of(world)
+    GATE_ROW = dims.gate_row_of(world)
     rope = window != 0
     rows = qkvg.shape[0]
     L0 = length - 1
@@ -187,9 +227,202 @@ def _boundary(sh, which, stream, branch, post_gain, pre_gain):
     )  # fmt: skip
 
 
+# Columns whose residual output is planted on a BF16 halfway point (the
+# tapped launches): spread over every rank's owned columns and out task.
+PLANTED = torch.arange(0, HIDDEN, 16)
+
+
+def _planted(sh: dict) -> dict:
+    """``sh`` with the residual output ``h''`` of the :data:`PLANTED`
+    columns stored on BF16 halfway points, the exact ``h''`` just past them.
+
+    There ``alpha = 1`` and ``beta1 = 0`` keep ``h' = h`` exact, and ``h``
+    gets low bits ``0x8000``. ``beta2 = 2^-40`` keeps ``beta2 y inv`` below
+    half an FP32 step of ``h``, so the stored ``h'' = fma(beta2, y inv, h)``
+    is ``h``, while the exact result lies past it on the side of ``y``'s
+    sign. A BF16 conversion fused into that FMA rounds the exact result once
+    and so goes the way of ``y``, the BF16 of the stored value goes to even:
+    about half of the columns tell the two apart."""
+    planted = dict(sh)
+    for name, value in (("alpha1", 1.0), ("beta1", 0.0), ("alpha2", 1.0)):
+        planted[name] = sh[name].clone()
+        planted[name][PLANTED] = value
+    planted["beta2"] = sh["beta2"].clone()
+    planted["beta2"][PLANTED] = 2.0**-40
+    # |h| >= 1: half an FP32 step of h (>= 2^-24) dwarfs |beta2 y inv|
+    # (<= 2^-40 sqrt(8192)).
+    h = sh["h"].clone()
+    h[:, PLANTED] = torch.copysign(1 + h[:, PLANTED].abs(), h[:, PLANTED])
+    bits = h.view(torch.int32)
+    bits[:, PLANTED] = (bits[:, PLANTED] & ~0xFFFF) | 0x8000
+    planted["h"] = h
+    return planted
+
+
+# Columns whose next-layer input a_out the tapped-and-untapped launches
+# plant on BF16 halfway points: a pair's low and high value, in every out
+# task and every rank's owned columns.
+HALFWAY_LO, HALFWAY_HI = torch.arange(8, HIDDEN, 32), torch.arange(25, HIDDEN, 32)
+HALFWAY = torch.cat([HALFWAY_LO, HALFWAY_HI]).sort().values
+
+
+def _halfway_products(sh: dict, rows: int) -> tuple[dict, torch.Tensor]:
+    """``sh`` with the FP32 product ``h'' inv2 in_gain`` of the
+    :data:`HALFWAY` columns on BF16 halfway points, and the exact product
+    of each (FP64, ``[rows, columns]``) on the side away from the even BF16.
+
+    ``alpha = 1`` and ``beta = 0`` everywhere keep ``h'' = h' = h`` exact.
+    The other columns of ``h`` are +-16, and 64 of them +-48, so the sum of
+    squares is exactly ``2^21`` in any order, and the halfway columns are so
+    small (``|h| < 2^-14``) that their squares vanish in it: ``inv2 =
+    rsqrt(2^21 / 8192 + 1e-5) = 1/16`` (the epsilon is below half an FP32
+    step of 256), so ``q = h'' inv2 = h / 16`` exactly. Each halfway column
+    then gets a ``q`` and a BF16 ``in_gain`` whose FP32 product ``F`` has
+    low bits ``0x8000`` and whose exact product (24 by 8 bits, exact in
+    FP64) is not ``F``: rounding ``F`` goes to even, a conversion fused into
+    the multiply rounds the exact product once and goes the other way."""
+    g = torch.Generator().manual_seed(77)
+    planted = dict(sh)
+    for name in ("alpha1", "alpha2"):
+        planted[name] = torch.ones(HIDDEN)
+    for name in ("beta1", "beta2"):
+        planted[name] = torch.zeros(HIDDEN)
+    h = 16 * (torch.randint(0, 2, (rows, HIDDEN), generator=g) * 2 - 1).float()
+    h[:, ::128] *= 3
+    n = HALFWAY.numel()
+    in_gain = sh["in_gain"].clone()
+    in_gain[HALFWAY] = 1 + torch.randint(1, 128, (n,), generator=g) / 128
+    gain = in_gain[HALFWAY].double()
+    exact = torch.zeros(rows, n, dtype=torch.float64)
+    for r in range(rows):
+        q_row = torch.zeros(n, dtype=torch.float32)
+        found = torch.zeros(n, dtype=torch.bool)
+        while not bool(found.all()):
+            # A target F in [2^-20, 2^-19), low bits 0x8000.
+            mantissa = torch.randint(0, 1 << 7, (n,), generator=g) << 16
+            f_bits = 0x35800000 | mantissa | 0x8000
+            f = f_bits.to(torch.int32).view(torch.float32)
+            q0 = (f.double() / gain).float().view(torch.int32)
+            for off in range(-3, 4):
+                q = (q0 + off).view(torch.float32)
+                e = q.double() * gain
+                odd = ((f_bits >> 16) & 1) == 1
+                # Away from even: below F when F's BF16 truncation is odd.
+                ok = (e.float() == f) & (e != f.double()) & ((e < f.double()) == odd)
+                take = ok & ~found
+                q_row[take] = q[take]
+                exact[r, take] = e[take]
+                found |= take
+        sign = torch.randint(0, 2, (n,), generator=g) * 2 - 1
+        h[r, HALFWAY] = 16 * q_row * sign
+        exact[r] *= sign
+    planted["h"] = h
+    planted["in_gain"] = in_gain
+    return planted, exact
+
+
+# The router's input u carries the kernel's rounding: the test bounds the
+# residual hp it is normed from at 2^-8 relative RMS; 2^-7 leaves room for
+# the norm's per-column gains.
+ROUTE_U_REL_ERR = 2.0**-7
+# The router's logit scale (1 / sqrt(32)).
+ROUTER_SCALE = 0.17677669529663687
+# Picks of a launch (rows x top-k) that may differ from the reference on a
+# near-tie: more points at a routing bug, not rounding.
+ROUTE_MAX_SUBSTITUTIONS = 2
+
+
+def _assert_routes_match(ids, route_w, u, router, logits, bias, logit_scale):
+    """The kernel's expert picks ``ids`` and weights ``route_w`` against the
+    reference router on ``u``, up to ties: an expert the kernel picked in
+    place of a reference pick must score within the two experts' rounding
+    bounds of it. A logit moves by at most ``ROUTE_U_REL_ERR |u| |router_e|
+    logit_scale`` (Cauchy-Schwarz), a sigmoid score by a quarter of that. The
+    weights are checked against the reference's for the kernel's picks.
+    Rows without such a near-tie must pick exactly the reference's experts,
+    and a launch may substitute at most ``ROUTE_MAX_SUBSTITUTIONS`` picks.
+    Returns the (kernel pick, reference pick) pairs it accepted (row, kernel
+    pick, reference pick, score gap, bound)."""
+    want_ids, _ = torch_grouped_sigmoid_topk(logits, bias, 8, 1, 1, 1.0)
+    want_ids = want_ids.long()
+    scores = torch.sigmoid(logits.float())
+    biased = scores + bias.float()
+    bound = (
+        ROUTE_U_REL_ERR
+        * u.double().norm(dim=1, keepdim=True)
+        * router.double().norm(dim=1)[None, :]
+        * logit_scale
+        / 4
+    ).float()
+    substitutions = []
+    for t in range(ids.shape[0]):
+        got, want = set(ids[t].tolist()), set(want_ids[t].tolist())
+        assert len(got) == ids.shape[1], (t, ids[t])
+        # Every kernel-only pick against every reference-only pick: each
+        # pair must be a near-tie, whichever replaced which.
+        for g in sorted(got - want):
+            for w in sorted(want - got):
+                gap = float(biased[t, w] - biased[t, g])
+                limit = float(bound[t, w] + bound[t, g])
+                assert gap <= limit, (t, g, w, gap, limit)
+                substitutions.append((t, g, w, round(gap, 9), round(limit, 9)))
+    picks = sum(
+        len(set(ids[t].tolist()) - set(want_ids[t].tolist()))
+        for t in range(ids.shape[0])
+    )
+    assert picks <= ROUTE_MAX_SUBSTITUTIONS, (picks, substitutions)
+    if picks:
+        print(f"routing: {picks} near-tie substitutions {substitutions}")
+    weights = scores.gather(1, ids)
+    want_w = weights / weights.sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(route_w, want_w, rtol=2**-10, atol=0)
+    return substitutions
+
+
 def _rel_rms(got, want):
     got, want = got.double(), want.double()
     return float((got - want).pow(2).mean().sqrt() / want.pow(2).mean().sqrt())
+
+
+def _launch_ops(sh, w, own, length, rows, dev):
+    """The launch's ``attn_ops`` and ``moe_ops`` (the kernel's order) from
+    the shared inputs ``sh`` and the rank's weights ``w`` (``own``: its
+    hidden columns), and the RoPE rows. ``moe_ops`` ends with the output
+    rows ``h_next`` and ``a_out``."""
+    end = length + rows - 1
+    cs = ref.rope_rows(0, end + 1)
+    positions = torch.arange(length - 1, end)
+    slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
+    attn_ops = (
+        w["w_qkvg"].to(dev),
+        sh["a_in"].to(dev),
+        (positions + 1).to(torch.int32).to(dev),
+        slots.to(torch.int32).to(dev),
+        sh["table"][None].to(dev),
+        w["k_cache"].to(dev),
+        w["v_cache"].to(dev),
+        cs.to(dev),
+        w["w_o"].to(dev),
+        sh["h"].contiguous().to(dev),
+        sh["alpha1"].to(dev),
+        sh["beta1"].to(dev),
+        sh["pre_gain"].to(dev),
+    )
+    moe_ops = (
+        sh["router"][:, own].contiguous().to(dev),
+        sh["bias"].to(dev),
+        w["w_pool"].to(dev),
+        sh["pre_exp_gain"].to(dev),
+        sh["pen_gain"].to(dev),
+        w["w_post"].to(dev),
+        sh["post_gain"].to(dev),
+        sh["alpha2"][own].to(dev),
+        sh["beta2"].to(dev),
+        sh["in_gain"].to(dev),
+        torch.empty(rows, HIDDEN, device=dev),
+        torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev),
+    )
+    return attn_ops, moe_ops, cs
 
 
 def _worker(
@@ -200,11 +433,17 @@ def _worker(
     length: int,
     hand: bool,
     fp8: bool,
+    tap: bool,
+    experts_bf16: bool,
 ) -> None:
     """Two launches, or with ``hand`` three: each but the last ends with the
     next one's q | k | v projection (proj_out), and each but the first
     starts from it (proj_in), its input rows then the previous launch's
-    output rows. ``fp8``: an FP8 e4m3 KV cache, else BF16."""
+    output rows. ``fp8``: an FP8 e4m3 KV cache, else BF16. ``tap``: each
+    launch also stores a draft's tap (slot 1 of 3), of residual outputs
+    planted on BF16 halfway points (:func:`_planted`). ``experts_bf16``: the
+    layers' routed experts are BF16 (the first and last layers'), else
+    MXFP4."""
     kv = torch.float8_e4m3fn if fp8 else torch.bfloat16
     launches = 3 if hand else 2
     torch.cuda.set_device(me)
@@ -223,13 +462,13 @@ def _worker(
             layer.layer_plan(
                 world=WORLD,
                 full=full,
+                experts_bf16=experts_bf16,
                 rows=rows,
                 chain=rows,
                 proj_in=hand and launch > 0,
+                # Up to 8 rows the gate's first halves hand off too
+                # (gnext/gatec), on either kind of layer.
                 proj_out=hand and launch < launches - 1,
-                # Consecutive launches are layers of one kind: before a full
-                # layer, the gate's first halves hand off too (gnext/gatec).
-                next_full=full,
             )
             for launch in range(launches)
         ]
@@ -242,63 +481,34 @@ def _worker(
         group.finish_prepare()
         own = slice(me * OWNED, (me + 1) * OWNED)
         window = 0 if full else layer.WINDOW
-        w13, s13 = _swizzle_mxfp4(*(t.to(dev) for t in _raw_experts(me)[:2]))
-        w2, s2 = _swizzle_mxfp4(*(t.to(dev) for t in _raw_experts(me)[2:]))
-        expert_ops = (
-            w13, s13, w2, s2,
-            w13.stride(0), w13.stride(2), s13.stride(0), s13.stride(2),
-            w2.stride(0), w2.stride(2), s2.stride(0), s2.stride(2),
-        )  # fmt: skip
+        if experts_bf16:
+            w13, w2 = (t.to(dev) for t in _bf16_experts(me, WORLD))
+            expert_ops = (w13, w2, w13.stride(0), w2.stride(0))
+        else:
+            w13, s13 = _swizzle_mxfp4(*(t.to(dev) for t in _raw_experts(me, WORLD)[:2]))
+            w2, s2 = _swizzle_mxfp4(*(t.to(dev) for t in _raw_experts(me, WORLD)[2:]))
+            expert_ops = (
+                w13, s13, w2, s2,
+                w13.stride(0), w13.stride(2), s13.stride(0), s13.stride(2),
+                w2.stride(0), w2.stride(2), s2.stride(0), s2.stride(2),
+            )  # fmt: skip
         for launch in range(launches):
             plan = plans[launch]
             sh = _shared(launch, length, rows)
+            if tap:
+                sh = _planted(sh)
             if hand and launch > 0:
                 # The projection that launch 0 handed on is of its output.
                 sh["a_in"] = prev_a_out.cpu()
+            next_pages = _shared(launch + 1, length, rows)["pages"]
             w_next = (
-                _rank_weights(me, _shared(launch + 1, length, rows)["pages"], kv)[
-                    "w_qkvg"
-                ].to(dev)
+                _rank_weights(me, next_pages, kv, WORLD)["w_qkvg"].to(dev)
                 if hand and launch < launches - 1
                 else None
             )
-            end = length + rows - 1
-            cs = ref.rope_rows(0, end + 1)
-            w = _rank_weights(me, sh["pages"], kv)
-            k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
-            positions = torch.arange(length - 1, end)
-            slots = sh["table"][positions // PAGE].long() * PAGE + positions % PAGE
-            h_next = torch.empty(rows, HIDDEN, device=dev)
-            a_out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
-            attn_ops = (
-                w["w_qkvg"].to(dev),
-                sh["a_in"].to(dev),
-                (positions + 1).to(torch.int32).to(dev),
-                slots.to(torch.int32).to(dev),
-                sh["table"][None].to(dev),
-                k_cache,
-                v_cache,
-                cs.to(dev),
-                w["w_o"].to(dev),
-                sh["h"].contiguous().to(dev),
-                sh["alpha1"].to(dev),
-                sh["beta1"].to(dev),
-                sh["pre_gain"].to(dev),
-            )
-            moe_ops = (
-                sh["router"][:, own].contiguous().to(dev),
-                sh["bias"].to(dev),
-                w["w_pool"].to(dev),
-                sh["pre_exp_gain"].to(dev),
-                sh["pen_gain"].to(dev),
-                w["w_post"].to(dev),
-                sh["post_gain"].to(dev),
-                sh["alpha2"][own].to(dev),
-                sh["beta2"].to(dev),
-                sh["in_gain"].to(dev),
-                h_next,
-                a_out,
-            )
+            w = _rank_weights(me, sh["pages"], kv, WORLD)
+            attn_ops, moe_ops, cs = _launch_ops(sh, w, own, length, rows, dev)
+            h_next, a_out = moe_ops[-2:]
             # Not layer 1: Triton specializes an integer argument of 1 as a
             # constant, a build that serving launches for one layer only.
             step, layer_index = 3, 2 + launch
@@ -320,6 +530,13 @@ def _worker(
                 not full,
             )
             options = dict(num_warps=dims.NUM_WARPS, **extern_compile_options())
+            # The taps of every row, with a sentinel the launch must not touch
+            # outside its slot.
+            taps = torch.full(
+                (rows, 3, HIDDEN), 0x7F7F, dtype=torch.int16, device=dev
+            ).view(torch.bfloat16)
+            if tap:
+                options |= dict(tap=taps[:, 1], tap_row=taps.stride(0))
             # The serving launcher refuses a build that spills or passes VGPRs
             # past v255 to inline asm (either miscompiles, and the launch
             # traps): check before launching, as it does.
@@ -383,11 +600,11 @@ def _worker(
             # The reference.
             b = torch.zeros(rows, HIDDEN)
             for r in range(WORLD):
-                wr = w if r == me else _rank_weights(r, sh["pages"], kv)
+                wr = w if r == me else _rank_weights(r, sh["pages"], kv, WORLD)
                 qkvg = (sh["a_in"].float() @ wr["w_qkvg"].float().T).to(torch.bfloat16)
                 z = _z(
                     qkvg, wr["k_cache"], wr["v_cache"], sh["table"], length, window,
-                    cs[length - 1 :],
+                    cs[length - 1 :], WORLD,
                 )  # fmt: skip
                 b = b + (z.float() @ wr["w_o"].float().T).to(torch.bfloat16).float()
             hp, u, _ = _boundary(
@@ -396,35 +613,39 @@ def _worker(
             assert _rel_rms(kernel_hp, hp) < 2**-8, _rel_rms(kernel_hp, hp)
             u = u.float()
             w_pool = torch.cat(
-                [_rank_weights(r, sh["pages"], kv)["w_pool"] for r in range(WORLD)]
+                [
+                    _rank_weights(r, sh["pages"], kv, WORLD)["w_pool"]
+                    for r in range(WORLD)
+                ]
             )
             want_pooled = u.to(torch.bfloat16).float() @ w_pool.float().T
             assert _rel_rms(pooled, want_pooled) < 2**-7, _rel_rms(pooled, want_pooled)
-            logits = (u.double() @ sh["router"].double().T) * 0.17677669529663687
-            want_ids, want_w = torch_grouped_sigmoid_topk(
-                logits, sh["bias"], 8, 1, 1, 1.0
-            )
-            assert torch.equal(ids.sort(1).values, want_ids.long().sort(1).values)
-            order = torch.argsort(want_ids.long(), 1)
-            got_w = route_w.gather(1, torch.argsort(ids, 1))
-            torch.testing.assert_close(
-                got_w, want_w.float().gather(1, order), rtol=2**-10, atol=0
+            logits = (u.double() @ sh["router"].double().T) * ROUTER_SCALE
+            _assert_routes_match(
+                ids, route_w, u, sh["router"], logits, sh["bias"], ROUTER_SCALE
             )
 
             # The experts from the kernel's pooled rows and picks.
             routes = torch.zeros(rows, TOP_K, POOLED)
             for r in range(WORLD):
-                routes += (
-                    ref.expert_partials_of(
-                        _raw_experts(r), pooled.to(dev), sh["pre_exp_gain"],
+                if experts_bf16:
+                    part = _bf16_expert_partials(
+                        _bf16_experts(r, WORLD), pooled.to(dev), sh["pre_exp_gain"],
                         ids.to(dev),
-                    )
-                    .float()
-                    .cpu()
-                )  # fmt: skip
+                    )  # fmt: skip
+                else:
+                    part = ref.expert_partials_of(
+                        _raw_experts(r, WORLD), pooled.to(dev), sh["pre_exp_gain"],
+                        ids.to(dev),
+                    )  # fmt: skip
+                routes += part.float().cpu()
             w_post = torch.cat(
-                [_rank_weights(r, sh["pages"], kv)["w_post"] for r in range(WORLD)]
+                [
+                    _rank_weights(r, sh["pages"], kv, WORLD)["w_post"]
+                    for r in range(WORLD)
+                ]
             )
+            ys = []
             for t in range(rows):
                 p = routes[t].to(torch.bfloat16).float() * sh["pen_gain"]
                 p = p * torch.rsqrt(p.pow(2).mean(1, keepdim=True) + 1e-8)
@@ -434,12 +655,36 @@ def _worker(
                     sh, "2", kernel_hp[t : t + 1], y[None], sh["post_gain"],
                     sh["in_gain"],
                 )  # fmt: skip
-                # The expert outputs carry MXFP4 flips of the kernel's own
-                # quantization: a few BF16 steps of RMS.
+                ys.append(y.float())
+                # MXFP4 expert outputs carry flips of the kernel's own
+                # quantization: a few BF16 steps of RMS. BF16 experts carry
+                # only BF16 roundings in another summation order.
+                tol = 2**-8 if experts_bf16 else 2**-6
                 err = _rel_rms(kernel_h2[t], h2[0])
-                assert err < 2**-6, (t, err)
+                assert err < tol, (t, err)
                 err = _rel_rms(a_out[t].cpu(), a[0])
-                assert err < 2**-6, (t, err)
+                assert err < tol, (t, err)
+            if tap:
+                # The tap is the regular capture's BF16 of h_next as stored.
+                got = taps.cpu().view(torch.int16)
+                assert torch.equal(
+                    got[:, 1], kernel_h2.to(torch.bfloat16).view(torch.int16)
+                )
+                assert bool((got[:, [0, 2]] == 0x7F7F).all())
+                # The planted h'' are stored as planted, on halfway points.
+                stored = kernel_h2[:, PLANTED].view(torch.int32)
+                assert torch.equal(stored, sh["h"][:, PLANTED].view(torch.int32))
+                assert bool(((stored & 0xFFFF) == 0x8000).all())
+                # Where the exact h'' lies past the halfway point away from
+                # the even BF16 (the side of y's sign; post_gain > 0), a
+                # rounding of the exact h'' differs from the tap: enough of
+                # those that the check above cannot pass by luck.
+                y_planted = torch.stack(ys)[:, PLANTED]
+                assert bool((sh["post_gain"][PLANTED] > 0).all())
+                away = (y_planted > 0) == (stored > 0)
+                odd = ((stored >> 16) & 1) == 1
+                telling = int(((y_planted != 0) & (away != odd)).sum())
+                assert telling >= 64 * rows, telling
             prev_a_out = a_out
             dist.barrier()
     finally:
@@ -473,7 +718,184 @@ def test_layer_matches_the_reference(
         port = sock.getsockname()[1]
     mp.spawn(
         _worker,
-        args=(port, full, rows, length, hand, fp8),
+        args=(port, full, rows, length, hand, fp8, False, False),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+# The first and last layers' BF16 experts (moe_experts_bf16) in the same
+# launches: one and several rows, both kinds of layer, the hand-off.
+@pytest.mark.parametrize(
+    "full, rows, length, hand, fp8",
+    [
+        (False, 1, 3000, False, False),
+        (True, 8, 3000, False, True),
+        (False, 8, 3000, True, True),
+        (True, 16, 3000, True, False),
+    ],
+)
+def test_bf16_experts_layer_matches_the_reference(
+    full: bool, rows: int, length: int, hand: bool, fp8: bool
+):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(
+        _worker,
+        args=(port, full, rows, length, hand, fp8, False, True),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "full, rows, hand",
+    [(False, 1, False), (True, 8, False), (False, 8, True), (True, 16, True)],
+)
+def test_the_tap_is_bf16_of_the_stored_residual(full: bool, rows: int, hand: bool):
+    """A tapped launch stores ``bf16(h_next)`` bitwise, also where ``h''``
+    lies on a BF16 halfway point (:func:`_planted`), and the reference
+    still holds."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(
+        _worker,
+        args=(port, full, rows, 3000, hand, False, True, False),
+        nprocs=WORLD,
+        join=True,
+    )
+
+
+def _unfused_worker(me: int, port: int, full: bool, rows: int, hand: bool) -> None:
+    """The same launch untapped, then tapped (slot 1 of 3), of the inputs of
+    :func:`_halfway_products`: the next layer's input ``a_out``, the residual
+    ``h_next`` and with ``hand`` the projection of ``a_out`` that the launch
+    hands on (proj_out, from qnext's rows) are bitwise equal."""
+    torch.cuda.set_device(me)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=me,
+        world_size=WORLD,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        dev = torch.device(f"cuda:{me}")
+        ctx = get_or_create_context(heap_size=512 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, me, dev)
+        length = 3000
+        plan = layer.layer_plan(
+            world=WORLD,
+            full=full,
+            experts_bf16=False,
+            rows=rows,
+            chain=rows,
+            proj_in=False,
+            proj_out=hand,
+        )
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        group.finish_prepare()
+        sh, exact = _halfway_products(_shared(0, length, rows), rows)
+        w = _rank_weights(me, sh["pages"], torch.bfloat16, WORLD)
+        w_next = w["w_qkvg"].to(dev)
+        w13, s13 = _swizzle_mxfp4(*(t.to(dev) for t in _raw_experts(me, WORLD)[:2]))
+        w2, s2 = _swizzle_mxfp4(*(t.to(dev) for t in _raw_experts(me, WORLD)[2:]))
+        expert_ops = (
+            w13, s13, w2, s2,
+            w13.stride(0), w13.stride(2), s13.stride(0), s13.stride(2),
+            w2.stride(0), w2.stride(2), s2.stride(0), s2.stride(2),
+        )  # fmt: skip
+        outs = []
+        for tapped in (False, True):
+            proj = torch.zeros(rows, proj_words(WORLD), dtype=torch.int32, device=dev)
+            own = slice(me * OWNED, (me + 1) * OWNED)
+            attn_ops, moe_ops, _ = _launch_ops(sh, w, own, length, rows, dev)
+            h_next, a_out = moe_ops[-2:]
+            # Consecutive launches alternate the layer index's parity.
+            layer_index = 2 + tapped
+            args = (
+                scratch,
+                torch.full((1,), 3, dtype=torch.int32, device=dev),
+                layer_index,
+                group.bases,
+                attn_ops,
+                sh["table"].numel(),
+                moe_ops,
+                expert_ops,
+                None,
+                proj if hand else None,
+                w_next if hand else None,
+                plan.key,
+                me,
+                0 if full else layer.WINDOW,
+                not full,
+            )
+            options = dict(num_warps=dims.NUM_WARPS, **extern_compile_options())
+            taps = torch.zeros(rows, 3, HIDDEN, dtype=torch.bfloat16, device=dev)
+            if tapped:
+                options |= dict(tap=taps[:, 1], tap_row=taps.stride(0))
+            kernel = layer.gluon_muse_spark_layer_gfx1250.warmup(
+                *args, grid=(plan.grid,), **options
+            )
+            try:
+                check_no_spills(kernel.asm["amdgcn"])
+                check_asm_registers(kernel.asm["amdgcn"])
+                check_wmma_results_settled(kernel.asm["amdgcn"])
+                check_instruction_prefetch(kernel.asm["amdgcn"])
+                refused = ""
+            except RuntimeError as e:
+                refused = f"tapped={tapped}: {e}"
+            refusals = [None] * WORLD
+            dist.all_gather_object(refusals, refused)
+            assert not any(refusals), refusals
+            layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](*args, **options)
+            torch.cuda.synchronize()
+            dist.barrier()
+            outs.append((h_next.cpu(), a_out.cpu(), proj.cpu()))
+        (h_off, a_off, proj_off), (h_tap, a_tap, proj_tap) = outs
+        # The plant took: h'' as planted, and the untapped a_out of every
+        # halfway column the BF16 of the FP32 product rounded to even, not
+        # the exact product's rounding.
+        assert torch.equal(h_off.view(torch.int32), sh["h"].view(torch.int32))
+        # BF16 bits by hand: torch rounds FP64 to BF16 through FP32.
+        top = exact.float().view(torch.int32) >> 16
+        even = (top + (top & 1)) & 0xFFFF
+        once = (top + (exact.abs() > exact.float().double().abs()).int()) & 0xFFFF
+        assert bool((even != once).all())
+        got = a_off[:, HALFWAY].view(torch.int16).int() & 0xFFFF
+        hits = int((got == even).sum())
+        assert hits == rows * HALFWAY.numel(), (hits, rows * HALFWAY.numel())
+        # Tapped equals untapped, bit for bit, the halfway columns included.
+        assert torch.equal(h_tap.view(torch.int32), h_off.view(torch.int32))
+        assert torch.equal(a_tap.view(torch.int16), a_off.view(torch.int16))
+        assert torch.equal(proj_tap, proj_off)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "full, rows, hand", [(False, 1, False), (True, 8, True), (False, 16, True)]
+)
+def test_the_tap_leaves_the_next_input_as_untapped(full: bool, rows: int, hand: bool):
+    """A tapped launch's a_out, h_next and handed-on projection equal the
+    untapped launch's bitwise, also where the next input's FP32 product lies
+    on a BF16 halfway point (:func:`_halfway_products`): its rounding cannot
+    fuse into the multiply only in the tapped build."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(
+        _unfused_worker,
+        args=(port, full, rows, hand),
         nprocs=WORLD,
         join=True,
     )
@@ -484,11 +906,11 @@ def test_one_row_refuses_the_hand_off():
         layer.layer_plan(
             world=WORLD,
             full=False,
+            experts_bf16=False,
             rows=1,
             chain=1,
             proj_in=True,
             proj_out=False,
-            next_full=False,
         )
 
 
@@ -500,14 +922,16 @@ def test_sliding_attention_of_two_requests_stays_off_the_gate_ctas(rows, chain):
     plan = layer.layer_plan(
         world=WORLD,
         full=False,
+        experts_bf16=False,
         rows=rows,
         chain=chain,
         proj_in=True,
         proj_out=True,
-        next_full=False,
     )
     stages = {st.name: st for st in plan.stages}
-    gate = {(stages["gate"].base + t) % plan.grid for t in range(stages["gate"].tasks)}
+    # Up to 8 rows the gate is its second halves (gatec), on the same CTAs.
+    g = stages["gatec" if rows <= layer.GATE_SPLIT_ROWS else "gate"]
+    gate = {(g.base + t) % plan.grid for t in range(g.tasks)}
     attn = stages["attn"]
     assert attn.tasks == rows // chain * KV_HEADS * attention.sliding_splits(
         rows, chain
@@ -515,23 +939,96 @@ def test_sliding_attention_of_two_requests_stays_off_the_gate_ctas(rows, chain):
     assert not gate & {(attn.base + t) % plan.grid for t in range(attn.tasks)}
 
 
+@pytest.mark.parametrize("world", [4, 8])
 @pytest.mark.parametrize("full", [False, True])
 @pytest.mark.parametrize("rows, chain", [(1, 1), (8, 4), (16, 8), (16, 16)])
-def test_kernel_takes_its_split_count_from_the_plan(full, rows, chain):
+def test_kernel_takes_its_split_count_from_the_plan(world, full, rows, chain):
     # The kernel has no split-count argument: a launcher cannot pass one the
     # plan's attn tasks were not laid out for (the merge would poll splits
     # no task writes).
     plan = layer.layer_plan(
-        world=WORLD,
+        world=world,
         full=full,
+        experts_bf16=False,
         rows=rows,
         chain=chain,
         proj_in=rows > 1,
         proj_out=rows > 1,
-        next_full=False,
     )
-    want = attention.FULL_SPLITS if full else attention.sliding_splits(rows, chain)
+    want = (
+        attention.full_splits(world) if full else attention.sliding_splits(rows, chain)
+    )
     assert attention.plan_splits(plan.key) == want
+
+
+def _gatec_plan(world, rows, chain):
+    return layer.layer_plan(
+        world=world,
+        full=True,
+        experts_bf16=False,
+        rows=rows,
+        chain=chain,
+        proj_in=True,
+        proj_out=True,
+    )
+
+
+def _late_attn_splits(plan):
+    """(KV head, split) of every attn task on a CTA that runs gatec first."""
+    stages = {st.name: st for st in plan.stages}
+    gate = {
+        (stages["gatec"].base + t) % plan.grid for t in range(stages["gatec"].tasks)
+    }
+    attn = stages["attn"]
+    splits = attention.plan_splits(plan.key)
+    block = attention.split_block(plan.key, splits)
+    late = set()
+    for t in range(attn.tasks):
+        if (attn.base + t) % plan.grid in gate:
+            u = t % (dims.kv_heads_of(plan.world) * splits)
+            head = u // block % dims.kv_heads_of(plan.world)
+            late.add(
+                (head, attention._split_of_py(u, block, dims.kv_heads_of(plan.world)))
+            )
+    return late
+
+
+@pytest.mark.parametrize("rows", [2, 8])
+def test_tp8_gatec_takes_the_last_ctas_so_its_late_splits_are_last_on_every_kv_head(
+    rows,
+):
+    # A one-request TP8 full layer's gatec takes the grid's last 32 CTAs: the
+    # attention tasks there hold the last 16 splits of both KV heads, the
+    # splits _late_splits sheds pages from, and no other split sheds.
+    plan = _gatec_plan(8, rows, rows)
+    stages = {st.name: st for st in plan.stages}
+    assert stages["gatec"].base == plan.grid - stages["gatec"].tasks
+    splits = attention.plan_splits(plan.key)
+    late = attention._late_splits(plan.key, splits)
+    assert late == 16
+    assert _late_attn_splits(plan) == {
+        (h, s) for h in range(dims.kv_heads_of(8)) for s in range(splits - late, splits)
+    }
+
+
+@pytest.mark.parametrize("world, rows, chain", [(4, 8, 8), (4, 2, 2), (8, 8, 1)])
+def test_tp4_and_several_requests_keep_gatec_at_192(world, rows, chain):
+    # TP4's gatec (64 tasks) already ends the grid at 192; several requests'
+    # attention takes more than one round of the grid, so nothing sheds and
+    # their gatec stays where the hand-off places the gate.
+    plan = _gatec_plan(world, rows, chain)
+    stages = {st.name: st for st in plan.stages}
+    assert stages["gatec"].base == layer.HAND_OFF_GATE
+    splits = attention.plan_splits(plan.key)
+    if rows == chain:
+        # TP4: the last 16 splits of each of the 4 heads, as the block of
+        # SPLITS / kv already made them.
+        assert attention.split_block(plan.key, splits) == splits // dims.kv_heads_of(
+            world
+        )
+        assert attention._late_splits(plan.key, splits) == 16
+    else:
+        assert attention._late_splits(plan.key, splits) == 0
 
 
 def test_sliding_splits_refuses_a_partial_request():

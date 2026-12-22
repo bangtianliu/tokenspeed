@@ -500,10 +500,18 @@ if _muse_spark_launch_gfx1250 is not None:
 
         tensors = dict(tensors)
         experts_kernel = tensors.pop("experts_kernel")
-        if _moe_preprocessor(experts_kernel) is not gluon_mxfp4_gfx1250_moe_weights:
+        # BF16 experts (w13, w2): the regular BF16 MoE reads its w13_weight
+        # and w2_weight in place, unprepared, as the kernel does.
+        bf16_experts = len(tensors["experts"]) == 2
+        want = None if bf16_experts else gluon_mxfp4_gfx1250_moe_weights
+        if _moe_preprocessor(experts_kernel) is not want:
+            layout = (
+                "unprepared BF16 experts"
+                if bf16_experts
+                else "the gfx1250 gluon MXFP4 layout"
+            )
             raise ValueError(
-                f"experts: the monokernel reads the gfx1250 gluon MXFP4 layout, "
-                f"not {experts_kernel}'s"
+                f"experts: the monokernel reads {layout}, not {experts_kernel}'s"
             )
         weights = _muse_spark_weights_gfx1250.pack_layer(**tensors)
         # One scratch serves launches of every row count up to max_rows.
@@ -526,7 +534,14 @@ if _muse_spark_launch_gfx1250 is not None:
         signatures=format_signatures("h", "dense", {torch.bfloat16}),
         priority=Priority.SPECIALIZED,
         traits=_MUSE_GFX1250_TRAITS,
-        features={"whole_rows", "whole_residual", "projection_hand_off", "tree_mask"},
+        features={
+            "whole_rows",
+            "whole_residual",
+            "draft_tap",
+            "projection_hand_off",
+            "tree_mask",
+            "bf16_experts",
+        },
     )
     def gluon_muse_spark_layer_gfx1250(
         *,
@@ -546,19 +561,11 @@ if _muse_spark_launch_gfx1250 is not None:
         compile_only: bool,
         **operands: torch.Tensor,
     ) -> None:
-        # The gfx1250 layer has no draft tap yet, and takes warm_next only
-        # for proj_out: it warms no weights (its features say so). Refuse
-        # them rather than drop them.
-        unsupported = [
-            name
-            for name, value in (("tap", tap), ("tap_slot", tap_slot))
-            if value is not None
-        ]
+        # The gfx1250 layer takes warm_next only for proj_out: it warms no
+        # weights (its features say so). Refuse it rather than drop it.
         if warm_next is not None and proj_out is None:
-            unsupported.append("warm_next without proj_out")
-        if unsupported:
             raise ValueError(
-                f"the gfx1250 Muse Spark layer does not take {', '.join(unsupported)}"
+                "the gfx1250 Muse Spark layer does not take warm_next without proj_out"
             )
         _muse_spark_launch_gfx1250.launch_gluon_muse_spark_layer_gfx1250(
             weights,
@@ -573,6 +580,8 @@ if _muse_spark_launch_gfx1250 is not None:
             proj_out=proj_out,
             stuck_rec=stuck_rec,
             compile_only=compile_only,
+            tap=tap,
+            tap_slot=tap_slot,
             **operands,
         )
 
@@ -619,11 +628,11 @@ if _muse_spark_launch_gfx1250 is not None:
                     _muse_spark_launch_gfx1250.layer_plan(
                         weights.world,
                         weights.full,
+                        weights.experts_bf16,
                         rows,
                         chain,
                         rows > 1 and index - 1 in layers,
                         rows > 1 and index + 1 in layers,
-                        index + 1 in layers and layers[index + 1].weights.full,
                     )
                     for rows, chain in launches
                 ]

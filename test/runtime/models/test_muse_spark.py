@@ -2317,12 +2317,13 @@ def _gathered_mxfp4_workspace_worker(
         dist.destroy_process_group()
 
 
-def test_the_monokernel_launches_every_layer_but_the_first_and_last() -> None:
-    """The boundary layers keep the regular code; every other layer launches."""
+def test_the_monokernel_may_launch_every_layer() -> None:
+    """Every layer may launch, the first and the last (BF16 experts) too:
+    whether they do is the kernel's (its ``bf16_experts`` feature)."""
     from tokenspeed.runtime.models.muse_spark_monokernel import launches_layer
 
-    assert [i for i in range(62) if launches_layer(i, 62)] == list(range(1, 61))
-    assert not launches_layer(0, 2) and not launches_layer(1, 2)
+    assert [i for i in range(62) if launches_layer(i, 62)] == list(range(62))
+    assert launches_layer(0, 2) and launches_layer(1, 2)
 
 
 @requires_gpu

@@ -211,33 +211,6 @@ def test_gate_split_across_launches_matches_the_whole_gate_bit_for_bit(rows):
         assert torch.equal(got, want), int((got != want).sum())
 
 
-def test_gate_split_runs_only_into_a_full_attention_layer():
-    """gnext ends a launch (of up to 8 rows) whose next layer is a
-    full-attention one, whose proj_in launch then runs gatec in place of
-    gate; sliding layers keep the whole gate."""
-    from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import layer
-
-    def names(rows=8, **kw):
-        return [
-            s.name
-            for s in layer.layer_plan(world=WORLD, rows=rows, chain=8, **kw).stages
-        ]
-
-    out = names(full=False, proj_in=False, proj_out=True, next_full=True)
-    assert out[-2:] == ["qnext", "gnext"]
-    assert "gnext" not in names(
-        full=False, proj_in=False, proj_out=True, next_full=False
-    )
-    got = names(full=True, proj_in=True, proj_out=False, next_full=False)
-    assert "gatec" in got and "gate" not in got
-    for full, proj_in in ((False, True), (True, False), (False, False)):
-        got = names(full=full, proj_in=proj_in, proj_out=False, next_full=False)
-        assert "gate" in got and "gatec" not in got
-    # Past GATE_SPLIT_ROWS the launch keeps the whole gate (measured slower).
-    got = names(16, full=True, proj_in=True, proj_out=True, next_full=True)
-    assert "gate" in got and "gatec" not in got and "gnext" not in got
-
-
 @pytest.mark.parametrize("rows", [1, 2, 4, 8, 12, 16])
 def test_head_tasks_share_no_cta_with_an_earlier_stage(rows):
     """Attention polls head_stage's q, k and v, so a head task queued behind
@@ -248,24 +221,22 @@ def test_head_tasks_share_no_cta_with_an_earlier_stage(rows):
 
     G = layer.GRID
     for full in (False, True):
-        for proj_in, proj_out, next_full in (
-            (False, False, False),
-            (False, True, False),
-            (False, True, True),
-            (True, False, False),
-            (True, True, False),
-            (True, True, True),
+        for proj_in, proj_out in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
         ):
             if rows == 1 and (proj_in or proj_out):
                 continue
             plan = layer.layer_plan(
                 world=WORLD,
                 full=full,
+                experts_bf16=False,
                 rows=rows,
                 chain=rows,
                 proj_in=proj_in,
                 proj_out=proj_out,
-                next_full=next_full,
             )
             names = [s.name for s in plan.stages]
             head = plan.stage("head")

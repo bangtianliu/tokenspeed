@@ -51,9 +51,11 @@ rounds its FP32 sums.
   the buffer row ([K quarter][gate row]). The next launch's gate task
   (:func:`gate_cont_stage`) loads it and runs the last 8 tiles on top: the
   WMMAs accumulate in the same order, so its quarter sums equal a whole
-  gate task's bit for bit, and it streams 256 KiB instead of 512 KiB. On a
-  full layer the gate tasks share CTAs with attention tasks, which waited
-  for the whole 512 KiB stream (~5 us on the launch, single GPU).
+  gate task's bit for bit, and it streams 256 KiB instead of 512 KiB. Both
+  kinds of layer split it (``layer.GATE_SPLIT_ROWS``): on a full layer the
+  gate tasks share CTAs with attention tasks, which waited for the whole
+  512 KiB stream (~5 us on the launch, single GPU); on a sliding layer the
+  merge waits for the gate's sums, which ended after attention.
 """
 
 from __future__ import annotations

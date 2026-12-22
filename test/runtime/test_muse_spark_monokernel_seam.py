@@ -467,9 +467,10 @@ def test_the_launches_store_the_taps_only_where_the_kernel_does() -> None:
 def test_a_layer_kernel_must_hand_whole_rows_to_the_regular_layer(
     monkeypatch, features
 ) -> None:
-    """The regular last layer reads the whole residual rows of the last
-    launch: a layer kernel that cannot store them fails startup, naming the
-    layers; one that can is served (TP4, as on gfx1250)."""
+    """The regular last layer (BF16 experts, which this kernel does not
+    take) reads the whole residual rows of the last launch: a layer kernel
+    that cannot store them fails startup, naming the layers; one that can is
+    served (TP4)."""
     from tokenspeed_kernel.ops.communication import _iris
 
     from tokenspeed.runtime.models import muse_spark_monokernel
@@ -481,7 +482,7 @@ def test_a_layer_kernel_must_hand_whole_rows_to_the_regular_layer(
 
     def prepare(model, index):
         if index in (0, len(model.layers) - 1):
-            return [muse_spark_monokernel.BOUNDARY_LAYER]
+            return [muse_spark_monokernel.BF16_EXPERTS_UNSERVED]
         return _fused(features)
 
     monkeypatch.setattr(muse_spark_monokernel, "prepare_layer", prepare)
