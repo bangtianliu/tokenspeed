@@ -63,12 +63,12 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     layer,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
-    PROJ_WORDS,
     check_asm_registers,
     check_instruction_prefetch,
     check_no_spills,
     check_occupancy,
     check_wmma_results_settled,
+    proj_words,
 )
 
 WORLD, HIDDEN, POOLED, OWNED, INTER = 4, 8192, 4096, 2048, 1024
@@ -221,6 +221,7 @@ def _worker(
         group = IrisGroup(ctx, dist.group.WORLD, me, dev)
         plans = [
             layer.layer_plan(
+                world=WORLD,
                 full=full,
                 rows=rows,
                 chain=rows,
@@ -234,7 +235,7 @@ def _worker(
         ]
         scratch = ctx.zeros((max(p.scratch_pairs for p in plans),), dtype=torch.int64)
         projs = [
-            torch.zeros(rows, PROJ_WORDS, dtype=torch.int32, device=dev)
+            torch.zeros(rows, proj_words(WORLD), dtype=torch.int32, device=dev)
             for _ in range(2)
         ]
         prev_a_out = None
@@ -481,7 +482,13 @@ def test_layer_matches_the_reference(
 def test_one_row_refuses_the_hand_off():
     with pytest.raises(ValueError, match="past one row"):
         layer.layer_plan(
-            full=False, rows=1, chain=1, proj_in=True, proj_out=False, next_full=False
+            world=WORLD,
+            full=False,
+            rows=1,
+            chain=1,
+            proj_in=True,
+            proj_out=False,
+            next_full=False,
         )
 
 
@@ -491,7 +498,13 @@ def test_sliding_attention_of_two_requests_stays_off_the_gate_ctas(rows, chain):
     # its CTAs: up to two requests, a sliding layer's attention tasks keep
     # off them, so its merge does not wait on splits started late.
     plan = layer.layer_plan(
-        full=False, rows=rows, chain=chain, proj_in=True, proj_out=True, next_full=False
+        world=WORLD,
+        full=False,
+        rows=rows,
+        chain=chain,
+        proj_in=True,
+        proj_out=True,
+        next_full=False,
     )
     stages = {st.name: st for st in plan.stages}
     gate = {(stages["gate"].base + t) % plan.grid for t in range(stages["gate"].tasks)}
@@ -509,6 +522,7 @@ def test_kernel_takes_its_split_count_from_the_plan(full, rows, chain):
     # plan's attn tasks were not laid out for (the merge would poll splits
     # no task writes).
     plan = layer.layer_plan(
+        world=WORLD,
         full=full,
         rows=rows,
         chain=chain,

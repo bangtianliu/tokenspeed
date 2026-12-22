@@ -17,28 +17,30 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Combine, post-expert projection and layer boundary of one Muse Spark TP4
+"""Combine, post-expert projection and layer boundary of one Muse Spark
 rank.
 
-The gfx950 module (``ops/gfx950/monokernel/muse_spark/moe_tail.py``) at
-TP4. Rank ``r`` owns pooled columns ``1024 r ..`` of the expert outputs and
-hidden columns ``2048 r ..`` of the residual.
+The gfx950 module (``ops/gfx950/monokernel/muse_spark/moe_tail.py``) on
+gfx1250, for a group of ``world`` ranks. Rank ``r`` owns pooled columns
+``pool_rows r ..`` of the expert outputs and hidden columns ``owned r ..``
+of the residual (1024 and 2048 at TP4, 512 and 1024 at TP8).
 
 * comb1, comb2, the same tasks (32 a row of 128 pooled columns, 16 of 256
   past 8 rows, so a launch fits the grid): every rank combines all 4096
   columns, since ex2 puts every rank's partials to every rank. The
-  rank-order sum of the 4 ranks' BF16 route partials (``rr``), rounded to
+  rank-order sum of the ``world`` ranks' BF16 route partials (``rr``), rounded to
   BF16, times the post-expert gain; then each route's RMS norm over all
   4096 columns (the tasks' partial sums of squares meet in ``ss3``, on
   the rank) and the weighted sum of the 8 routes, rounded to BF16, into
   the rank's ``cmb``.
-* unpool, 256 tasks: the post-expert projection (BF16 ``[2048, 4096]`` a
-  rank, 16 MiB) in 16 blocks of 128 owned hidden columns times 16 K parts
+* unpool, ``16 blocks`` tasks (256 at TP4, 128 at TP8): the post-expert
+  projection (BF16 ``[owned, 4096]`` a rank, 16 MiB at TP4) in ``blocks``
+  (16 at TP4, 8 at TP8) blocks of 128 owned hidden columns times 16 K parts
   of 256, on the TDM GEMV block. A task polls the K range of every combined
   row and puts FP32 partial sums to this rank (``up``). The gfx950 stage
   takes the whole K on 64 tasks; here a block's 1 MiB would hold one CTA
   for its whole stream.
-* unr, 16 tasks a row: one 128-column block of a row. It sums the block's
+* unr, ``blocks`` tasks a row: one 128-column block of a row. It sums the block's
   16 partials, rounds to BF16 (``p``), and as gfx950's unpool epilogue puts
   ``p`` (two BF16 values a word), ``alpha h'`` and four partial sums, of
   ``y^2``, ``(beta y)^2``, ``(alpha h')(beta y)`` and ``(alpha h')^2``
@@ -58,6 +60,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, icache, mailbox, trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
     norm_scales,
     sums_index,
@@ -65,21 +68,17 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     GEMV_ROWS,
     HIDDEN,
-    OWNED,
     POOLED,
     POST_EPS,
-    WORLD,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.moe_experts import (
     TOP_K,
 )
 
 MAX_COMB_TASKS = gl.constexpr(32)  # a row's comb tasks up to 8 rows
-BLOCKS = gl.constexpr(OWNED // GEMV_ROWS)  # 16 column blocks of 128
 UKS = gl.constexpr(16)  # unpool K parts
 UK = gl.constexpr(POOLED // UKS)  # 256
 UBK = gl.constexpr(128)
-UNPOOL_TASKS = gl.constexpr(BLOCKS * UKS)
 UBUFFERS = gl.constexpr(3)
 SUMS = gl.constexpr(4)
 OUT_TASKS = gl.constexpr(16)
@@ -89,27 +88,51 @@ SUMS_AT = gl.constexpr(3 * int(HIDDEN) // 2)  # where the sums start in ``ffn``
 PEERS = ("ffn",)
 
 
+@gluon.constexpr_function
+def blocks_of(world: int) -> int:
+    """128-column blocks of a rank's owned hidden columns: 16 at TP4, 8 at
+    TP8."""
+    return dims.owned_of(world) // int(GEMV_ROWS)
+
+
+@gluon.constexpr_function
+def unpool_tasks_of(world: int) -> int:
+    return blocks_of(world) * int(UKS)
+
+
+@gluon.constexpr_function
+def blocks(world):
+    return blocks_of(world)
+
+
+@gluon.constexpr_function
+def unpool_tasks(world):
+    return unpool_tasks_of(world)
+
+
 def comb_tasks(rows: int) -> int:
     """A row's comb tasks: 32 up to 8 rows, then 16, so a launch's comb
     tasks fit the 256-CTA grid."""
     return int(MAX_COMB_TASKS) if rows <= 8 else int(MAX_COMB_TASKS) // 2
 
 
-def regions() -> tuple[tuple[str, int], ...]:
-    world, k = int(WORLD), int(TOP_K)
+def regions(world: int) -> tuple[tuple[str, int], ...]:
+    k = int(TOP_K)
     return (
         ("ss3", int(MAX_COMB_TASKS) * k),  # FP32 [task][route]
         ("cmb", int(POOLED) // 2),  # BF16 pairs of the combined row
-        ("up", int(UKS) * int(OWNED)),  # FP32 [K part][owned column]
+        ("up", int(UKS) * dims.owned_of(world)),  # FP32 [K part][owned column]
         # BF16 pairs of p, FP32 alpha h' [column], then the FP32 sums:
         # [rank][block][sum].
-        ("ffn", int(SUMS_AT) + world * int(BLOCKS) * int(SUMS)),
+        ("ffn", int(SUMS_AT) + world * blocks_of(world) * int(SUMS)),
         # BF16 pairs of the next attention input, for the launch's qnext.
         ("anx", int(HIDDEN) // 2),
     )
 
 
-def stages(bases: dict[str, int], rows: int, publish: bool) -> tuple[Stage, ...]:
+def stages(
+    bases: dict[str, int], rows: int, publish: bool, world: int
+) -> tuple[Stage, ...]:
     """comb1, comb2, unpool, unr and out of ``rows`` token rows, placed by
     ``bases``. With ``publish`` out also puts the next attention input
     rows in ``anx``, for the launch's qnext."""
@@ -118,8 +141,8 @@ def stages(bases: dict[str, int], rows: int, publish: bool) -> tuple[Stage, ...]
     return (
         Stage("comb1", c, comb, reads=("rr", "route"), writes=("ss3",)),
         Stage("comb2", c, comb, reads=("ss3", "route"), writes=("cmb",)),
-        Stage("unpool", int(UNPOOL_TASKS), unpool, reads=("cmb",), writes=("up",)),
-        Stage("unr", int(BLOCKS) * rows, unr, reads=("up", "hp"), writes=("ffn",)),
+        Stage("unpool", unpool_tasks_of(world), unpool, reads=("cmb",), writes=("up",)),
+        Stage("unr", blocks_of(world) * rows, unr, reads=("up", "hp"), writes=("ffn",)),
         Stage(
             "out",
             int(OUT_TASKS) * rows,
@@ -164,6 +187,7 @@ def comb_stages(
             its first weight tiles issue once comb1's inputs have arrived
             (:func:`unpool_stage` then issues none).
     """
+    WORLD: gl.constexpr = schedule.world(mb.plan)
     mb.stamp("comb1", trace.START)
     COMB_TASKS: gl.constexpr = schedule.stage_tasks(mb.plan, "comb1") // schedule.rows(
         mb.plan
@@ -238,13 +262,14 @@ def comb_stages(
 
 
 @gluon.jit
-def unpool_ring(w):
+def unpool_ring(w, WORLD: gl.constexpr):
     """The weight descriptor and LDS ring of the CTA's unpool task.
 
     Args:
-        w: This rank's post-expert projection rows, BF16 ``[2048, 4096]``,
-            row-major.
+        w: This rank's post-expert projection rows, BF16 ``[owned(WORLD),
+            4096]``, row-major.
     """
+    OWNED: gl.constexpr = dims.owned(WORLD)
     desc = gemv.weight_descriptor(w, OWNED, POOLED, POOLED, GEMV_ROWS, UBK)
     return desc, gemv.weight_ring(desc, UBUFFERS)
 
@@ -271,6 +296,8 @@ def unpool_stage(
             prefetch can reach past the code object and fault the launch,
             whether or not the kernel set ``MODE.SCALAR_PREFETCH_EN``.
     """
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
     R: gl.constexpr = schedule.rows(mb.plan)
     mb.stamp(STAGE, trace.START)
     blk = task // UKS
@@ -317,6 +344,9 @@ def wait_unpool(mb):
     """Wave 0 waits for the last row of 32 unpool tasks, spread over the
     column blocks and K parts, then the CTA meets at a barrier: a throttle
     for work that should not compete with unpool's weight stream."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
+    UNPOOL_TASKS: gl.constexpr = unpool_tasks(WORLD)
     R: gl.constexpr = schedule.rows(mb.plan)
     lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
     t = (lanes % 32) * (UNPOOL_TASKS // 32) + lanes % (UNPOOL_TASKS // 32)
@@ -336,6 +366,9 @@ def unr_stage(
         alpha: FP32 residual-gate coefficient of the FFN, owned columns.
         beta: FP32 residual-gate coefficient of the FFN, all 8192 columns.
     """
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
+    BLOCKS: gl.constexpr = blocks(WORLD)
     mb.stamp(STAGE, trace.START)
     row, blk, _ = schedule.row_task(mb.plan, task, BLOCKS)
     mb = mb.row(row)
@@ -432,6 +465,8 @@ def out_stage(
         in_gain: FP32 ``bf16(w + 1)`` of the next layer's input norm, all
             8192 columns.
     """
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    BLOCKS: gl.constexpr = blocks(WORLD)
     mb.stamp(STAGE, trace.START)
     row, task, _ = schedule.row_task(mb.plan, task, OUT_TASKS)
     mb = mb.row(row)

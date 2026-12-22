@@ -147,6 +147,7 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (
     MuseSparkMonokernelLayer,
     MuseSparkMonokernelState,
     enable_decode_monokernels,
+    launches_layer,
     prepare_monokernel_state,
 )
 from tokenspeed.runtime.models.muse_spark_vision import MuseSparkVisionTower
@@ -497,6 +498,7 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         layer_count: int,
         replicate_for_owned_rows: bool,
         workspace_rows: int,
+        monokernel_launched: bool,
     ) -> None:
         # Replicate pre-/post-expert weights to avoid gathers and project owned
         # rows. On gfx1250 a cross-GPU collective costs about 7 us at TP4 (a
@@ -504,6 +506,12 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         # rank projecting every column beats projecting its own and gathering:
         # one decode row 5.6 against 2.7 + 7 us for the post-expert columns.
         # That costs 3 (TP4) or 7 (TP8) more 64 MB weights per layer a rank.
+        # A layer the decode monokernel launches (``monokernel_launched``,
+        # muse_spark_monokernel.launches_layer) keeps column shards when its
+        # group spans nodes: the packer takes this rank's shard and the launch
+        # exchanges the columns itself. A layer on the regular path would
+        # instead gather them through Iris over a padded workspace, so it
+        # replicates on any number of nodes.
         mapping = global_server_args_dict.get("mapping")
         replicated = (
             tp_size > 1
@@ -514,7 +522,8 @@ class _MuseGatheredLinear(ColumnParallelLinear):
             and not global_server_args_dict.get("force_deterministic_rsag", False)
             and not global_server_args_dict.get("batch_invariant_collectives", False)
             and (
-                mapping is None
+                not monokernel_launched
+                or mapping is None
                 or not mapping.nprocs_per_node
                 or len({rank // mapping.nprocs_per_node for rank in tp_group}) == 1
             )
@@ -1824,6 +1833,11 @@ class MuseSparkMoE(nn.Module):
             multiplier=config.output_multiplier,
             solution=None,
         )
+        # Whether the decode monokernel launches this layer; it decides the
+        # pre-/post-expert weight layout (_MuseGatheredLinear).
+        monokernel_launched = config.decode_monokernel and launches_layer(
+            layer_id, config.num_hidden_layers
+        )
         self.pre_expert_proj = _MuseGatheredLinear(
             input_size=config.hidden_size,
             output_size=compressed_size,
@@ -1835,6 +1849,7 @@ class MuseSparkMoE(nn.Module):
             layer_count=config.num_hidden_layers,
             replicate_for_owned_rows=True,
             workspace_rows=_GATHER_MXFP4_MAX_ROWS,
+            monokernel_launched=monokernel_launched,
         )
         self.pre_expert_norm = MuseSparkRMSNorm(
             hidden_size=compressed_size,
@@ -1925,6 +1940,7 @@ class MuseSparkMoE(nn.Module):
             layer_count=config.num_hidden_layers,
             replicate_for_owned_rows=False,
             workspace_rows=_GATHER_WORKSPACE_ROWS,
+            monokernel_launched=monokernel_launched,
         )
         # Gluon Petit owns dispatch and returns each local row's routes.
         self.uses_petit = self.experts.plan["a2a_backend"] == "gluon_petit"

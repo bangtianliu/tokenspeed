@@ -17,7 +17,8 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Attention of one Muse Spark TP4 rank: 32 q heads, 4 KV heads.
+"""Attention of one Muse Spark rank: ``kv_heads(world)`` KV heads (4 at TP4,
+2 at TP8) of 8 q heads each.
 
 The gfx950 module (``ops/gfx950/monokernel/muse_spark/attention.py``) on
 gfx1250: WMMA instead of MFMA, and whole KV pages through a TDM ring instead
@@ -25,11 +26,11 @@ of direct-to-LDS copies. The launch's rows are the consecutive tokens of one
 or more requests (``Plan.chain`` a request); row ``t`` of a request is its
 token at position ``L0 + t``.
 
-* head, 4 tasks a row: KV head ``g``. The per-head RMS norm of k in FP32
+* head, a task per KV head of a row: KV head ``g``. The per-head RMS norm of k in FP32
   (gain 1), interleaved RoPE (GPT-J pairs) on sliding layers, one rounding
   to the cache's dtype (BF16, or FP8 e4m3 at unit scale); the rotated k and
   the raw v go to the KV cache slot of the row's token.
-* attn, ``4 SPLITS`` tasks a request: KV head ``g``, split ``s``, for every
+* attn, ``kv_heads SPLITS`` tasks a request: KV head ``g``, split ``s``, for every
   row of the request. A task forms the rotated q of its 8 q heads of every
   row (q gain 5.473), one WMMA row per (row, head), and the launch's k and v
   itself from the projection, rounded to the cache's dtype as head rounds
@@ -48,7 +49,7 @@ token at position ``L0 + t``.
   launch's tokens, as one more page, continuing it as an online softmax.
   A task publishes FP32 ``acc / l`` and the LSE of its 8 q heads of each
   row (an empty split ``-inf``) as plain words, then one flag.
-* merge, 32 tasks a row, one per q head: after the splits' flags, the LSE
+* merge, a task per q head of a row (32 at TP4, 16 at TP8): after the splits' flags, the LSE
   merge, BF16, then the gated head norm ``bf16(v rsqrt(mean(v^2) + eps)
   sigmoid(gate))``, put in ``z`` for the output projection.
 
@@ -73,29 +74,21 @@ from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import trace
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
-    GATE_ROW,
-    HEAD_DIM,
-    K_ROW,
-    KV,
-    KV_HEADS,
-    Q_HEADS,
-    QKVG,
-    V_ROW,
-)
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import HEAD_DIM
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.qkvg import (
     KSPLIT,
     NEXT_KSPLIT,
-    PROJ_WORDS,
+    proj_words,
 )
 
 cdna5 = gl.amd.cdna5
 tdm = cdna5.tdm
 
 HEAD = HEAD_DIM
-GROUP = gl.constexpr(Q_HEADS // KV_HEADS)  # q heads a KV head: 8
+# q heads a KV head: 8 at any group size.
+GROUP = gl.constexpr(dims.HEADS // dims.KV_HEADS_ALL)
 PAGE = gl.constexpr(64)  # tokens a KV page, and the keys of a step
-KV_STRIDE = KV  # cache elements a slot: its 4 KV heads
 NBUF = gl.constexpr(3)
 # A full layer reads each request's whole cache once a step (~67 MB a 131k request on a TP4 rank, FP8): loaded
 # non-temporal, as the weight streams are (gemv.WEIGHT_CACHE), so it does not evict the activations and scratch the
@@ -108,14 +101,13 @@ WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own includ
 EPS = gl.constexpr(1e-5)
 Q_GAIN = gl.constexpr(5.473006248474121)  # qk_scale_factor as an FP32 norm gain
 QK_SCALE = gl.constexpr(0.125 * 1.4426950408889634)  # exp2 softmax of q.k / 8
-HEAD_TASKS = KV_HEADS
-MERGE_TASKS = Q_HEADS
-GATE_COLS = gl.constexpr(QKVG - GATE_ROW)
 # A sliding layer's window is 32 pages: 1 a split. Measured faster than 8, 16
 # or 64 splits at 1, 8 and 16 rows (more CTAs share the window's loads; the
 # merge stays short). A full layer's 64 splits of 4 KV heads fill the
-# 256-CTA grid for one request.
+# 256-CTA grid for one request at TP4.
 SLIDING_SPLITS = 32
+# At TP8 the 2 KV heads' 128 tasks take half the grid; 128 splits would
+# fill it but double the merge's partials (not measured yet).
 FULL_SPLITS = 64
 # A launch of more than one request gives each request's sliding window
 # fewer splits, so its attention tasks stay on as few CTAs as one request's
@@ -138,8 +130,9 @@ def sliding_splits(rows: int, chain: int) -> int:
     return max(SLIDING_SPLITS // (rows // chain), SLIDING_MIN_SPLITS)
 
 
-def regions(splits: int) -> tuple[tuple[str, int], ...]:
-    heads, kv, group, head = int(Q_HEADS), int(KV_HEADS), int(GROUP), int(HEAD)
+def regions(splits: int, world: int) -> tuple[tuple[str, int], ...]:
+    heads, kv = dims.q_heads_of(world), dims.kv_heads_of(world)
+    group, head = int(GROUP), int(HEAD)
     return (
         ("part", splits * kv * group * head),  # FP32 words (half the region)
         ("lse", splits * heads),  # FP32 words (half the region)
@@ -154,25 +147,26 @@ def regions(splits: int) -> tuple[tuple[str, int], ...]:
 
 
 def stages(
-    bases: dict[str, int], splits: int, rows: int, chain: int, own: bool
+    bases: dict[str, int], splits: int, rows: int, chain: int, own: bool, world: int
 ) -> tuple[Stage, ...]:
     """Head, attn and merge of ``rows`` token rows (requests of ``chain``
     tokens), placed by ``bases``. ``own``: the projection comes from the
     launch's qkvg stage, not from the previous launch (``proj_in``)."""
     head, attn, merge = placement(bases, ("head", "attn", "merge"))
     proj = ("qkvg",) if own else ()
+    kv_heads = dims.kv_heads_of(world)
     return (
-        Stage("head", int(HEAD_TASKS) * rows, head, reads=proj, writes=("qn", "kvn")),
+        Stage("head", kv_heads * rows, head, reads=proj, writes=("qn", "kvn")),
         Stage(
             "attn",
-            rows // chain * int(KV_HEADS) * splits,
+            rows // chain * kv_heads * splits,
             attn,
             reads=proj + ("qn", "kvn"),
             writes=("part", "lse", "pflag"),
         ),
         Stage(
             "merge",
-            int(MERGE_TASKS) * rows,
+            dims.q_heads_of(world) * rows,
             merge,
             reads=("part", "lse", "pflag", "gate"),
             writes=("z",),
@@ -203,17 +197,18 @@ def plan_splits(plan):
     attn tasks over the requests' KV heads. Kernels take the count from the
     plan, so a launch cannot pass one the plan was not built with."""
     requests = schedule.rows(plan) // plan.plan.chain
-    return schedule.stage_tasks(plan, "attn") // (requests * int(KV_HEADS))
+    kv_heads = dims.kv_heads_of(schedule.world(plan))
+    return schedule.stage_tasks(plan, "attn") // (requests * kv_heads)
 
 
 @gluon.constexpr_function
-def _split_of_py(u, splits):
-    """Split of a request's attention task ``u``: the tasks take blocks of
-    ``splits // KV_HEADS`` consecutive splits of one head, the heads in
-    turn, so each quarter of the tasks (of the CTAs) holds a quarter of
-    every head's splits."""
-    b = splits // int(KV_HEADS)
-    return u // (b * int(KV_HEADS)) * b + u % b
+def _split_of_py(u, splits, kv):
+    """Split of a request's attention task ``u`` of ``kv`` KV heads: the
+    tasks take blocks of ``splits // kv`` consecutive splits of one head,
+    the heads in turn, so each ``1 / kv`` of the tasks (of the CTAs) holds
+    that share of every head's splits."""
+    b = splits // kv
+    return u // (b * kv) * b + u % b
 
 
 @gluon.constexpr_function
@@ -231,11 +226,11 @@ def _late_splits(plan, SPLITS):
     for st in p.stages[: names.index("attn")]:
         if st.name in LATE_STAGES:
             late.update((st.base + t) % p.grid for t in range(st.tasks))
-    kv = int(KV_HEADS)
+    kv = dims.kv_heads_of(p.world)
     first = int(SPLITS)
     for t in range(attn.tasks):
         if (attn.base + t) % p.grid in late:
-            first = min(first, _split_of_py(t % (kv * int(SPLITS)), int(SPLITS)))
+            first = min(first, _split_of_py(t % (kv * int(SPLITS)), int(SPLITS), kv))
     return int(SPLITS) - first
 
 
@@ -375,10 +370,13 @@ def _fetch(mb, proj_in, PROJ: gl.constexpr, rows, indices):
     """The projection words of a tuple of (at most four) index tensors
     ``indices`` (a value's part words, :func:`_pair_index`) of token rows
     ``rows`` (a tuple alike): polled from the qkvg region, or with ``PROJ``
-    loaded from ``proj_in`` (int32 ``[rows, PROJ_WORDS]``, which the
+    loaded from ``proj_in`` (int32 ``[rows, proj_words]``, which the
     previous launch stored), its eight K parts added in part order as
     :func:`_quarters` adds them (one part a value: holding all eight spilled
     VGPRs at 8 rows)."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    GATE_ROW: gl.constexpr = dims.gate_row(WORLD)
+    PROJ_WORDS: gl.constexpr = proj_words(WORLD)
     out = ()
     if PROJ:
         for k in gl.static_range(len(indices)):
@@ -410,7 +408,8 @@ def head_stage(
     PROJ: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """Head task ``task``: k head ``task % 4`` of row ``task // 4`` to the KV
+    """Head task ``task``: k head ``task % kv_heads`` of row ``task //
+    kv_heads`` to the KV
     cache, and the head's 8 q heads of the row, RMS-normed (gain ``Q_GAIN``)
     and rotated, to the ``qn`` region as BF16 pairs for the attn tasks.
 
@@ -418,15 +417,21 @@ def head_stage(
         seq_len: int32 ``[rows]``: ``L + 1`` for the row's token at position
             ``L``.
         slot: int32 or int64 ``[rows]``: KV cache slot of the row's token.
-        k_cache, v_cache: BF16 or FP8 e4m3 (unit scale) ``[slots, 4, 64]``.
+        k_cache, v_cache: BF16 or FP8 e4m3 (unit scale) ``[slots,
+            kv_heads, 64]``.
         cos_sin: FP32 ``[positions, 64]``: ``cos`` of the 32 pairs, then ``sin``
             (unused when ``ROPE`` is false).
         proj_in, PROJ: With ``PROJ`` the projection comes from ``proj_in``
             (:func:`_fetch`), else from the qkvg stage.
     """
     kv_dtype: gl.constexpr = k_cache.dtype.element_ty
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    KV_STRIDE: gl.constexpr = dims.kv_width(WORLD)  # cache elements a slot
+    GATE_ROW: gl.constexpr = dims.gate_row(WORLD)
+    K_ROW: gl.constexpr = dims.k_row(WORLD)
+    V_ROW: gl.constexpr = dims.v_row(WORLD)
     mb.stamp(STAGE, trace.START)
-    row, g, _ = schedule.row_task(mb.plan, task, HEAD_TASKS)
+    row, g, _ = schedule.row_task(mb.plan, task, dims.kv_heads(WORLD))
     pl: gl.constexpr = _pair_layout(2, gl.num_warps(), _parts(PROJ))
     j = gl.arange(0, HEAD // 2, gl.SliceLayout(1, pl))
     e = gl.arange(0, 2 * _parts(PROJ), gl.SliceLayout(0, pl))[None, :]
@@ -500,13 +505,30 @@ def head_stage(
 
 @gluon.jit
 def _issue_page(
-    CACHE: gl.constexpr, k_cache, v_cache, table, page, last, g, k_slot, v_slot
+    KV_STRIDE: gl.constexpr,
+    CACHE: gl.constexpr,
+    k_cache,
+    v_cache,
+    table,
+    page,
+    last,
+    g,
+    k_slot,
+    v_slot,
 ):
     """Start loading logical page ``page``'s K and V tiles of KV head ``g``.
     A page past ``last`` loads ``last`` again, so that every step issues the
-    same two loads and waits for the same count (its keys are masked)."""
+    same two loads and waits for the same count (its keys are masked).
+    ``KV_STRIDE``: cache elements a slot (its KV heads)."""
     _issue_physical(
-        CACHE, k_cache, v_cache, _physical(table, page, last), g, k_slot, v_slot
+        KV_STRIDE,
+        CACHE,
+        k_cache,
+        v_cache,
+        _physical(table, page, last),
+        g,
+        k_slot,
+        v_slot,
     )
 
 
@@ -517,16 +539,25 @@ def _physical(table, page, last):
 
 
 @gluon.jit
-def _issue_physical(CACHE: gl.constexpr, k_cache, v_cache, physical, g, k_slot, v_slot):
+def _issue_physical(
+    KV_STRIDE: gl.constexpr,
+    CACHE: gl.constexpr,
+    k_cache,
+    v_cache,
+    physical,
+    g,
+    k_slot,
+    v_slot,
+):
     """Start loading physical page ``physical``'s K and V tiles of KV head
     ``g``."""
     at = physical * (PAGE * KV_STRIDE) + g * HEAD
-    _issue_tile(CACHE, k_cache + at, k_slot)
-    _issue_tile(CACHE, v_cache + at, v_slot)
+    _issue_tile(KV_STRIDE, CACHE, k_cache + at, k_slot)
+    _issue_tile(KV_STRIDE, CACHE, v_cache + at, v_slot)
 
 
 @gluon.jit
-def _issue_tile(CACHE: gl.constexpr, base, buf):
+def _issue_tile(KV_STRIDE: gl.constexpr, CACHE: gl.constexpr, base, buf):
     """Start loading the ``[64, 64]`` tile of one KV head's page at ``base``
     (``KV_STRIDE`` apart a key) into ``buf``, with load cache policy ``CACHE``
     (see KV_CACHE)."""
@@ -622,6 +653,9 @@ def _store_pass(mb, acc, l, m, R0: gl.constexpr, base, s, g, C: gl.constexpr):
     out = gl.convert_layout(out, ol)
     r = R0 + gl.arange(0, QP, gl.SliceLayout(1, ol))[:, None]
     c = gl.arange(0, HEAD, gl.SliceLayout(0, ol))[None, :]
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    KV_HEADS: gl.constexpr = dims.kv_heads(WORLD)
+    Q_HEADS: gl.constexpr = dims.q_heads(WORLD)
     part = ((s * KV_HEADS + g) * GROUP + r % GROUP) * HEAD + c
     mb.store_words(
         "part",
@@ -662,7 +696,7 @@ def attn_stage(
     STAGE: gl.constexpr,
     tree_mask=None,
 ):
-    """Attn task ``task`` = (request ``task // (4 SPLITS)``, KV head, split)
+    """Attn task ``task`` = (request ``task // (kv_heads SPLITS)``, KV head, split)
     of every row of the request.
 
     Args:
@@ -713,6 +747,9 @@ def attn_stage(
     # A request's tasks interleave its KV heads in blocks (_split_of_py), so
     # CTAs that start late (_late_splits) hold the same few splits of every
     # head rather than all of one head's.
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    KV_HEADS: gl.constexpr = dims.kv_heads(WORLD)
+    KV_STRIDE: gl.constexpr = dims.kv_width(WORLD)  # cache elements a slot
     BLOCK: gl.constexpr = SPLITS // KV_HEADS
     req = task // (KV_HEADS * SPLITS)
     u = task % (KV_HEADS * SPLITS)
@@ -758,6 +795,7 @@ def attn_stage(
     v_ring = gl.allocate_shared_memory(kv_dtype, [RING, PAGE, HEAD], _v_smem())
     for i in gl.static_range(RING - 1):
         _issue_page(
+            KV_STRIDE,
             KVC,
             k_cache,
             v_cache,
@@ -895,6 +933,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_page(
+                    KV_STRIDE,
                     KVC,
                     k_cache,
                     v_cache,
@@ -1002,6 +1041,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_page(
+                    KV_STRIDE,
                     KVC,
                     k_cache,
                     v_cache,
@@ -1109,6 +1149,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_physical(
+                    KV_STRIDE,
                     KVC,
                     k_cache,
                     v_cache,
@@ -1192,6 +1233,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_page(
+                    KV_STRIDE,
                     KVC,
                     k_cache,
                     v_cache,
@@ -1247,6 +1289,7 @@ def attn_stage(
             gl.barrier()
             ahead = (b + RING - 1) % RING
             _issue_page(
+                KV_STRIDE,
                 KVC,
                 k_cache,
                 v_cache,
@@ -1371,7 +1414,11 @@ def merge_pair_stage(mb, task, second, SPLITS: gl.constexpr, STAGE: gl.constexpr
 def _merge_load(mb, task, SPLITS: gl.constexpr):
     """The polls and loads of merge task ``task``: returns what
     :func:`_merge_finish` takes."""
-    row, h, tok = schedule.row_task(mb.plan, task, MERGE_TASKS)
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    KV_HEADS: gl.constexpr = dims.kv_heads(WORLD)
+    Q_HEADS: gl.constexpr = dims.q_heads(WORLD)
+    GATE_COLS: gl.constexpr = dims.q_width(WORLD)
+    row, h, tok = schedule.row_task(mb.plan, task, Q_HEADS)
     # The splits' flags sit in the request's first row (row - tok).
     flag0 = -tok * schedule.row_pairs(mb.plan)
     mb = mb.row(row)

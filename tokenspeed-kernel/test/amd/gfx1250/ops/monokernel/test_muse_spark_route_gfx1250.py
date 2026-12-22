@@ -83,7 +83,7 @@ def route_kernel(
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
 ):
-    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "router")
     if active:
@@ -125,13 +125,13 @@ def _plan(rows: int) -> Plan:
             ("red", WORLD * HIDDEN // 2),
             ("ss1", attn_tail.tail_tasks(rows) * SUMS),
         )
-        + moe_route.regions(),
+        + moe_route.regions(WORLD),
         rows=rows,
         chain=rows,
         external=("red", "ss1"),
         world=WORLD,
         peers=moe_route.PEERS,
-        sentinels=moe_route.sentinels(),
+        sentinels=moe_route.sentinels(WORLD),
         sentinel_rows=layer.MAX_ROWS,
     )
 

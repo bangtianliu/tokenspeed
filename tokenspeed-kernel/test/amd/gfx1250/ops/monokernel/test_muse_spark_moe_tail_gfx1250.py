@@ -74,10 +74,10 @@ def moe_tail_kernel(
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
 ):
-    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     u_task, u_active = schedule.stage_task(PLAN, "unpool")
-    up_desc, up_ring = moe_tail.unpool_ring(w_post)
+    up_desc, up_ring = moe_tail.unpool_ring(w_post, schedule.world(PLAN))
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         moe_tail.comb_stages(
@@ -196,14 +196,14 @@ def _worker(me: int, port: int, rows: int) -> None:
         plan = Plan(
             grid=256,
             stages=moe_tail.stages(
-                {"comb": 128, "unpool": 0, "unr": 0, "out": 0}, rows, False
+                {"comb": 128, "unpool": 0, "unr": 0, "out": 0}, rows, False, WORLD
             ),
             regions=(
                 ("route", 2 * TOP_K),
                 ("hp", OWNED),
                 ("rr", WORLD * TOP_K * POOLED // 2),
             )
-            + moe_tail.regions(),
+            + moe_tail.regions(WORLD),
             rows=rows,
             chain=rows,
             external=("route", "hp", "rr"),

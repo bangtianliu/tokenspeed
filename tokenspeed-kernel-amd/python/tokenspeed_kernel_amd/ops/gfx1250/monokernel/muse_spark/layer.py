@@ -17,10 +17,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""One Muse Spark decode layer (MXFP4 experts) of one TP4 rank as one
-persistent launch on gfx1250.
+"""One Muse Spark decode layer (MXFP4 experts) of one rank of a TP group of
+``world`` ranks (4 or 8: ``layer_plan``) as one persistent launch on
+gfx1250.
 
-Rank ``r`` owns hidden columns ``2048 r ..``: it keeps that slice of the
+Rank ``r`` owns hidden columns ``owned r ..`` (2048 at TP4, 1024 at TP8): it keeps that slice of the
 FP32 residual, and every rank keeps the whole BF16 attention input. The
 stages, in the order a CTA runs its tasks (see each module):
 
@@ -51,16 +52,14 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache, mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     attn_tail,
+    dims,
     moe_experts,
     moe_pool,
     moe_route,
     moe_tail,
     qkvg,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
-    HIDDEN,
-    WORLD,
-)
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import HIDDEN
 
 GRID = 256
 WAVES = 8
@@ -140,7 +139,9 @@ HAND_OFF_GATE = 192
 HAND_OFF_BASES = {
     **VERIFY_BASES,
     "gate": HAND_OFF_GATE,
-    "head": HAND_OFF_GATE - int(attention.HEAD_TASKS) * MAX_ROWS,
+    # Below the gate's CTAs at any group size: sized for the most KV heads
+    # a rank (TP4's 4; TP8's 2 heads leave CTAs 160 .. 191 free).
+    "head": HAND_OFF_GATE - max(dims.kv_heads_of(w) for w in dims.WORLDS) * MAX_ROWS,
     "qnext": 96,
     "gnext": 0,
 }
@@ -162,6 +163,7 @@ def _tail_and_route(
 
 def layer_plan(
     *,
+    world: int,
     full: bool,
     rows: int,
     chain: int,
@@ -169,8 +171,9 @@ def layer_plan(
     proj_out: bool,
     next_full: bool,
 ) -> Plan:
-    """The plan of a full-attention (``full``) or sliding-window layer for
-    ``rows`` token rows: requests of ``chain`` tokens each, 1 for decode,
+    """The plan of one rank of a group of ``world`` ranks (``dims.WORLDS``)
+    for a full-attention (``full``) or sliding-window layer of ``rows``
+    token rows: requests of ``chain`` tokens each, 1 for decode,
     ``k + 1`` for a speculative verify of ``k`` draft tokens. ``proj_in``:
     the launch's q | k | v projection comes from the previous launch (no
     qkvg stage). ``proj_out``: the launch ends with the next layer's
@@ -180,6 +183,7 @@ def layer_plan(
     sums in ``proj_in``): the runtime passes ``proj_in`` to a full layer
     only from a launch that ran with ``proj_out`` and ``next_full``. Both
     past one row only."""
+    dims.check_world(world)
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
@@ -190,13 +194,13 @@ def layer_plan(
     # Both kinds of layer lay the regions out alike (sized for the full
     # layer's splits): consecutive launches of either kind share a scratch.
     regions = (
-        qkvg.REGIONS
-        + attention.regions(attention.FULL_SPLITS)
-        + attn_tail.regions()
-        + moe_route.regions()
-        + moe_pool.regions()
-        + moe_experts.regions()
-        + moe_tail.regions()
+        qkvg.regions(world)
+        + attention.regions(attention.FULL_SPLITS, world)
+        + attn_tail.regions(world)
+        + moe_route.regions(world)
+        + moe_pool.regions(world)
+        + moe_experts.regions(world)
+        + moe_tail.regions(world)
     )
     b = BASES if rows == 1 else HAND_OFF_BASES if proj_in or proj_out else VERIFY_BASES
     stages = (
@@ -204,6 +208,7 @@ def layer_plan(
             {k: b[k] for k in ("qkvg", "gate")},
             not proj_in,
             proj_in and full and rows <= GATE_SPLIT_ROWS,
+            world,
         )
         + attention.stages(
             {k: b[k] for k in ("head", "attn", "merge")},
@@ -211,6 +216,7 @@ def layer_plan(
             rows,
             chain,
             not proj_in,
+            world,
         )
         # Full layers keep o_proj whole: their attention holds a quarter of
         # the CTAs past the others, and the split costs registers.
@@ -220,15 +226,18 @@ def layer_plan(
             ),
             moe_route.stages({k: b[k] for k in ("router", "topk")}, rows),
         )
-        + moe_pool.stages({k: b[k] for k in ("pool", "pred")}, rows)
-        + moe_experts.stages({k: b[k] for k in ("slt", "xq", "ex1", "ex2")}, rows)
+        + moe_pool.stages({k: b[k] for k in ("pool", "pred")}, rows, world)
+        + moe_experts.stages(
+            {k: b[k] for k in ("slt", "xq", "ex1", "ex2")}, rows, world
+        )
         + moe_tail.stages(
-            {k: b[k] for k in ("comb", "unpool", "unr", "out")}, rows, proj_out
+            {k: b[k] for k in ("comb", "unpool", "unr", "out")}, rows, proj_out, world
         )
         + (
             qkvg.next_stages(
                 {k: b[k] for k in ("qnext", "gnext")},
                 next_full and rows <= GATE_SPLIT_ROWS,
+                world,
             )
             if proj_out
             else ()
@@ -240,7 +249,7 @@ def layer_plan(
         regions=regions,
         rows=rows,
         chain=chain,
-        world=int(WORLD),
+        world=world,
         peers=attn_tail.PEERS
         + moe_route.PEERS
         + moe_pool.PEERS
@@ -248,7 +257,7 @@ def layer_plan(
         + moe_tail.PEERS,
         # One sentinel layout for every row count: launches of any plan
         # share the scratch, and no other plan's region may alias these.
-        sentinels=moe_route.sentinels(),
+        sentinels=moe_route.sentinels(world),
         sentinel_rows=MAX_ROWS,
     )
 
@@ -296,7 +305,7 @@ def layer_tail(
     stage, the next layer's projection (``moe_tail``, ``qkvg``). A function
     of its own so that a single-GPU bench can run the tail alone."""
     u_task, u_active = schedule.stage_task(PLAN, "unpool")
-    up_desc, up_ring = moe_tail.unpool_ring(w_post)
+    up_desc, up_ring = moe_tail.unpool_ring(w_post, schedule.world(PLAN))
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         icache.ahead()
@@ -318,7 +327,7 @@ def layer_tail(
         else:
             g_task, g_active = schedule.stage_task(PLAN, "qnext")
         r_task, r_active = schedule.stage_task(PLAN, "unr")
-        desc, ring = qkvg.qnext_ring(w_next)
+        desc, ring = qkvg.qnext_ring(w_next, schedule.world(PLAN))
         if r_active:
             icache.ahead()
             moe_tail.unr_stage(mb, r_task, post_gain, alpha2, beta2, RANK, "unr")
@@ -382,7 +391,7 @@ def gluon_muse_spark_layer_gfx1250(
 ):
     """One decode step of one layer on rank ``RANK``.
 
-    ``attn_ops``: (QKVG weight BF16 ``[4608, 8192]``, attention input ``a``
+    ``attn_ops``: (QKVG weight BF16 ``[qkvg_rows(world), 8192]``, attention input ``a``
     BF16 ``[rows, 8192]``, ``seq_len``, KV write slot, page table, K cache,
     V cache, cos / sin, o_proj weight, residual rows ``h`` FP32 ``[rows,
     8192]``, attention gate ``alpha``, ``beta`` and pre-FFN gain, all 8192
@@ -404,13 +413,13 @@ def gluon_muse_spark_layer_gfx1250(
     then holds each row's position plus one).
     ``expert_ops``: (w13, w13 scales, w2, w2 scales, then the 8 strides:
     w13's expert and row strides, its scales', then w2's and its scales').
-    ``proj_in``: int32 ``[rows, qkvg.PROJ_WORDS]``, the q | k | v projection
+    ``proj_in``: int32 ``[rows, qkvg.proj_words(world)]``, the q | k | v projection
     that the previous launch's qnext stored, read when ``PLAN`` has no qkvg
     stage. ``proj_out``, ``w_next``: where the qnext tasks store the next
     layer's projection, and its fused BF16 weight (with a qnext stage).
     Each stage's own docstring gives its tensors' layouts.
     """
-    peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
+    peers = mailbox.load_peers(bases, RANK, layer & 1, schedule.world(PLAN))
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(
         scratch, mailbox.launch_tag(step, layer), PLAN, table, peers, stuck_rec
@@ -550,7 +559,7 @@ def gluon_muse_spark_layer_gfx1250(
             mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK, "router"
         )
     p_task, p_active = schedule.stage_task(PLAN, "pool")
-    p_desc, p_ring = moe_pool.pool_ring(w_pool)
+    p_desc, p_ring = moe_pool.pool_ring(w_pool, schedule.world(PLAN))
     if p_active:
         moe_pool.pool_prefetch(p_task, p_desc, p_ring)
     task, active = schedule.stage_task(PLAN, "tail1")

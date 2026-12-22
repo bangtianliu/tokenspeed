@@ -71,7 +71,7 @@ def tail_kernel(
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
 ):
-    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
@@ -85,7 +85,7 @@ def _plan(rows: int, ksplit: int) -> Plan:
     return Plan(
         grid=256,
         stages=attn_tail.stages({"oproj": 0, "tail": 64}, rows, ksplit),
-        regions=(("z", Q // 2),) + attn_tail.regions(),
+        regions=(("z", Q // 2),) + attn_tail.regions(WORLD),
         rows=rows,
         chain=rows,
         external=("z",),

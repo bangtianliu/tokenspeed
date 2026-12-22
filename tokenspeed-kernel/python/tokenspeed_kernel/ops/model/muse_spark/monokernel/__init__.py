@@ -136,12 +136,15 @@ def prepare_muse_spark_layer(
     *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
 ) -> FusedDecodeLayer | None:
     """Pack one tensor-parallel rank's Muse Spark decoder layer for its
-    monokernel (TP8 on gfx950, TP4 on gfx1250).
+    monokernel (TP8 on gfx950, TP4 or TP8 on gfx1250).
 
     Args:
         tensors: The rank's weights by role (see each vendor's
             ``tokenspeed_kernel_amd...muse_spark.weights.pack_layer``), and
             ``world``, the group's size, which the kernel must serve.
+            ``pool_post_layout`` says whether ``pool`` and ``post`` are
+            replicated or this rank's column-parallel rows (gfx950 takes
+            only "replicated").
             ``experts`` holds the routed experts' ``(w13, w13 scales, w2, w2
             scales)`` as the regular gluon MXFP4 MoE prepared them; the
             kernel reads their storage in place. ``experts_kernel`` names

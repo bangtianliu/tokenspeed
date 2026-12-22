@@ -49,6 +49,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     qkvg as qkvg_stage,
 )
 
+WORLD = 4
 HEAD, HEADS, KV_HEADS, GROUP, PAGE = 64, 32, 4, 8, 64
 K_ROW, V_ROW, GATE_ROW, QKVG = 2048, 2304, 2560, 4608
 SLIDING, FULL = attention.SLIDING_SPLITS, attention.FULL_SPLITS
@@ -133,11 +134,12 @@ def _plan(splits: int, rows: int, chain: int, late_gate: bool = False) -> Plan:
     late = (Stage("gate", 64, 192),) if late_gate else ()
     return Plan(
         grid=256,
+        world=WORLD,
         stages=late
         + attention.stages(
-            {"head": 0, "attn": 0, "merge": 0}, splits, rows, chain, True
+            {"head": 0, "attn": 0, "merge": 0}, splits, rows, chain, True, WORLD
         ),
-        regions=qkvg_stage.REGIONS + attention.regions(splits),
+        regions=qkvg_stage.regions(WORLD) + attention.regions(splits, WORLD),
         rows=rows,
         chain=chain,
         external=("qkvg", "gate"),

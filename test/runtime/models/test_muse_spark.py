@@ -2317,6 +2317,77 @@ def _gathered_mxfp4_workspace_worker(
         dist.destroy_process_group()
 
 
+def test_the_monokernel_launches_every_layer_but_the_first_and_last() -> None:
+    """The boundary layers keep the regular code; every other layer launches."""
+    from tokenspeed.runtime.models.muse_spark_monokernel import launches_layer
+
+    assert [i for i in range(62) if launches_layer(i, 62)] == list(range(1, 61))
+    assert not launches_layer(0, 2) and not launches_layer(1, 2)
+
+
+@requires_gpu
+@pytest.mark.parametrize("input_size,output_size", [(8192, 4096), (4096, 8192)])
+@pytest.mark.parametrize("launched", [True, False])
+def test_gfx1250_expert_projection_layout_across_nodes_follows_the_monokernel(
+    bf16_default_dtype, monkeypatch, input_size, output_size, launched
+):
+    """With the TP group across two nodes, a layer the monokernel launches
+    keeps this rank's column shard (the packer takes it as ``rank_shard``),
+    and a regular-path layer holds the whole weight and projects every column
+    without a gather."""
+    if not current_platform().is_cdna5:
+        pytest.skip("gfx1250 only")
+    monkeypatch.setattr(
+        module.process_group_manager, "get_device_process_group", lambda group: group
+    )
+    monkeypatch.setattr(module.KimiK3LatentDownOp, "initialize", lambda **kwargs: None)
+    rank, ranks = 5, 8
+    mapping = Mapping(
+        rank=rank,
+        world_size=ranks,
+        attn_tp_size=ranks,
+        attn_dp_size=1,
+        dense_tp_size=ranks,
+        dense_dp_size=1,
+        moe_tp_size=ranks,
+        moe_ep_size=1,
+        moe_dp_size=1,
+        vision_tp_size=1,
+        vision_dp_size=ranks,
+        linear_attn_tp_size=ranks,
+        pp_size=1,
+        pp_layer_partition=None,
+        nprocs_per_node=4,
+        nnodes=2,
+        base_gpu_id=0,
+        gpu_id_step=1,
+    )
+    monkeypatch.setitem(module.global_server_args_dict, "mapping", mapping)
+    with torch.device("cuda"):
+        linear = module._MuseGatheredLinear(
+            input_size=input_size,
+            output_size=output_size,
+            prefix="model.layers.1.mlp.pre_expert_proj",
+            tp_rank=rank,
+            tp_size=ranks,
+            tp_group=tuple(range(ranks)),
+            layer_id=1,
+            layer_count=3,
+            replicate_for_owned_rows=input_size == 8192,
+            workspace_rows=module._GATHER_WORKSPACE_ROWS,
+            monokernel_launched=launched,
+        )
+    assert linear.replicated is not launched
+    rows = output_size // ranks if launched else output_size
+    assert linear.weight.shape == (rows, input_size)
+    if not launched:
+        linear.weight.data.copy_(torch.randn_like(linear.weight) / input_size**0.5)
+        x = torch.randn(3, input_size, device="cuda")
+        torch.testing.assert_close(
+            linear(x).float(), x.float() @ linear.weight.float().T, atol=2e-2, rtol=2e-2
+        )
+
+
 @requires_gpu
 @pytest.mark.parametrize("input_size,output_size", [(8192, 4096), (4096, 8192)])
 def test_gfx1250_expert_projections_project_every_column_locally(
@@ -2339,6 +2410,7 @@ def test_gfx1250_expert_projections_project_every_column_locally(
             layer_count=1,
             replicate_for_owned_rows=input_size == 8192,
             workspace_rows=module._GATHER_WORKSPACE_ROWS,
+            monokernel_launched=False,
         )
     assert linear.weight.shape == (output_size, input_size)
     linear.weight.data.copy_(torch.randn_like(linear.weight) / input_size**0.5)
@@ -2488,6 +2560,7 @@ def test_gathered_projection_stores_its_block_into_a_rank_major_mailbox(
             layer_count=2,
             replicate_for_owned_rows=True,
             workspace_rows=module._GATHER_MXFP4_MAX_ROWS,
+            monokernel_launched=False,
         )
     assert bound["rank_major"] is True
     with torch.no_grad():
@@ -3032,6 +3105,7 @@ def test_gathered_projection_warmup_covers_its_gemms(
             layer_count=2,
             replicate_for_owned_rows=True,
             workspace_rows=module._GATHER_MXFP4_MAX_ROWS,
+            monokernel_launched=False,
         )
     with torch.no_grad():
         linear.weight.normal_(std=hidden**-0.5)

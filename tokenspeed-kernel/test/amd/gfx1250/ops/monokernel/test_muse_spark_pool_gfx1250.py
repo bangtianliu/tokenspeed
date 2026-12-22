@@ -59,10 +59,10 @@ ROWS = POOLED // WORLD  # pooled columns a rank computes
 
 @gluon.jit
 def pool_kernel(scratch, step, bases, w, PLAN: gl.constexpr, RANK: gl.constexpr):
-    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "pool")
-    desc, ring = moe_pool.pool_ring(w)
+    desc, ring = moe_pool.pool_ring(w, schedule.world(PLAN))
     if active:
         moe_pool.pool_prefetch(task, desc, ring)
         moe_pool.pool_stage(mb, task, desc, ring, "pool")
@@ -89,8 +89,8 @@ def _worker(me: int, port: int, rows: int) -> None:
         plan = Plan(
             grid=256,
             # pred sits on CTAs past pool's, so it polls while pool streams.
-            stages=moe_pool.stages({"pool": 0, "pred": 64}, rows),
-            regions=(("xin", HIDDEN // 2),) + moe_pool.regions(),
+            stages=moe_pool.stages({"pool": 0, "pred": 64}, rows, WORLD),
+            regions=(("xin", HIDDEN // 2),) + moe_pool.regions(WORLD),
             rows=rows,
             chain=rows,
             external=("xin",),

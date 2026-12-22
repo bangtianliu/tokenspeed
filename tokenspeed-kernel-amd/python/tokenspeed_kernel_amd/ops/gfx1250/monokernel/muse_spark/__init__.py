@@ -17,4 +17,4 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Muse Spark decode monokernel stages for gfx1250 (TP4)."""
+"""Muse Spark decode monokernel stages for gfx1250 (TP4 or TP8)."""

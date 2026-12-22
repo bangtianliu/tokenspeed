@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Weight packing of one Muse Spark TP4 rank's layer launch on gfx1250.
+"""Weight packing of one Muse Spark rank's layer launch on gfx1250, for a TP
+group of ``world`` ranks (``dims.WORLDS``).
 
 The packer takes the regular path's tensors of one rank and returns the
 operands that ``layer.gluon_muse_spark_layer_gfx1250`` reads. The kernel
@@ -26,7 +27,7 @@ reads every weight in place, as the regular path holds it:
 
 * the rank's QKVG rows (q | k | v | gate) and its o_proj, BF16 row-major;
 * the pooler (pre-expert) and post-expert projections, replicated on every
-  rank at TP4: a rank reads the rows it computes, a contiguous view;
+  rank: a rank reads the rows it computes, a contiguous view;
 * the MXFP4 experts in the layout of the regular gluon MoE
   (``preprocess_gluon_mxfp4_gfx1250_moe_weights``: gate and up rows
   interleaved, then ``_swizzle_mxfp4``);
@@ -40,21 +41,23 @@ FP32 router weight as ``[experts, owned]`` rows (2 MB a layer).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
 
-# The kernels' dimensions as host integers.
-WORLD = int(dims.WORLD)
+# The kernels' dimensions as host integers (the per-rank ones are
+# ``dims.*_of(world)``).
 HIDDEN = int(dims.HIDDEN)
-OWNED = int(dims.OWNED)  # hidden columns a rank owns
-QKVG = int(dims.QKVG)  # q | k | v | gate rows of a rank
-Q = int(dims.Q)  # q (and attention output) width of a rank
-KV_HEADS = int(dims.KV_HEADS)  # KV heads of a rank
 HEAD_DIM = int(dims.HEAD_DIM)
 POOLED = int(dims.POOLED)
-POOL_OWNED = POOLED // WORLD  # pooled columns a rank computes
 EXPERTS = int(dims.EXPERTS)
+
+# How the runtime holds the pooler and post-expert projections: every rank the
+# whole matrix ("replicated", a one-node group), or only the rows this rank
+# projects, as column-parallel shards ("rank_shard", a group across nodes).
+PoolPostLayout = Literal["replicated", "rank_shard"]
+POOL_POST_LAYOUTS = ("replicated", "rank_shard")
 
 
 @dataclass(frozen=True)
@@ -65,8 +68,10 @@ class LayerWeights:
     ``beta*`` are views of the regular path's residual gate coefficients.
     """
 
+    world: int  # the TP group's size
     rank: int
     full: bool  # a full-attention (NoPE) layer
+    # Per-rank widths (dims.*_of(world)): QKVG, Q, OWNED, POOL_OWNED.
     qkvg: torch.Tensor  # BF16 [QKVG, HIDDEN]
     o: torch.Tensor  # BF16 [HIDDEN, Q]
     # The attention tail reduces all columns on every rank: all of these.
@@ -174,6 +179,7 @@ def pack_layer(
     router: torch.Tensor,
     router_bias: torch.Tensor,
     pool: torch.Tensor,
+    pool_post_layout: PoolPostLayout,
     experts: tuple[torch.Tensor, ...],
     pre_exp_gain: torch.Tensor,
     pen_gain: torch.Tensor,
@@ -186,35 +192,45 @@ def pack_layer(
     """Pack one rank's layer.
 
     Args:
-        world: The tensor-parallel group's size; the kernel serves 4.
-        rank: The rank in that group: it owns hidden columns ``2048 rank ..``
-            and pooled columns ``1024 rank ..``.
+        world: The tensor-parallel group's size, 4 or 8 (``dims.WORLDS``).
+        rank: The rank in that group: it owns hidden columns ``owned rank
+            ..`` and pooled columns ``pool_rows rank ..`` (``owned`` 2048 and
+            ``pool_rows`` 1024 at TP4, 1024 and 512 at TP8).
         full: Whether the layer is a full-attention (NoPE) layer.
-        qkvg: The rank's BF16 fused projection ``[4608, 8192]`` (q | k | v |
-            gate rows).
-        o: The rank's BF16 o_proj ``[8192, 2048]``.
+        qkvg: The rank's BF16 fused projection ``[qkvg_rows, 8192]`` (q | k |
+            v | gate rows; 4608 at TP4, 2304 at TP8).
+        o: The rank's BF16 o_proj ``[8192, q_width]`` (2048 at TP4, 1024 at
+            TP8).
         alpha1, beta1, alpha2, beta2: FP32 ``[8192]`` residual gate
             coefficients after attention and after the FFN.
         pre_gain, post_gain, in_gain: FP32 ``[8192]`` gains of the pre-FFN,
             post-FFN and next layer's input norms.
         router: FP32 ``[8192, 256]`` router weight (logits are ``x @
             router``); ``router_bias`` FP32 ``[256]``.
-        pool: BF16 pooler (pre-expert projection) ``[4096, 8192]``,
-            replicated.
+        pool: BF16 pooler (pre-expert projection): ``[4096, 8192]`` when
+            replicated, else the rank's rows ``[pool_rows, 8192]``.
+        pool_post_layout: Whether ``pool`` and ``post`` hold the whole
+            matrices ("replicated") or the rows this rank projects
+            ("rank_shard": pooled rows ``pool_rows rank ..`` and hidden rows
+            ``owned rank ..``). The kernel reads the same rows either way.
         experts: ``(w13, w13 scales, w2, w2 scales)`` of the rank's MXFP4
             expert shards as the regular gfx1250 gluon MoE prepared them.
         pre_exp_gain, pen_gain: FP32 ``[4096]`` gains of the pre-expert and
             post-expert norms.
-        post: BF16 post-expert projection ``[8192, 4096]``, replicated.
+        post: BF16 post-expert projection: ``[8192, 4096]`` when
+            replicated, else the rank's rows ``[owned, 4096]``.
 
     Raises:
         ValueError: The group is not the kernel's, or a tensor has an
             unexpected shape, dtype or layout.
     """
-    if world != WORLD:
-        raise ValueError(f"the kernel serves a TP{WORLD} group, not TP{world}")
-    if not 0 <= rank < WORLD:
-        raise ValueError(f"rank {rank} is not in a group of {WORLD}")
+    dims.check_world(world)
+    if not 0 <= rank < world:
+        raise ValueError(f"rank {rank} is not in a group of {world}")
+    OWNED = dims.owned_of(world)
+    POOL_OWNED = dims.pool_rows_of(world)
+    QKVG = dims.qkvg_of(world)
+    Q = dims.q_of(world)
     f32, bf16 = torch.float32, torch.bfloat16
     errors = []
     for name, t in (
@@ -231,8 +247,13 @@ def pack_layer(
     errors += _mismatch("o", o, (HIDDEN, Q), bf16)
     errors += _mismatch("router", router, (HIDDEN, EXPERTS), f32)
     errors += _mismatch("router_bias", router_bias, (EXPERTS,), f32)
-    errors += _mismatch("pool", pool, (POOLED, HIDDEN), bf16)
-    errors += _mismatch("post", post, (HIDDEN, POOLED), bf16)
+    if pool_post_layout not in POOL_POST_LAYOUTS:
+        raise ValueError(
+            f"pool_post_layout: expected one of {POOL_POST_LAYOUTS}, got {pool_post_layout!r}"
+        )
+    sharded = pool_post_layout == "rank_shard"
+    errors += _mismatch("pool", pool, (POOL_OWNED if sharded else POOLED, HIDDEN), bf16)
+    errors += _mismatch("post", post, (OWNED if sharded else HIDDEN, POOLED), bf16)
     errors += _mismatch("pre_exp_gain", pre_exp_gain, (POOLED,), f32)
     errors += _mismatch("pen_gain", pen_gain, (POOLED,), f32)
     for name, t in (("qkvg", qkvg), ("o", o), ("pool", pool), ("post", post)):
@@ -257,6 +278,7 @@ def pack_layer(
     own = slice(rank * OWNED, (rank + 1) * OWNED)
     pool_own = slice(rank * POOL_OWNED, (rank + 1) * POOL_OWNED)
     return LayerWeights(
+        world=world,
         rank=rank,
         full=full,
         qkvg=qkvg,
@@ -266,14 +288,14 @@ def pack_layer(
         pre_gain=pre_gain.contiguous(),
         router=router[own].t().contiguous(),
         router_bias=router_bias.contiguous(),
-        pool=pool[pool_own],
+        pool=pool if sharded else pool[pool_own],
         w13=w13,
         w13s=w13s,
         w2=w2,
         w2s=w2s,
         pre_exp_gain=pre_exp_gain.contiguous(),
         pen_gain=pen_gain.contiguous(),
-        post=post[own],
+        post=post if sharded else post[own],
         post_gain=post_gain.contiguous(),
         alpha2=alpha2[own],
         beta2=beta2,
@@ -281,4 +303,4 @@ def pack_layer(
     )
 
 
-__all__ = ["LayerWeights", "pack_layer"]
+__all__ = ["POOL_POST_LAYOUTS", "LayerWeights", "PoolPostLayout", "pack_layer"]

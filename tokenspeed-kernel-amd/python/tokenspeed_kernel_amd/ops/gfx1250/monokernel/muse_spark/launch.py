@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Host launch of one Muse Spark TP4 layer step on gfx1250
+"""Host launch of one Muse Spark layer step on gfx1250 (TP4 or TP8)
 (``layer.gluon_muse_spark_layer_gfx1250``) from packed weights
 (``weights.pack_layer``) and one step's operands."""
 
@@ -40,20 +40,23 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.weights import (
     HEAD_DIM,
     HIDDEN,
-    KV_HEADS,
-    WORLD,
     LayerWeights,
 )
 
 MAX_ROWS = layer.MAX_ROWS
-# int32 words of a token row of a projection hand-off buffer (proj_in /
-# proj_out): FP32 partial sums of 8 K parts of the 2560 q | k | v rows, then
-# (before a full-attention layer) gnext's sums of the gate tasks' first halves.
-PROJ_WORDS = int(qkvg.PROJ_WORDS)
+
+
+def proj_words(world: int) -> int:
+    """int32 words of a token row of a projection hand-off buffer (proj_in /
+    proj_out) of a rank of ``world``: FP32 partial sums of 8 K parts of the
+    rank's q | k | v rows (2560 at TP4), then (before a full-attention
+    layer) gnext's sums of the gate tasks' first halves."""
+    return qkvg.proj_words_of(world)
 
 
 @functools.lru_cache(maxsize=None)
 def layer_plan(
+    world: int,
     full: bool,
     rows: int,
     chain: int,
@@ -61,11 +64,13 @@ def layer_plan(
     proj_out: bool,
     next_full: bool,
 ) -> Plan:
-    """The plan of one launch: one per (kind of layer, rows, chain, whether
+    """The plan of one launch of a rank of ``world``: one per (kind of
+    layer, rows, chain, whether
     it reads the previous launch's projection, whether it ends with the next
     layer's, whether that next layer is a full-attention one), a
     compile-time argument of the kernel."""
     return layer.layer_plan(
+        world=world,
         full=full,
         rows=rows,
         chain=chain,
@@ -83,13 +88,13 @@ def hand_offs(rows: int) -> tuple[tuple[bool, bool], ...]:
     return tuple((i, o) for i in (False, True) for o in (False, True))
 
 
-def scratch_pairs(full: bool, max_rows: int) -> int:
+def scratch_pairs(world: int, full: bool, max_rows: int) -> int:
     """The int64 mailbox pairs that launches of 1 to ``max_rows`` rows of a
     layer of this kind need. The scratch depends on the rows, not on how they
     chain, and every plan lays the regions out alike (sized for the full
     layer's splits), so one scratch serves both kinds of layer."""
     return max(
-        layer_plan(full, rows, rows, i, o, o).scratch_pairs
+        layer_plan(world, full, rows, rows, i, o, o).scratch_pairs
         for rows in range(1, max_rows + 1)
         for i, o in hand_offs(rows)
     )
@@ -324,14 +329,15 @@ def launch_gluon_muse_spark_layer_gfx1250(
 ) -> None:
     """One step of one rank's layer for the rows of whole requests (a decode
     row each, or a speculative verify's ``chain`` consecutive tokens), on
-    every rank of the TP4 group at once (the launches exchange values).
+    every rank of the TP group at once (the launches exchange values).
 
     Args:
         weights: From ``weights.pack_layer``.
         scratch: int64 mailbox scratch of at least ``scratch_pairs`` of the
             layer's rows, on the Iris symmetric heap.
         step: int32 ``[1]`` counter that changes once per forward.
-        peer_bases: int64 ``[4]`` Iris heap bases of the group's ranks.
+        peer_bases: int64 ``[world]`` heap bases of the group's ranks
+            (``weights.world``).
         layer_index: Decoder layer index, below 64; consecutive launches
             alternate its parity.
         chain: Tokens a request: 1 for decode, ``k + 1`` for a verify.
@@ -340,10 +346,10 @@ def launch_gluon_muse_spark_layer_gfx1250(
             owned-columns form.
         warm_next: None, or with ``proj_out`` the next layer's weights.
         proj_in: None (the launch projects its own q | k | v), or int32
-            ``[rows+, PROJ_WORDS]``: the projection that the previous
+            ``[rows+, proj_words(world)]``: the projection that the previous
             launch stored with ``proj_out``. Past one row only.
         proj_out: None, or (past one row, with ``warm_next``) an int32
-            ``[rows+, PROJ_WORDS]`` buffer other than ``proj_in``: the
+            ``[rows+, proj_words(world)]`` buffer other than ``proj_in``: the
             launch ends with ``warm_next``'s q | k | v projection of the
             rows it outputs, for the next launch's ``proj_in``. That launch
             adds eight K parts where its own projection adds four: the
@@ -390,7 +396,10 @@ def launch_gluon_muse_spark_layer_gfx1250(
     _check("a_out", a_out, (rows, HIDDEN), bf16)
     _check("seq_len", seq_len, (rows,), (torch.int32,))
     _check("slot", slot, (rows,), (torch.int32, torch.int64))
-    _check("peer_bases", peer_bases, (WORLD,), (torch.int64,))
+    world = weights.world
+    kv_heads = dims.kv_heads_of(world)
+    proj = proj_words(world)
+    _check("peer_bases", peer_bases, (world,), (torch.int64,))
     if page_table.ndim != 2 or page_table.shape[0] != rows // chain:
         raise ValueError(
             f"page_table: expected [{rows // chain}, pages], got "
@@ -399,9 +408,9 @@ def launch_gluon_muse_spark_layer_gfx1250(
     if page_table.dtype != torch.int32 or page_table.stride(1) != 1:
         raise ValueError("page_table: expected int32 rows of unit stride")
     kv = (k_cache.shape[1:], v_cache.shape[1:])
-    if kv != ((KV_HEADS, HEAD_DIM),) * 2 or k_cache.dtype != v_cache.dtype:
+    if kv != ((kv_heads, HEAD_DIM),) * 2 or k_cache.dtype != v_cache.dtype:
         raise ValueError(
-            f"k_cache, v_cache: expected [slots, {KV_HEADS}, {HEAD_DIM}] of one "
+            f"k_cache, v_cache: expected [slots, {kv_heads}, {HEAD_DIM}] of one "
             f"dtype, got {k_cache.dtype} {tuple(k_cache.shape)} and "
             f"{v_cache.dtype} {tuple(v_cache.shape)}"
         )
@@ -436,14 +445,22 @@ def launch_gluon_muse_spark_layer_gfx1250(
             or t.dtype != torch.int32
             or t.dim() != 2
             or t.shape[0] < rows
-            or t.shape[1] != PROJ_WORDS
+            or t.shape[1] != proj
             or not t.is_contiguous()
         ):
             raise ValueError(
-                f"{name}: past one row, contiguous int32 [>={rows}, {PROJ_WORDS}]"
+                f"{name}: past one row, contiguous int32 [>={rows}, {proj}]"
             )
     if (proj_out is None) != (warm_next is None):
         raise ValueError("proj_out and warm_next (its weights) come together")
+    if warm_next is not None and (warm_next.world, warm_next.rank) != (
+        world,
+        weights.rank,
+    ):
+        raise ValueError(
+            f"warm_next: rank {warm_next.rank} of {warm_next.world}, but the "
+            f"launch is rank {weights.rank} of {world}"
+        )
     if (
         proj_in is not None
         and proj_out is not None
@@ -459,6 +476,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
     # with the shared one, the same as the other sliding launches; gnext's
     # own work costs ~1 us).
     plan = layer_plan(
+        world,
         weights.full,
         rows,
         chain,
@@ -535,7 +553,7 @@ __all__ = [
     "check_occupancy",
     "check_wmma_results_settled",
     "launch_gluon_muse_spark_layer_gfx1250",
-    "PROJ_WORDS",
+    "proj_words",
     "hand_offs",
     "layer_plan",
     "scratch_pairs",

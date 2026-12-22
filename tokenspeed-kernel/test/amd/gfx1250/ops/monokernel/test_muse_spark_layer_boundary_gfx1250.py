@@ -60,7 +60,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     layer,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
-    PROJ_WORDS,
+    proj_words,
 )
 
 WORLD, HIDDEN, PAGE = 4, 8192, 64
@@ -98,6 +98,7 @@ def _regular_tensors(me: int, full: bool, sh: dict, dev) -> dict:
         "router": sh["router"].t().contiguous().to(dev),
         "router_bias": sh["bias"].to(dev),
         "pool": torch.cat([r["w_pool"] for r in ranks]).to(dev),
+        "pool_post_layout": "replicated",
         "experts": tuple(
             _all_experts(t)
             for t in (*_swizzle_mxfp4(w13, s13), *_swizzle_mxfp4(w2, s2))
@@ -134,7 +135,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
         assert prepared.features == frozenset(
             {"whole_rows", "whole_residual", "projection_hand_off", "tree_mask"}
         )
-        assert prepared.proj_words == PROJ_WORDS
+        assert prepared.proj_words == proj_words(WORLD)
         scratch = ctx.zeros((prepared.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
 
@@ -208,6 +209,7 @@ def _worker(me: int, port: int, full: bool, rows: int, chain: int) -> None:
             **operands, h_out=h_direct, a_out=a_direct
         )
         plan = layer.layer_plan(
+            world=WORLD,
             full=full,
             rows=rows,
             chain=chain,
@@ -279,8 +281,8 @@ def _one_rank_tensors(**override) -> dict:
 
 
 def test_the_packer_refuses_a_group_or_experts_the_kernel_does_not_read():
-    with pytest.raises(ValueError, match="TP4 group, not TP8"):
-        prepare_muse_spark_layer(tensors=_one_rank_tensors(world=8), max_rows=8)
+    with pytest.raises(ValueError, match=r"TP group of \(4, 8\), not 2"):
+        prepare_muse_spark_layer(tensors=_one_rank_tensors(world=2), max_rows=8)
     with pytest.raises(ValueError, match="gfx1250 gluon MXFP4 layout"):
         prepare_muse_spark_layer(
             tensors=_one_rank_tensors(

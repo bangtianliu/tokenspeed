@@ -18,7 +18,7 @@ launch serves; a step of more rows keeps the regular path.
 ## The ops
 
 Every launch runs on all ranks of the tensor-parallel group at once (TP8 on
-gfx950, TP4 on gfx1250; `tensors["world"]` names the group's size and the
+gfx950, TP4 or TP8 on gfx1250; `tensors["world"]` names the group's size and the
 packer refuses another), and the ranks exchange values through the Iris
 symmetric heap (`peer_bases`). A prepare function returns `None` when the
 platform has no kernel for the layer. The draft ops are gfx950's only:

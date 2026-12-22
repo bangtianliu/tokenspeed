@@ -17,30 +17,31 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Output projection and attention tail of one Muse Spark TP4 rank.
+"""Output projection and attention tail of one Muse Spark rank.
 
-The gfx950 module (``ops/gfx950/monokernel/muse_spark/attn_tail.py``) at
-TP4. Every rank keeps whole FP32 residual rows and reduces all 8192
-columns of the output projection itself (an all-reduce by replication), so
-the post-attention norms and the MoE input need no exchange between ranks.
-Rank ``r`` owns hidden columns ``2048 r .. 2048 r + 2047`` of ``h'`` for
+The gfx950 module (``ops/gfx950/monokernel/muse_spark/attn_tail.py``) on
+gfx1250, for a group of ``world`` ranks (4 or 8). Every rank keeps whole
+FP32 residual rows and reduces all 8192 columns of the output projection
+itself (an all-reduce by replication), so the post-attention norms and the
+MoE input need no exchange between ranks. Rank ``r`` owns hidden columns
+``owned r .. owned (r + 1) - 1`` of ``h'`` (``owned`` = 8192 / world) for
 the MoE tail and the router (its slice of their weights).
 
 * oproj, 64 blocks of 128 output columns, each in ``ksplit`` K parts (1,
   2 or 4; the layer picks): the rank's ``o_proj`` partial (BF16 ``[8192,
-  2048]`` row-major, TDM-streamed) of the gated head-norm output ``z``,
-  rounded to BF16 like the regular path's partial. A whole block is 512
-  KiB, which one CTA streams at its own bandwidth (~8 us, most of it after
+  q_width]`` row-major, TDM-streamed; ``q_width`` 2048 at TP4, 1024 at
+  TP8) of the gated head-norm output ``z``, rounded to BF16 like the
+  regular path's partial. A whole TP4 block is 512 KiB, which one CTA streams at its own bandwidth (~8 us, most of it after
   ``z`` lands, as its ring holds a quarter); a K quarter of 128 KiB fits
   the ring before ``z`` lands. Every part puts its FP32 partial sums into
   this rank's ``op``; then part ``k`` adds the parts in part order for the
   ``k``-th share of the block's columns and puts that share of every row
-  into every rank's ``red`` slot of this rank (four times the puts of a
-  reduce-scatter, for two fabric round trips fewer).
+  into every rank's ``red`` slot of this rank (``world`` times the puts of
+  a reduce-scatter, for two fabric round trips fewer).
 * tail1, tail2, the same tasks (16 a row of 512 columns up to 8 rows, 8 of
   1024 past them, :func:`tail_tasks`: the router keeps its CTAs):
 
-  - tail1 sums the 4 ranks' partials in rank order and rounds to BF16
+  - tail1 sums the ``world`` ranks' partials in rank order and rounds to BF16
     (``b``), and puts four partial sums of its columns into the rank's
     ``ss1``: of ``b^2``, ``(beta b)^2``, ``(alpha h)(beta b)`` and
     ``(alpha h)^2``.
@@ -58,14 +59,12 @@ from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     GEMV_ROWS,
     HIDDEN,
-    OWNED,
     POST_EPS,
     PRE_EPS,
-    WORLD,
-    Q,
 )
 
 OPROJ_COLS = GEMV_ROWS  # 128 output columns a task
@@ -85,8 +84,8 @@ def tail_tasks(rows: int) -> int:
     return int(MAX_TAIL_TASKS) if rows <= 8 else int(MAX_TAIL_TASKS) // 2
 
 
-def regions() -> tuple[tuple[str, int], ...]:
-    world, owned = int(WORLD), int(OWNED)
+def regions(world: int) -> tuple[tuple[str, int], ...]:
+    owned = dims.owned_of(world)
     return (
         # FP32 o_proj partials of the K parts [part][column]
         ("op", int(MAX_KSPLIT) * int(HIDDEN)),
@@ -125,9 +124,11 @@ def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
     over 64).
 
     Args:
-        w: The rank's ``o_proj``, BF16 ``[8192, 2048]``, row-major.
+        w: The rank's ``o_proj``, BF16 ``[8192, q_width(world)]``,
+            row-major.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
+    Q: gl.constexpr = dims.q_width(schedule.world(mb.plan))
     OPROJ_KSPLIT: gl.constexpr = schedule.stage_tasks(mb.plan, STAGE) // OPROJ_BLOCKS
     OPROJ_K: gl.constexpr = Q // OPROJ_KSPLIT
     mb.stamp(STAGE, trace.START)
@@ -201,7 +202,7 @@ def _reduce_part(mb, n0, KSPLIT: gl.constexpr, RANK: gl.constexpr):
     wl: gl.constexpr = word.type.layout
     r2 = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, wl))[:, None]
     p2 = gl.arange(0, PAIRS, gl.SliceLayout(0, wl))[None, :]
-    for q in gl.static_range(WORLD):
+    for q in gl.static_range(schedule.world(mb.plan)):
         mb.put_peer(
             "red",
             q,
@@ -232,7 +233,7 @@ def _put_red(mb, out, blk, RANK: gl.constexpr):
     at = RANK * (HIDDEN // 2) + task * (OPROJ_COLS // 2) + p
     # One put serves every row; the padding rows past R are masked ((p >= 0)
     # is always true: it broadcasts the row mask to the words' shape).
-    for q in gl.static_range(WORLD):
+    for q in gl.static_range(schedule.world(mb.plan)):
         mb.put_peer(
             "red",
             q,
@@ -296,8 +297,12 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
             columns.
     """
     mb.stamp("tail1", trace.START)
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
     TT: gl.constexpr = row_tail_tasks(mb.plan)
     TC: gl.constexpr = HIDDEN // TT
+    # A tail task's columns lie in one rank's owned slice (hp below).
+    gl.static_assert(OWNED % TC == 0)
     row, task, _ = schedule.row_task(mb.plan, task, TT)
     mb = mb.row(row)
     h = h + row * HIDDEN

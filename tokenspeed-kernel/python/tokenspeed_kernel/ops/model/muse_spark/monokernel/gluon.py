@@ -124,6 +124,14 @@ if _muse_spark_layer is not None:
                 f"the gfx950 kernel serves a TP{int(_muse_spark_weights.WORLD)} "
                 f"group, not TP{world}"
             )
+        # The gfx950 kernel serves one node's group, whose runtime replicates
+        # the pooler and post-expert projections.
+        pool_post_layout = tensors.pop("pool_post_layout")
+        if pool_post_layout != "replicated":
+            raise ValueError(
+                f"pool_post_layout: the gfx950 kernel reads replicated pool and "
+                f"post, not {pool_post_layout!r}"
+            )
         experts_kernel = tensors.pop("experts_kernel")
         if _moe_preprocessor(experts_kernel) is not gluon_mxfp4_gfx950_moe_weights:
             raise ValueError(
@@ -499,12 +507,14 @@ if _muse_spark_launch_gfx1250 is not None:
             )
         weights = _muse_spark_weights_gfx1250.pack_layer(**tensors)
         # One scratch serves launches of every row count up to max_rows.
-        scratch_pairs = _muse_spark_launch_gfx1250.scratch_pairs(weights.full, max_rows)
+        scratch_pairs = _muse_spark_launch_gfx1250.scratch_pairs(
+            weights.world, weights.full, max_rows
+        )
         return (
             weights,
             scratch_pairs,
             None,
-            _muse_spark_launch_gfx1250.PROJ_WORDS,
+            _muse_spark_launch_gfx1250.proj_words(weights.world),
         )
 
     @register_kernel(
@@ -604,10 +614,11 @@ if _muse_spark_launch_gfx1250 is not None:
             def plans(index: int) -> list:
                 if index not in layers:
                     return []
-                full = layers[index].weights.full
+                weights = layers[index].weights
                 return [
                     _muse_spark_launch_gfx1250.layer_plan(
-                        full,
+                        weights.world,
+                        weights.full,
                         rows,
                         chain,
                         rows > 1 and index - 1 in layers,

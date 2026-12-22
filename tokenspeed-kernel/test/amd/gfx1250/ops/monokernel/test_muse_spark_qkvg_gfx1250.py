@@ -44,7 +44,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
     qkvg,
 )
 
-HIDDEN, QKVG, GATE_ROW = int(dims.HIDDEN), int(dims.QKVG), int(dims.GATE_ROW)
+WORLD = 4
+HIDDEN = int(dims.HIDDEN)
+QKVG, GATE_ROW = dims.qkvg_of(WORLD), dims.gate_row_of(WORLD)
 KSPLIT = int(qkvg.KSPLIT)
 
 
@@ -62,8 +64,9 @@ def qkvg_kernel(scratch, step, w, a, a_stride, PLAN: gl.constexpr):
 def _plan(rows: int) -> Plan:
     return Plan(
         grid=256,
-        stages=qkvg.stages({"qkvg": 0, "gate": 80}, True, False),
-        regions=qkvg.REGIONS,
+        world=WORLD,
+        stages=qkvg.stages({"qkvg": 0, "gate": 80}, True, False, WORLD),
+        regions=qkvg.regions(WORLD),
         rows=rows,
         chain=1,
     )
@@ -134,7 +137,7 @@ def gate_split_kernel(scratch, step, w, a, a_stride, proj, PLAN: gl.constexpr):
     if schedule.has_stage(PLAN, "gnext"):
         task, active = schedule.stage_task(PLAN, "gnext")
         if active:
-            desc, ring = qkvg.qnext_ring(w)
+            desc, ring = qkvg.qnext_ring(w, schedule.world(PLAN))
             qkvg.gnext_prefetch(mb, task, desc, ring, "gnext")
             qkvg.gnext_finish(mb, task, desc, ring, proj, "gnext")
     else:
@@ -154,8 +157,9 @@ def test_gate_split_across_launches_matches_the_whole_gate_bit_for_bit(rows):
     whole_plan, whole = _run(w, a_full, rows, step)
     gnext_plan = Plan(
         grid=256,
-        stages=qkvg.next_stages({"qnext": 96, "gnext": 0}, True)[1:],
-        regions=qkvg.REGIONS + (("anx", HIDDEN // 2),),
+        world=WORLD,
+        stages=qkvg.next_stages({"qnext": 96, "gnext": 0}, True, WORLD)[1:],
+        regions=qkvg.regions(WORLD) + (("anx", HIDDEN // 2),),
         rows=rows,
         chain=1,
         external=("anx",),
@@ -164,7 +168,7 @@ def test_gate_split_across_launches_matches_the_whole_gate_bit_for_bit(rows):
     for r in range(rows):
         fill(scratch, gnext_plan, "anx", a[r].view(torch.int32).cuda(), tag, row=r)
     proj = torch.full(
-        (rows, int(qkvg.PROJ_WORDS)), -1, dtype=torch.int32, device="cuda"
+        (rows, qkvg.proj_words_of(WORLD)), -1, dtype=torch.int32, device="cuda"
     )
     w_dev = w.cuda()
     step_t = torch.full((1,), step, dtype=torch.int32, device="cuda")
@@ -181,8 +185,9 @@ def test_gate_split_across_launches_matches_the_whole_gate_bit_for_bit(rows):
     )
     cont_plan = Plan(
         grid=256,
-        stages=qkvg.stages({"qkvg": 0, "gate": 192}, False, True),
-        regions=qkvg.REGIONS,
+        world=WORLD,
+        stages=qkvg.stages({"qkvg": 0, "gate": 192}, False, True, WORLD),
+        regions=qkvg.regions(WORLD),
         rows=rows,
         chain=1,
     )
@@ -213,7 +218,10 @@ def test_gate_split_runs_only_into_a_full_attention_layer():
     from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import layer
 
     def names(rows=8, **kw):
-        return [s.name for s in layer.layer_plan(rows=rows, chain=8, **kw).stages]
+        return [
+            s.name
+            for s in layer.layer_plan(world=WORLD, rows=rows, chain=8, **kw).stages
+        ]
 
     out = names(full=False, proj_in=False, proj_out=True, next_full=True)
     assert out[-2:] == ["qnext", "gnext"]
@@ -251,6 +259,7 @@ def test_head_tasks_share_no_cta_with_an_earlier_stage(rows):
             if rows == 1 and (proj_in or proj_out):
                 continue
             plan = layer.layer_plan(
+                world=WORLD,
                 full=full,
                 rows=rows,
                 chain=rows,

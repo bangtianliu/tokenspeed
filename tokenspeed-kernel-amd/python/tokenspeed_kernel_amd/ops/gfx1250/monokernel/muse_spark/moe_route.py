@@ -17,11 +17,12 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Expert routing of one Muse Spark TP4 rank.
+"""Expert routing of one Muse Spark rank.
 
-The gfx950 module (``ops/gfx950/monokernel/muse_spark/moe_route.py``) at
-TP4. Rank ``r`` holds ``h'`` only for its 2048 owned columns, so it takes
-those columns of the FP32 router weight (2 MiB) and every rank adds the 4
+The gfx950 module (``ops/gfx950/monokernel/muse_spark/moe_route.py``) on
+gfx1250, for a group of ``world`` ranks. Rank ``r`` holds ``h'`` only for
+its ``owned`` columns (2048 at TP4, 1024 at TP8), so it takes those columns
+of the FP32 router weight (2 MiB at TP4) and every rank adds the ``world``
 partial logits. ``h' = beta b inv + alpha h`` is linear in the
 post-attention norm's ``inv``: the router multiplies ``beta b g`` and
 ``alpha h g``, and top-8 applies ``inv`` and the pre-FFN scale ``s``, so
@@ -50,6 +51,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
     norm_scales,
     row_tail_tasks,
@@ -58,8 +60,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     EXPERTS,
     HIDDEN,
-    OWNED,
-    WORLD,
 )
 
 TOP_K = gl.constexpr(8)
@@ -82,17 +82,17 @@ LOWEST_CHOICE = gl.constexpr(-3.4028234663852886e38)  # -FLT_MAX
 PEERS = ("lg2",)
 
 
-def sentinels() -> tuple[tuple[str, int], ...]:
+def sentinels(world: int) -> tuple[tuple[str, int], ...]:
     # FP32 partial logits [source rank][expert] of beta b: on topk's critical
     # path, so they go as sentinel words (no tag to compare, half the bytes
     # of tagged pairs, no flag round trip).
-    return (("lg", int(WORLD) * int(EXPERTS)),)
+    return (("lg", dims.check_world(world) * int(EXPERTS)),)
 
 
-def regions() -> tuple[tuple[str, int], ...]:
+def regions(world: int) -> tuple[tuple[str, int], ...]:
     return (
         # FP32 partial logits [source rank][expert] of alpha h
-        ("lg2", int(WORLD) * int(EXPERTS)),
+        ("lg2", dims.check_world(world) * int(EXPERTS)),
         ("route", 2 * int(TOP_K)),  # int32 ids, then FP32 weights
     )
 
@@ -115,10 +115,12 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
 @gluon.jit
 def _owned_b(mb, row, src, j, RANK: gl.constexpr):
     """``b`` of the rank's owned columns ``2 j`` and ``2 j + 1`` (FP32 of the
-    BF16 rounding) of rows ``row``: the 4 ranks' o_proj partials in ``red``
+    BF16 rounding) of rows ``row``: the ranks' o_proj partials in ``red``
     (``src`` along the axis before ``j``) summed in rank order, as
     ``attn_tail.tail_stages`` sums them. Returns ``(lo, hi)`` without the
     ``src`` axis."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
     (got,) = mb.poll_many(
         ("red",), (mb.row_offset(row) + src * (HIDDEN // 2) + RANK * (OWNED // 2) + j,)
     )
@@ -143,12 +145,14 @@ def router_stage(
     rows ``n (task // 32) ..`` of several (``n``: :func:`router_rows`).
 
     Args:
-        w: This rank's router columns, FP32 ``[256, 2048]``.
+        w: This rank's router columns, FP32 ``[256, owned(world)]``.
         pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, all 8192 columns.
         h, alpha, beta: The FP32 residual rows ``[rows, 8192]`` and
             residual-gate coefficients (as tail_stages takes them); the
             router reads the rank's owned columns.
     """
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
     mb.stamp(STAGE, trace.START)
     # The owned columns: the router weight holds those.
     pre_gain = pre_gain + RANK * OWNED
@@ -168,6 +172,8 @@ def _router_row(
     mb, task, w, pre_gain, h, alpha, beta, RANK: gl.constexpr, STAGE: gl.constexpr
 ):
     """:func:`router_stage` of one row. The waves split the columns."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
     nw: gl.constexpr = gl.num_warps()
     wl: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [1, nw], [1, 0])
     e = task * ROUTER_ROWS + gl.arange(0, ROUTER_ROWS, gl.SliceLayout(1, wl))
@@ -201,6 +207,8 @@ def _router_rows(
     a time (:func:`_router_pair`), the weights loaded once. The
     waves split the experts (one each) and the lanes the columns, so a
     row's sum stays within a wave."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = ROW_PAIR
     nw: gl.constexpr = gl.num_warps()
@@ -263,6 +271,8 @@ def _router_pair(
     once (``b_smem``, or None: a buffer of its own). The gain products
     are loaded a pass (held across both passes they spill at 16 rows).
     ``STAMP``: stamp READY once the b words landed."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    OWNED: gl.constexpr = dims.owned(WORLD)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = ROW_PAIR
     nw: gl.constexpr = gl.num_warps()
@@ -363,6 +373,7 @@ def top8(choice, score, ew, slot):
 @gluon.jit
 def topk_stage(mb, task, bias, STAGE: gl.constexpr):
     """The top-8 of row ``task``'s summed logits (``bias``: FP32 ``[256]``)."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
     mb.stamp(STAGE, trace.START)
     mb = mb.row(task)
     nw: gl.constexpr = gl.num_warps()

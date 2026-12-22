@@ -24,7 +24,7 @@ With ``--decode-monokernel``, the model builds every decoder layer from
 ``MuseSparkMonokernelDecoderLayer`` (:class:`MuseSparkMonokernelLayer`
 before the regular layer class). A decode step that the kernels serve runs
 layers 1 to 60 as one persistent launch each per tensor-parallel rank (TP8
-on gfx950, TP4 on gfx1250), from
+on gfx950, TP4 or TP8 on gfx1250), from
 ``tokenspeed_kernel.ops.model.muse_spark.monokernel``:
 
 * after loading, :func:`enable_decode_monokernels` packs each layer's launch;
@@ -154,6 +154,9 @@ KERNEL_CONSTANTS = {
 
 # Why a layer has no monokernel. The startup report groups layers by these.
 BOUNDARY_LAYER = "the first and last layers hand over to the embedding and LM head"
+POOL_POST_DIFFER = (
+    "the pooler is replicated and the post-expert projection is not, or the reverse"
+)
 NOT_ONE_GROUP = "attention and MoE are not one tensor-parallel group with MoE TP / EP1"
 OTHER_SHAPES = "model dimensions other than the kernel's"
 OTHER_CONSTANTS = "model constants other than the kernel's"
@@ -212,7 +215,7 @@ def model_reasons(config, mapping) -> list[str]:
     ``MuseSparkConfig``) and ``mapping`` can have a monokernel."""
     reasons = []
     # The group's size is the kernel's to check: the kernel boundary refuses
-    # one its kernel does not serve (TP8 on gfx950, TP4 on gfx1250).
+    # one its kernel does not serve (TP8 on gfx950, TP4 or TP8 on gfx1250).
     if not (
         mapping.attn.tp_size > 1
         and (mapping.moe.tp_size, mapping.moe.ep_size) == (mapping.attn.tp_size, 1)
@@ -256,17 +259,25 @@ def kv_reasons(attention: torch.nn.Module) -> list[str]:
     return [SCALED_KV] if fp8 and attention.fp8_kv_scales is not None else []
 
 
-def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list[str]:
-    """Pack decoder layer ``index`` of ``model`` for the monokernel, or say
-    why not (a list of reasons)."""
-    layers = model.layers
+def launches_layer(layer_id: int, layer_count: int) -> bool:
+    """Whether the decode monokernel runs layer ``layer_id`` of a backbone of
+    ``layer_count`` layers: every layer but the first and the last
+    (:data:`BOUNDARY_LAYER`). ``_MuseGatheredLinear`` lays out its weight by
+    this before the model loads, so it must agree with :func:`prepare_layer`."""
     # TODO(bangtianliu): layers 0 and 61 (the first and last; they hand over
     # to the embedding and the LM head, and are this checkpoint's layers with
     # BF16 routed experts) keep the regular path for now. Fusing them changes
     # their summation order, a numerics change that needs accuracy evidence
     # first, and a fused build gave no clear served gain. Revisit with
     # accuracy evidence.
-    if index == 0 or index == len(layers) - 1:
+    return 0 < layer_id < layer_count - 1
+
+
+def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list[str]:
+    """Pack decoder layer ``index`` of ``model`` for the monokernel, or say
+    why not (a list of reasons)."""
+    layers = model.layers
+    if not launches_layer(index, len(layers)):
         return [BOUNDARY_LAYER]
     layer = layers[index]
     attn, mlp = layer.self_attn, layer.mlp
@@ -295,13 +306,30 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
         return [NOT_SUPPORTED_EXPERTS]
     experts = _experts(mlp.experts)
     _, o, pool, post = dense
+    # A launched layer's pool and post are replicated within one node and
+    # column-parallel shards across nodes (``_MuseGatheredLinear``); the packer
+    # takes either.
+    replicated = {mlp.pre_expert_proj.replicated, mlp.post_expert_proj.replicated}
+    if len(replicated) != 1:
+        return [POOL_POST_DIFFER]
+    pool_post_layout = "replicated" if replicated.pop() else "rank_shard"
     # The fused projection may hold every rank's rows (rank major, for large
     # batches); the kernel reads this rank's q | k | v | gate rows.
     qkvg = attn.qkv_proj._local_weight()
     max_rows = launch_rows(model.config.decode_monokernel_max_rows)
     try:
         fused = _pack(
-            model, index, window, qkvg, o, pool, post, gains, experts, max_rows
+            model,
+            index,
+            window,
+            qkvg,
+            o,
+            pool,
+            post,
+            pool_post_layout,
+            gains,
+            experts,
+            max_rows,
         )
     except ValueError as error:
         # The packer names every tensor (or expert layout) the kernel does
@@ -310,7 +338,19 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     return [NO_KERNEL] if fused is None else fused
 
 
-def _pack(model, index, window, qkvg, o, pool, post, gains, experts, max_rows):
+def _pack(
+    model,
+    index,
+    window,
+    qkvg,
+    o,
+    pool,
+    post,
+    pool_post_layout,
+    gains,
+    experts,
+    max_rows,
+):
     """:func:`prepare_muse_spark_layer` of layer ``index``'s tensors, for
     launches of up to ``max_rows`` rows."""
     layer = model.layers[index]
@@ -331,6 +371,7 @@ def _pack(model, index, window, qkvg, o, pool, post, gains, experts, max_rows):
             "router": mlp.gate.weight.data,
             "router_bias": mlp.gate.e_score_correction_bias.data,
             "pool": pool,
+            "pool_post_layout": pool_post_layout,
             "experts": experts,
             "experts_kernel": mlp.experts.plan["apply_kernel_name"],
             "pre_exp_gain": pre_exp_gain,
@@ -968,6 +1009,7 @@ __all__ = [
     "MuseSparkMonokernelState",
     "enable_decode_monokernels",
     "hands_whole_rows",
+    "launches_layer",
     "model_reasons",
     "prepare_layer",
     "prepare_monokernel_state",

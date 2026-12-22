@@ -1,0 +1,119 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""The gfx1250 Muse Spark packer reads the pooler and post-expert projections
+either replicated (a one-node group) or as the rank's column-parallel rows (a
+group across nodes): both pack the same layer. CPU only."""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+import torch
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims, weights
+
+HIDDEN, POOLED, EXPERTS = weights.HIDDEN, weights.POOLED, weights.EXPERTS
+
+
+def _bf16(gen: torch.Generator, *shape: int) -> torch.Tensor:
+    return torch.randn(*shape, generator=gen).to(torch.bfloat16)
+
+
+def _shared(world: int) -> dict:
+    """One world's tensors, the same on every rank except the rank's own
+    qkvg and o rows."""
+    gen = torch.Generator().manual_seed(world)
+    f32 = lambda *shape: torch.randn(*shape, generator=gen)  # noqa: E731
+    experts = tuple(torch.zeros(EXPERTS, 1, dtype=torch.uint8) for _ in range(4))
+    return {
+        "world": world,
+        "full": False,
+        "qkvg": _bf16(gen, dims.qkvg_of(world), HIDDEN),
+        "o": _bf16(gen, HIDDEN, dims.q_of(world)),
+        "alpha1": f32(HIDDEN),
+        "beta1": f32(HIDDEN),
+        "pre_gain": f32(HIDDEN),
+        "router": f32(HIDDEN, EXPERTS),
+        "router_bias": f32(EXPERTS),
+        "pool": _bf16(gen, POOLED, HIDDEN),
+        "experts": experts,
+        "pre_exp_gain": f32(POOLED),
+        "pen_gain": f32(POOLED),
+        "post": _bf16(gen, HIDDEN, POOLED),
+        "post_gain": f32(HIDDEN),
+        "alpha2": f32(HIDDEN),
+        "beta2": f32(HIDDEN),
+        "in_gain": f32(HIDDEN),
+    }
+
+
+def _rank_shard(shared: dict, rank: int) -> dict:
+    """The rank's column-parallel rows, as their own contiguous storage (as
+    the runtime loads them across nodes)."""
+    world = shared["world"]
+    pool_rows, owned = dims.pool_rows_of(world), dims.owned_of(world)
+    return {
+        **shared,
+        "pool": shared["pool"][rank * pool_rows : (rank + 1) * pool_rows].clone(),
+        "post": shared["post"][rank * owned : (rank + 1) * owned].clone(),
+    }
+
+
+def _same_bytes(a: object, b: object) -> bool:
+    if isinstance(a, tuple):
+        return len(a) == len(b) and all(map(_same_bytes, a, b))
+    if not isinstance(a, torch.Tensor):
+        return a == b
+    return (
+        a.dtype == b.dtype
+        and a.shape == b.shape
+        and torch.equal(
+            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+        )
+    )
+
+
+@pytest.mark.parametrize("world", dims.WORLDS)
+def test_a_rank_shard_packs_the_bytes_the_replicated_layer_packs(world):
+    shared = _shared(world)
+    for rank in range(world):
+        replicated = weights.pack_layer(
+            **shared, rank=rank, pool_post_layout="replicated"
+        )
+        sharded = weights.pack_layer(
+            **_rank_shard(shared, rank), rank=rank, pool_post_layout="rank_shard"
+        )
+        for field in dataclasses.fields(weights.LayerWeights):
+            mine = getattr(replicated, field.name)
+            theirs = getattr(sharded, field.name)
+            assert _same_bytes(mine, theirs), f"rank {rank} of {world}: {field.name}"
+        assert sharded.pool.is_contiguous() and sharded.post.is_contiguous()
+
+
+def test_the_packer_refuses_a_layout_that_does_not_match_the_shapes():
+    shared = _shared(8)
+    with pytest.raises(ValueError, match=r"pool: expected .*\(512, 8192\)"):
+        weights.pack_layer(**shared, rank=0, pool_post_layout="rank_shard")
+    with pytest.raises(ValueError, match=r"post: expected .*\(8192, 4096\)"):
+        weights.pack_layer(
+            **_rank_shard(shared, 0), rank=0, pool_post_layout="replicated"
+        )
+    with pytest.raises(ValueError, match="pool_post_layout: expected one of"):
+        weights.pack_layer(**shared, rank=0, pool_post_layout="sharded")

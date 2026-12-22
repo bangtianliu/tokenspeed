@@ -84,7 +84,7 @@ def experts_kernel(
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
 ):
-    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "slt")
     if active:
@@ -162,9 +162,10 @@ def _worker(me: int, port: int, rows: int, distinct: int | None) -> None:
         plan = Plan(
             grid=256,
             stages=moe_experts.stages(
-                {"slt": 255, "xq": 224, "ex1": 0, "ex2": 0}, rows
+                {"slt": 255, "xq": 224, "ex1": 0, "ex2": 0}, rows, WORLD
             ),
-            regions=(("route", 2 * TOP_K), ("cg", POOLED // 2)) + moe_experts.regions(),
+            regions=(("route", 2 * TOP_K), ("cg", POOLED // 2))
+            + moe_experts.regions(WORLD),
             rows=rows,
             chain=rows,
             external=("route", "cg"),

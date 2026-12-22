@@ -473,6 +473,7 @@ def test_the_kernel_boundary_refuses_experts_of_another_layout():
         0, dev, inputs.layer_shared(42, 3000, 1), 3000, False, FULL_MODEL
     )
     tensors["experts_kernel"] = "triton_mxfp4_precomputed_moe_apply"
+    tensors["pool_post_layout"] = "replicated"
     with pytest.raises(ValueError, match="triton_mxfp4_precomputed_moe_apply"):
         prepare_muse_spark_layer(tensors=tensors, max_rows=layer.MAX_ROWS)
 
@@ -500,6 +501,7 @@ def test_the_kernel_boundary_packs_a_layer_for_its_launches(full, solution):
         0, dev, inputs.layer_shared(42, 3000, 1), 3000, full, FULL_MODEL
     )
     tensors["experts_kernel"] = "gluon_mxfp4_precomputed_moe_apply"
+    tensors["pool_post_layout"] = "replicated"
     fused = prepare_muse_spark_layer(
         tensors=tensors, max_rows=layer.MAX_ROWS, solution=solution
     )

@@ -17,10 +17,10 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""MXFP4 experts of one Muse Spark TP4 rank (8 picks a row).
+"""MXFP4 experts of one Muse Spark rank (8 picks a row).
 
 Every rank holds all 256 experts, each sharded over its intermediate
-dimension: the rank's 1024 of 4096. The stages read the regular path's
+dimension: the rank's ``inter(world)`` of 4096 (1024 at TP4, 512 at TP8). The stages read the regular path's
 gfx1250 expert weights in place (``preprocess_gluon_mxfp4_gfx1250_moe_
 weights``: E2M1 bytes N-major, preshuffled E8M0 scales) through
 :mod:`..mxgemv`.
@@ -42,8 +42,9 @@ that picked its expert, under that row's pick.
   quantizes the half to MXFP4 (the regular path's rule,
   ``mxfp4_codes_gfx1250``), then publishes the E2M1 bytes and E8M0 scales
   as plain words under one flag (``xqf``).
-* ex1, 256 tasks: lane ``l``, 128 of the 2048 interleaved gate / up
-  columns, a K half (2048 values: 132 KiB of weights a slot). Half-0
+* ex1, 256 tasks: lane ``l`` of ``ex1_lanes`` (16 at TP4, 32 at TP8), 128
+  of the rank's ``2 inter`` interleaved gate / up columns (2048 at TP4,
+  1024 at TP8), a K half (2048 values: 132 KiB of weights a slot). Half-0
   tasks put their FP32 sums (``p1``); half-1 tasks poll them, add their
   own (half 0 first), apply SwiGLU (``silu(gate) up``), round to BF16 and
   quantize the 64 intermediate values (two MXFP4 blocks), and put them in
@@ -53,17 +54,17 @@ that picked its expert, under that row's pick.
 * ex2, 256 tasks: lane ``l`` of 16 (slots ``l, l + 16, ...``; lanes in
   reverse CTA order, so the CTAs of ex1's busiest lanes run ex2's least
   busy ones), 256 of the
-  4096 output columns over the rank's 1024 intermediate values (132 KiB a
-  slot): twice ex1's lanes, so a lane runs half as many slots in series,
+  4096 output columns over the rank's ``inter`` intermediate values (132
+  KiB a slot at TP4, 66 KiB at TP8): at TP4 twice ex1's lanes, so a lane runs half as many slots in series,
   each with its poll, barrier and puts. A task polls the slot's
   rows' intermediates into LDS, runs the slot, rounds to BF16 and puts the
   rows' partials to every rank (``rr``: [source rank][pick][column] a
   row). A slot streams as two steps, a half of the columns each (128
   whole w2 rows, one contiguous 64 KiB), each over all of K.
-  Each rank then sums the 4 ranks' partials of all 4096 columns
-  itself, so the post-expert norm and the combined row need no exchange
-  between ranks (:mod:`.moe_tail`): two fabric round trips traded for
-  four times ex2's puts.
+  Each rank then sums the ``world`` ranks' partials of all 4096 columns
+  itself, in rank order, so the post-expert norm and the combined row need
+  no exchange between ranks (:mod:`.moe_tail`): two fabric round trips
+  traded for ``world`` times ex2's puts.
 
 Slot ``l < 8`` is always row 0's pick ``l``, so an ex1 task issues its
 first slot's weights from the route, before the slot table exists. ex2
@@ -84,19 +85,16 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.quantize import (
     mxfp4_codes_gfx1250,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, mailbox, mxgemv, trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     EXPERTS,
-    INTER,
     POOLED,
     PRE_EPS,
-    WORLD,
 )
 
 TOP_K = gl.constexpr(8)
 LANES = gl.constexpr(8)  # slot lanes: the tasks of a column block
 BLOCK_N = gl.constexpr(128)
-W13_N = gl.constexpr(2 * INTER)  # interleaved gate / up columns
-NB1 = gl.constexpr(W13_N // BLOCK_N)  # 16
 KSPLIT = gl.constexpr(2)  # xq's K halves (one task streams both)
 K_HALF = gl.constexpr(POOLED // KSPLIT)
 # ex1's K step: 64 KiB of weights a step, so a slot takes half as many
@@ -117,29 +115,85 @@ NB2 = gl.constexpr(POOLED // EX2_N)  # 16
 # 4 KiB preshuffled scale row; ex1's step shape. A slot is its two halves.
 EX2_BN = gl.constexpr(EX2_N // 2)
 EX2_STEPS = gl.constexpr(EX2_N // EX2_BN)  # 2
-# ex1 runs twice the route's lanes on whole K: the 256 tasks, half the
-# slots in series a lane, and no K halves to combine across tasks.
-EX1_LANES = gl.constexpr(2 * LANES)
-EX1_TASKS = gl.constexpr(EX1_LANES * NB1)
 EX2_TASKS = gl.constexpr(EX2_LANES * NB2)
+# ex1 runs as many tasks as ex2 (they share CTAs: see stages), on whole K,
+# so no K halves to combine across tasks: 16 lanes of 16 column blocks at
+# TP4 (twice the route's lanes, half the slots in series a lane), 32 lanes
+# of 8 at TP8, where a rank's intermediate halves (ex1_lanes).
+EX1_TASKS = EX2_TASKS
 MAX_ROWS = gl.constexpr(16)
 # The slot table: a word a slot, then [slot][row] row picks.
 SLT_PICKS = gl.constexpr(128)
 SLT_WORDS = gl.constexpr(128 + 128 * 16)
-# A lane's whole slots at most (picks entries 0 ..), then its remainder
-# unit (entry REM_AT).
-REM_AT = gl.constexpr(int(SLT_PICKS) // int(EX1_LANES))  # 8
 # A row's half of xq: 256 words of E2M1 bytes, then 16 of E8M0 scales.
 XQ_HALF_WORDS = gl.constexpr(K_HALF // 8 + K_HALF // 128)
-# A pick's intermediate in h1: 128 pairs of E2M1 words, then a pair a
-# column block holding its two scale bytes.
-H1_PAIRS = gl.constexpr(INTER // 8 + NB1)
+
+
+@gluon.constexpr_function
+def w13_n_of(world: int) -> int:
+    """A rank's interleaved gate / up columns of an expert."""
+    return 2 * dims.inter_of(world)
+
+
+@gluon.constexpr_function
+def nb1_of(world: int) -> int:
+    """ex1's column blocks: 16 at TP4, 8 at TP8."""
+    return w13_n_of(world) // int(BLOCK_N)
+
+
+@gluon.constexpr_function
+def ex1_lanes_of(world: int) -> int:
+    """ex1's slot lanes: 16 at TP4, 32 at TP8."""
+    return int(EX1_TASKS) // nb1_of(world)
+
+
+@gluon.constexpr_function
+def rem_at_of(world: int) -> int:
+    """A lane's whole slots at most (picks entries 0 ..), then its remainder
+    unit (entry ``rem_at``): 8 at TP4, 4 at TP8."""
+    return int(SLT_PICKS) // ex1_lanes_of(world)
+
+
+@gluon.constexpr_function
+def h1_pairs_of(world: int) -> int:
+    """A pick's intermediate in h1: ``inter / 8`` pairs of E2M1 words, then a
+    pair a column block holding its two scale bytes."""
+    return dims.inter_of(world) // 8 + nb1_of(world)
+
+
+@gluon.constexpr_function
+def w13_n(world):
+    return w13_n_of(world)
+
+
+@gluon.constexpr_function
+def nb1(world):
+    return nb1_of(world)
+
+
+@gluon.constexpr_function
+def ex1_lanes(world):
+    return ex1_lanes_of(world)
+
+
+@gluon.constexpr_function
+def rem_at(world):
+    return rem_at_of(world)
+
+
+@gluon.constexpr_function
+def h1_pairs(world):
+    return h1_pairs_of(world)
+
 
 PEERS = ("rr",)
 
 
-def regions() -> tuple[tuple[str, int], ...]:
+def regions(world: int) -> tuple[tuple[str, int], ...]:
     k = int(TOP_K)
+    NB1 = nb1_of(world)
+    H1_PAIRS = h1_pairs_of(world)
+    WORLD = dims.check_world(world)
     return (
         ("slt", int(SLT_WORDS) // 2),  # words, row 0 only
         ("sltf", 1),
@@ -152,15 +206,17 @@ def regions() -> tuple[tuple[str, int], ...]:
     )
 
 
-def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
+def stages(bases: dict[str, int], rows: int, world: int) -> tuple[Stage, ...]:
     """slt, xq, ex1 and ex2 of ``rows`` token rows, placed by ``bases``."""
     if not 1 <= rows <= int(MAX_ROWS):
         raise ValueError(f"rows: 1 to {int(MAX_ROWS)}, got {rows}")
     slt, xq, ex1, ex2 = placement(bases, ("slt", "xq", "ex1", "ex2"))
     # ex2 reads the slot table without polling its flag: task t of ex2 runs
     # after task t of ex1 on the same CTA, which polled it (ex2_stage).
-    if ex1 != ex2 or int(EX1_TASKS) != int(EX2_TASKS):
+    if ex1 != ex2:
         raise ValueError(f"ex1 and ex2 must share their CTAs: bases {ex1}, {ex2}")
+    if ex1_lanes_of(world) * nb1_of(world) != int(EX1_TASKS):
+        raise ValueError(f"ex1's {int(EX1_TASKS)} tasks do not split at TP{world}")
     return (
         Stage("slt", 1, slt, reads=("route",), writes=("slt", "sltf")),
         Stage("xq", int(KSPLIT) * rows, xq, reads=("cg",), writes=("xq", "xqf")),
@@ -546,7 +602,7 @@ def _unit_start(whole, units, h):
 
 
 @gluon.jit
-def _ex1_source(a, whole, units, h, experts):
+def _ex1_source(a, whole, units, h, experts, WORLD: gl.constexpr):
     """Expert and K offset (values) of the lane's step ``a``: its whole
     slots' steps (``EX1_STEPS`` a slot over all of K) and its remainder
     unit's (:func:`_remainder_table`; ``HALF`` steps of K half ``h``),
@@ -554,7 +610,7 @@ def _ex1_source(a, whole, units, h, experts):
     HALF: gl.constexpr = EX1_STEPS // KSPLIT
     u0, w0 = _unit_start(whole, units, h)
     if (a >= u0) & (a < u0 + units * HALF):
-        e = _expert_of(experts, REM_AT)
+        e = _expert_of(experts, rem_at(WORLD))
         k = h * K_HALF + (a - u0) * EX1_BK
     else:
         e = _expert_of(experts, (a - w0) // EX1_STEPS)
@@ -578,15 +634,16 @@ def _ex1_issue(
     whole,
     units,
     h,
+    WORLD: gl.constexpr,
 ):
     """Issue the lane's step ``a`` (:func:`_ex1_source`) into ring buffer
     ``a % EX1_BUFFERS``."""
-    e, k = _ex1_source(a, whole, units, h, experts)
+    e, k = _ex1_source(a, whole, units, h, experts, WORLD)
     w_desc, s_desc = _expert_descriptors(
         w13,
         s13,
         e,
-        W13_N,
+        w13_n(WORLD),
         POOLED,
         stride_we,
         stride_wn,
@@ -599,13 +656,14 @@ def _ex1_issue(
 
 
 @gluon.jit
-def _splits_remainder(count):
+def _splits_remainder(count, WORLD: gl.constexpr):
     """Whether ex1 deals the last ``r = count % EX1_LANES`` slots as K
     halves (:func:`_remainder_table`): only for ``r <= EX1_LANES / 2``,
     where each lane takes at most one half (2 steps) instead of some lanes
     a whole slot (4 steps). Past that some lane takes two halves, the steps
     of a whole slot plus a ``p1`` exchange, so the lanes keep whole
     slots."""
+    EX1_LANES: gl.constexpr = ex1_lanes(WORLD)
     return count % EX1_LANES <= EX1_LANES // 2
 
 
@@ -616,6 +674,9 @@ def _remainder_table(mb, lane, count, experts, picks_smem):
     2`` (``F = count // EX1_LANES``). Puts its expert at ``REM_AT`` of
     ``experts`` and its row picks at ``picks_smem.index(REM_AT)``; returns
     the lane's whole slots and units (0 or 1)."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    EX1_LANES: gl.constexpr = ex1_lanes(WORLD)
+    REM_AT: gl.constexpr = rem_at(WORLD)
     nw: gl.constexpr = gl.num_warps()
     F = count // EX1_LANES
     units = (lane < 2 * (count % EX1_LANES)).to(gl.int32)
@@ -638,6 +699,9 @@ def _remainder_end(mb, acc, picks_smem, h, blk, rl: gl.constexpr):
     adds them to its own (half 0 first: the order of a whole slot's two
     accumulators) and puts the slot's ``h1``. The only cross-task exchange
     in ex1, and only for the remainder slots."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    NB1: gl.constexpr = nb1(WORLD)
+    REM_AT: gl.constexpr = rem_at(WORLD)
     k, pr, pk = _picked_rows(mb, picks_smem, REM_AT, rl)
     r, c = mxgemv.result_indices(acc)
     at = mb.row_offset(pr[:, None]) + (pk[:, None] * NB1 + blk) * BLOCK_N + c[None, :]
@@ -674,6 +738,9 @@ def ex1_stage(
             stride ``stride_we`` / ``stride_se``, row stride ``stride_wn`` /
             ``stride_sn``).
     """
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    NB1: gl.constexpr = nb1(WORLD)
+    EX1_LANES: gl.constexpr = ex1_lanes(WORLD)
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     nw: gl.constexpr = gl.num_warps()
@@ -700,7 +767,7 @@ def ex1_stage(
         mb.poll_flags("xqf", mb.row_offset(gl.minimum(f // 2, R - 1)) + f % 2)
         mb.stamp(STAGE, trace.READY)
     experts, count = _lane_table_store(words, count, picks, picks_smem, EX1_LANES)
-    if _splits_remainder(count):
+    if _splits_remainder(count, WORLD):
         experts, slots, units = _remainder_table(mb, lane, count, experts, picks_smem)
     else:
         slots = _lane_slots(count, lane, EX1_LANES)
@@ -714,7 +781,7 @@ def ex1_stage(
         if a < total:
             _ex1_issue(
                 w13, s13, experts, stride_we, stride_wn, stride_se, stride_sn,
-                w_ring, s_ring, n0, a, whole, units, h,
+                w_ring, s_ring, n0, a, whole, units, h, WORLD,
             )  # fmt: skip
     if not _xq_with_lane_table(R):
         # At 8 rows the slot table lands well before xq: the ring fills
@@ -736,7 +803,7 @@ def ex1_stage(
         if g + AHEAD < total:
             _ex1_issue(
                 w13, s13, experts, stride_we, stride_wn, stride_se, stride_sn,
-                w_ring, s_ring, n0, g + AHEAD, whole, units, h,
+                w_ring, s_ring, n0, g + AHEAD, whole, units, h, WORLD,
             )  # fmt: skip
         in_remainder = (g >= u0) & (g < u0 + units * HALF)
         if in_remainder:
@@ -775,9 +842,11 @@ def _ex2_issue(
     n0,
     a,
     BUFFERS: gl.constexpr,
+    WORLD: gl.constexpr,
 ):
     """Issue the lane's step ``a``, half ``a % EX2_STEPS`` of its slot ``a //
     EX2_STEPS``'s columns over all of K, into ring buffer ``a % BUFFERS``."""
+    INTER: gl.constexpr = dims.inter(WORLD)
     w_desc, s_desc = _expert_descriptors(
         w2,
         s2,
@@ -800,6 +869,8 @@ def _ex2_issue(
 def _combine(mb, own, picks_smem, j, blk):
     """Half 1's end of the lane's slot ``j``: half 0's sums (``p1``) plus
     its own ``own``, SwiGLU, into ``h1`` (:func:`_put_h1`)."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    NB1: gl.constexpr = nb1(WORLD)
     rl: gl.constexpr = gl.SliceLayout(1, own.type.layout)
     k, pr, pk = _picked_rows(mb, picks_smem, j, rl)
     r, c = mxgemv.result_indices(own)
@@ -814,6 +885,9 @@ def _put_h1(mb, total, k, pr, blk):
     128]`` (half 0's partial first), rounded to BF16 and quantized, into
     ``h1`` of the rows that picked the slot (``k``, ``pr``: from
     :func:`_picked_rows`)."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    INTER: gl.constexpr = dims.inter(WORLD)
+    H1_PAIRS: gl.constexpr = h1_pairs(WORLD)
     nw: gl.constexpr = gl.num_warps()
     # [row, intermediate, gate / up]: a thread holds both of its values.
     l3: gl.constexpr = gl.BlockedLayout([1, 1, 2], [1, 32, 1], [nw, 1, 1], [2, 1, 0])
@@ -858,6 +932,10 @@ def _h1_at(mb, picks_smem, j):
     """The ``h1`` pairs of every row's intermediate of the lane's slot
     ``j``: its 128 E2M1 words (all of K), then its 16 scale pairs; and each
     row's pick (-1: the row did not pick the slot's expert)."""
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    INTER: gl.constexpr = dims.inter(WORLD)
+    NB1: gl.constexpr = nb1(WORLD)
+    H1_PAIRS: gl.constexpr = h1_pairs(WORLD)
     nw: gl.constexpr = gl.num_warps()
     wl: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
     sl: gl.constexpr = gl.BlockedLayout([1, 2], [4, 8], [nw, 1], [1, 0])
@@ -925,6 +1003,8 @@ def ex2_stage(
         w2, s2: The regular path's gfx1250 w2 bytes and scales (strides as
             in :func:`ex1_stage`).
     """
+    WORLD: gl.constexpr = schedule.world(mb.plan)
+    INTER: gl.constexpr = dims.inter(WORLD)
     mb.stamp(STAGE, trace.START)
     nw: gl.constexpr = gl.num_warps()
     STEPS: gl.constexpr = EX2_STEPS
@@ -948,7 +1028,7 @@ def ex2_stage(
         if a < total:
             _ex2_issue(
                 w2, s2, experts, stride_we, stride_wn, stride_se, stride_sn,
-                w_ring, s_ring, n0, a, BUFFERS,
+                w_ring, s_ring, n0, a, BUFFERS, WORLD,
             )  # fmt: skip
     # A slot's rows over all of K, shared by its two steps.
     x_smem, xs_smem = mxgemv.row_buffers(INTER, 1)
@@ -962,7 +1042,7 @@ def ex2_stage(
         if g + AHEAD < total:
             _ex2_issue(
                 w2, s2, experts, stride_we, stride_wn, stride_se, stride_sn,
-                w_ring, s_ring, n0, g + AHEAD, BUFFERS,
+                w_ring, s_ring, n0, g + AHEAD, BUFFERS, WORLD,
             )  # fmt: skip
         if t == 0:
             # After the issue, so the ring stays full while the gather polls;
