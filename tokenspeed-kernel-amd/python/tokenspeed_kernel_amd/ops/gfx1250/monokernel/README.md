@@ -109,6 +109,11 @@ A stage calls `prefetch` before it polls its inputs, so the first
 `BUFFERS - 1` tiles stream during the wait. It then stores its rows to LDS,
 meets at a barrier, and runs `gemv`.
 
+Each BF16 GEMV wave loads and consumes its own 16 weight rows. This is
+the private-weight exception in `check_tdm_read_barriers`. Shared expert
+tiles and attention pages require a CTA barrier between the per-wave
+tensor wait and the first LDS read.
+
 Both GEMVs load weights as streaming (`.cs`): each weight byte is read once
 a step, and caching it only evicts the activations and mailbox words the
 stages reuse. The TP4 Muse Spark layer at 8 rows went from 121.2 to 113.5 us

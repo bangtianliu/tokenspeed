@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_warmup_covers, is_cdna5
+from utils import assert_warmup_covers, compiled_kernels, is_cdna5
 
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
@@ -214,6 +214,7 @@ def test_projection_warmup_rows_compile_every_row_count(n, k) -> None:
         _wmma_tdm_dense_kernel,
         gluon_wmma_dense_reduce_gfx1250,
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.tdm_checks import check_tdm_read_barriers
 
     max_rows = 512
     A, B = _operands(max_rows, n, k, seed=n + k)
@@ -229,3 +230,11 @@ def test_projection_warmup_rows_compile_every_row_count(n, k) -> None:
         range(1, max_rows + 1),
     )
     torch.cuda.synchronize()
+    binaries = compiled_kernels(_wmma_tdm_dense_kernel)
+    assert binaries
+    for binary in binaries:
+        check_tdm_read_barriers(
+            binary.asm["amdgcn"],
+            num_warps=binary.metadata.num_warps,
+            private_gemv_weights=False,
+        )

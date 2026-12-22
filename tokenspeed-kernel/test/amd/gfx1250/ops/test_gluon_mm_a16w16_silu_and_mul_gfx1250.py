@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import is_cdna5
+from utils import compiled_kernels, is_cdna5
 
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
@@ -65,6 +65,12 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
     ],
 )
 def test_mm_silu_and_mul_bitwise_matches_served_mm_plus_silu(m: int, k: int, n: int):
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        _wmma_tdm_dense_kernel,
+        _wmma_tdm_dense_paired_silu_kernel,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.tdm_checks import check_tdm_read_barriers
+
     device = torch.device("cuda")
     g = torch.Generator(device=device).manual_seed(505 + m + k + n)
     A = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=g) * 0.1
@@ -119,6 +125,14 @@ def test_mm_silu_and_mul_bitwise_matches_served_mm_plus_silu(m: int, k: int, n: 
         )
     else:
         assert selected is None
+
+    for fn in (_wmma_tdm_dense_kernel, _wmma_tdm_dense_paired_silu_kernel):
+        for binary in compiled_kernels(fn):
+            check_tdm_read_barriers(
+                binary.asm["amdgcn"],
+                num_warps=binary.metadata.num_warps,
+                private_gemv_weights=False,
+            )
 
 
 def test_mm_kernel_name_batched_3d_activation():

@@ -72,6 +72,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # 
     check_wmma_results_settled,
     proj_words,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.tdm_checks import (  # noqa: E402
+    check_tdm_read_barriers,
+)
 
 # The TP4 group of the 4-GPU test; the one-GPU test emulates a rank of
 # either group (dims gives each group's shards).
@@ -570,6 +573,11 @@ def _worker(
                 check_no_spills(kernel.asm["amdgcn"])
                 check_asm_registers(kernel.asm["amdgcn"])
                 check_wmma_results_settled(kernel.asm["amdgcn"])
+                check_tdm_read_barriers(
+                    kernel.asm["amdgcn"],
+                    num_warps=dims.NUM_WARPS,
+                    private_gemv_weights=True,
+                )
                 check_instruction_prefetch(kernel.asm["amdgcn"])
                 refused = ""
             except RuntimeError as e:
@@ -877,6 +885,11 @@ def _unfused_worker(me: int, port: int, full: bool, rows: int, hand: bool) -> No
                 check_no_spills(kernel.asm["amdgcn"])
                 check_asm_registers(kernel.asm["amdgcn"])
                 check_wmma_results_settled(kernel.asm["amdgcn"])
+                check_tdm_read_barriers(
+                    kernel.asm["amdgcn"],
+                    num_warps=dims.NUM_WARPS,
+                    private_gemv_weights=True,
+                )
                 check_instruction_prefetch(kernel.asm["amdgcn"])
                 refused = ""
             except RuntimeError as e:
@@ -1159,6 +1172,9 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
         check_no_spills(kernel.asm["amdgcn"])
         check_asm_registers(kernel.asm["amdgcn"])
         check_wmma_results_settled(kernel.asm["amdgcn"])
+        check_tdm_read_barriers(
+            kernel.asm["amdgcn"], num_warps=dims.NUM_WARPS, private_gemv_weights=True
+        )
         check_instruction_prefetch(kernel.asm["amdgcn"])
         layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](*args, **options)
         torch.cuda.synchronize()
