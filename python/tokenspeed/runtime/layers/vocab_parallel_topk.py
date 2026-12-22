@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+from tokenspeed_kernel.ops.gemm import mv_fp8_weight, vocab_shard_logits
 from tokenspeed_kernel.ops.sampling import (
     vocab_shard_topk,
     vocab_shard_topk_supports,
@@ -273,7 +273,7 @@ class VocabParallelTopK:
         quant_method = getattr(head, "quant_method", None)
         if should_apply_lm_head_quant_method(head, quant_method):
             return quant_method.apply(head, hidden_states, None)
-        return torch.matmul(hidden_states.to(head.weight.dtype), head.weight.T)
+        return vocab_shard_logits(hidden_states.to(head.weight.dtype), head.weight)
 
     def __call__(
         self, hidden_states: torch.Tensor

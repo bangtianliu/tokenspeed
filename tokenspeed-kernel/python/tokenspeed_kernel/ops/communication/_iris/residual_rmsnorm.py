@@ -162,6 +162,61 @@ class LamportResidualRMSNorm:
             residual_out,
             fp8_out,
             fp8_scales_out,
+            zero_residual=False,
+            add_residual=True,
+            moe_combine=False,
+            top_k=1,
+            has_shared=False,
+            grouped_conv=False,
+            conv_delta=tensor,
+            conv_base=tensor,
+            conv_block_size=1,
+            conv_group_size=2,
+            conv_taps=1,
+        )
+
+    def supports_embedding(self, tensor: torch.Tensor) -> bool:
+        """Whether this group's reduction can consume these embedding rows."""
+        return (
+            current_platform().is_cdna5
+            and tensor.is_cuda
+            and tensor.dtype == torch.bfloat16
+            and tensor.is_contiguous()
+            and tensor.data_ptr() % 4 == 0
+            and tensor.shape[1] == self.width
+        )
+
+    def run_embedding(
+        self,
+        tensor: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reduce embedding partials with a zero initial residual.
+
+        Args:
+            tensor: This rank's contiguous BF16 [rows, width] embedding.
+            weight: RMSNorm vector of length width.
+            eps: RMSNorm epsilon.
+
+        Returns:
+            The normalized input and the initial BF16 residual stream.
+        """
+        assert tensor.dtype == torch.bfloat16 and tensor.is_contiguous()
+        assert tensor.data_ptr() % 4 == 0
+        return self._launch(
+            tensor,
+            tensor,
+            tensor,
+            tensor.shape[0],
+            tensor,  # Shape template only. The initial addend is zero.
+            weight,
+            eps,
+            None,
+            None,
+            None,
+            None,
+            zero_residual=True,
             add_residual=True,
             moe_combine=False,
             top_k=1,
@@ -200,6 +255,7 @@ class LamportResidualRMSNorm:
             tensor,
             None,
             None,
+            zero_residual=False,
             add_residual=False,
             moe_combine=False,
             top_k=1,
@@ -260,6 +316,7 @@ class LamportResidualRMSNorm:
             residual_out,
             fp8_out,
             fp8_scales_out,
+            zero_residual=False,
             add_residual=True,
             moe_combine=False,
             top_k=1,
@@ -335,6 +392,7 @@ class LamportResidualRMSNorm:
             residual_out,
             fp8_out,
             fp8_scales_out,
+            zero_residual=False,
             add_residual=True,
             moe_combine=True,
             top_k=top_k,
@@ -361,6 +419,7 @@ class LamportResidualRMSNorm:
         fp8_out: torch.Tensor | None,
         fp8_scales_out: torch.Tensor | None,
         *,
+        zero_residual: bool,
         add_residual: bool,
         moe_combine: bool,
         top_k: int,
@@ -421,6 +480,7 @@ class LamportResidualRMSNorm:
             WAVE=self.wave_size(),
             PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
             WAIT_STORES=policy.wait_stores,
+            ZERO_RESIDUAL=zero_residual,
             ADD_RESIDUAL=add_residual,
             MOE_COMBINE=moe_combine,
             TOP_K=top_k,
@@ -458,6 +518,7 @@ def _residual_rmsnorm_metadata(grid, kernel, args):
         taps = args["CONV_TAPS"]
         routes = taps
         combine_flops = 3 * elements * taps
+    residual_reads = int(not args["ZERO_RESIDUAL"])
     fp8_bytes = 0
     fp8_flops = 0
     if args["FP8_OUT"]:
@@ -467,7 +528,8 @@ def _residual_rmsnorm_metadata(grid, kernel, args):
         fp8_flops = 3 * elements
     return {
         "name": kernel.name,
-        "bytes": ((3 + routes) * elements + width + fabric) * 2 + fp8_bytes,
+        "bytes": ((2 + residual_reads + routes) * elements + width + fabric) * 2
+        + fp8_bytes,
         "flops32": elements * (world + 5) + combine_flops + fp8_flops,
     }
 
@@ -814,6 +876,7 @@ def _iris_residual_rmsnorm_finish(
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     WAVE: gl.constexpr,
+    ZERO_RESIDUAL: gl.constexpr,
     ADD_RESIDUAL: gl.constexpr,
     FP8_OUT: gl.constexpr,
 ):
@@ -839,7 +902,7 @@ def _iris_residual_rmsnorm_finish(
     columns = gl.arange(0, BLOCK, layout=layout)
     in_row = columns < WIDTH
     offsets = row * WIDTH + columns
-    if ADD_RESIDUAL:
+    if ADD_RESIDUAL and not ZERO_RESIDUAL:
         residual = gl.amd.cdna4.buffer_load(
             residual_ptr, offsets, mask=in_row, other=0.0
         ).to(gl.float32)
@@ -872,7 +935,7 @@ def _iris_residual_rmsnorm_finish(
     odd = (words & 0xFFFF0000).to(gl.float32, bitcast=True)
     reduced = gl.convert_layout(gl.reshape(gl.join(even, odd), [BLOCK]), layout)
     if ADD_RESIDUAL:
-        total = reduced + residual
+        total = reduced + (0.0 if ZERO_RESIDUAL else residual)
         gl.amd.cdna4.buffer_store(
             total.to(gl.bfloat16), residual_out_ptr, offsets, mask=in_row
         )
@@ -919,6 +982,7 @@ def iris_lamport_residual_rmsnorm(
     WAVE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
+    ZERO_RESIDUAL: gl.constexpr,
     ADD_RESIDUAL: gl.constexpr,
     MOE_COMBINE: gl.constexpr,
     TOP_K: gl.constexpr,
@@ -963,6 +1027,7 @@ def iris_lamport_residual_rmsnorm(
             ELEMENTS_PER_THREAD,
             NUM_WARPS,
             WAVE,
+            ZERO_RESIDUAL,
             ADD_RESIDUAL,
             FP8_OUT,
         )

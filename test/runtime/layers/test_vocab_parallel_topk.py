@@ -191,7 +191,7 @@ def test_a_quantized_head_reaches_its_quant_method_not_a_matmul() -> None:
 
 
 def test_shard_logits_matmuls_an_unquantized_head() -> None:
-    """The dense head keeps the plain matmul."""
+    """A head outside the decode GEMV range keeps the plain matmul."""
     torch.manual_seed(12)
     rows, hidden, shard = 3, 6, 20
     weight = torch.randn(shard, hidden)
@@ -434,6 +434,71 @@ def test_no_row_count_compiles_the_radix_topk_after_the_probe() -> None:
         for rows in range(1, max_rows + 1):
             selector._shard_topk(logits[:rows])
         torch.cuda.synchronize()
+
+
+@_needs_gpu
+@torch.no_grad()
+def test_gfx1250_draft_head_reuses_wmma_and_preserves_exact_topk(monkeypatch) -> None:
+    """The final eight columns of a TP8 shard can win the candidate walk."""
+    from tokenspeed_kernel.platform import Platform
+
+    if not Platform.get().is_cdna5:
+        pytest.skip("gfx1250 WMMA")
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import _wmma_tdm_dense_kernel
+
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    shard, hidden, top_k, rank = 25256, 8192, 16, 3
+    group = tuple(range(8))
+    with torch.device("cuda"):
+        head = ParallelLMHead(
+            8 * shard,
+            hidden,
+            params_dtype=torch.bfloat16,
+            tp_rank=rank,
+            tp_size=8,
+            tp_group=group,
+        )
+    selector = VocabParallelTopK(
+        head,
+        tp_rank=rank,
+        tp_size=8,
+        tp_group=group,
+        vocab_size=8 * shard,
+        top_k=top_k,
+        max_rows=16,
+        logit_scale=None,
+        softcapping=None,
+        skip_all_gather=False,
+        dp_sampling_enabled=False,
+        fp8_weight=None,
+    )
+    assert selector.enabled
+    # Integer dot products are exact in FP32 in either summation order.
+    # Make all eight tail columns tie at the front of the stable ordering.
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    head.weight.random_(-1, 2, generator=gen)
+    head.weight[-8:].fill_(1)
+    x = head.weight.new_empty((16, hidden)).random_(0, 2, generator=gen)
+    expected = (x.float() @ head.weight.float().T).bfloat16()
+    utils = _kernel_test_utils()
+    _wmma_tdm_dense_kernel.device_caches.clear()
+    assert torch.equal(selector._shard_logits(x[:7]), expected[:7])
+    assert len(utils.compiled_kernels(_wmma_tdm_dense_kernel)) == 1
+    with utils.assert_no_triton_compile(_wmma_tdm_dense_kernel):
+        for rows in (1, 7, 14, 16):
+            assert torch.equal(selector._shard_logits(x[:rows]), expected[:rows])
+
+    peer = torch.full((7, 2 * top_k), -1e4, device="cuda")
+    peer[:, top_k:] = 0
+    monkeypatch.setattr(shard_module, "all_gather_single", _gather_with_peers(peer))
+    ids, values = selector(x[:7])
+    order = expected[:7].float().sort(dim=-1, descending=True, stable=True)
+    assert torch.equal(ids, order.indices[:, :top_k] + rank * shard)
+    assert torch.equal(values, order.values[:, :top_k])
+
+    with pytest.raises(RuntimeError, match="Expected gfx1250 WMMA"):
+        selector._shard_logits(x[:14:2])
 
 
 if __name__ == "__main__":

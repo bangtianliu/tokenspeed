@@ -137,6 +137,32 @@ def _check_on_one_gpu(world_size: int) -> None:
                     norm_out.view(torch.int16), fused[0][0].view(torch.int16)
                 )
                 assert torch.equal(residual_out, fused[0][1])
+        if width == 8192:
+            from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+                iris_lamport_residual_rmsnorm,
+            )
+            from utils import assert_no_triton_compile
+
+            # The first reduction starts with a zero residual.
+            for count in (8, 1, 16):
+                inputs = [p[:count] for p in partials]
+                zeros = torch.zeros_like(inputs[0])
+                reference = on_every_rank(
+                    lambda rank: states[rank].run(inputs[rank], zeros, weight, EPS)
+                )
+
+                def project(rank):
+                    return states[rank].run_embedding(inputs[rank], weight, EPS)
+
+                if count == 8:
+                    on_every_rank(project)
+                with assert_no_triton_compile(iris_lamport_residual_rmsnorm):
+                    actual = on_every_rank(project)
+                for pair, ref in zip(actual, reference, strict=True):
+                    for value, expected in zip(pair, ref, strict=True):
+                        assert torch.equal(
+                            value.view(torch.int16), expected.view(torch.int16)
+                        )
         for state in states:
             for mailbox in (state.scatter, state.gather):
                 assert torch.all(mailbox.view(torch.int32) == -(1 << 31)), width

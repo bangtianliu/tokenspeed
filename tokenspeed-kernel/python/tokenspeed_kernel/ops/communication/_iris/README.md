@@ -94,6 +94,10 @@ row to every rank. It owns its mailboxes and needs no stage counters: an owner
 restores its scatter markers before it publishes the reduced row, and no rank
 starts its next launch before it has every reduced row, so row counts may
 change between launches.
+On gfx1250 the first DFlash2 reduction can take partial embeddings through
+`run_embedding`. It adds a constant zero after the reduction, preserving the
+ordinary rounding order without clearing a separate residual tensor.
+
 The generic fused all-reduce + residual + RMSNorm
 (`IrisAllReduceResidualRMSNorm`, behind `allreduce_residual_rmsnorm`) runs
 it wherever it serves the group and width, one launch per window of up to
