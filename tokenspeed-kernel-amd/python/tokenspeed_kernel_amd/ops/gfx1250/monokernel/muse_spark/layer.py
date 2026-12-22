@@ -46,9 +46,8 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, stuck
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache, mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     attn_tail,
@@ -101,9 +100,23 @@ BASES = {
 # o_proj CTAs instead (o_proj ends before its sums arrive), the tail the
 # upper half.
 # The slot table and xq run on CTAs that are free when their inputs land:
-# slt on a tail-only CTA (under BASES it queued behind a pred task, ~12 us
-# after topk), xq on the pool CTAs, which finish before pred's rows arrive.
-VERIFY_BASES = {**BASES, "tail": 128, "router": 0, "slt": 136, "xq": 144}
+# slt on a router CTA past topk's (under BASES it queued behind a pred task,
+# ~12 us after topk; a router CTA's own task ends before the route can),
+# xq on the pool CTAs, which finish before pred's rows arrive.
+# pred takes the tail CTAs and topk the router's: at 16 rows, 80 of the 128
+# pred tasks sat on router CTAs and started only when the router's second
+# row pair ended (~1.5 us after the pool's partials), and pred gates xq
+# through the cross-rank cg hop. topk polls every router task's logits
+# anyway, so a router CTA's own task ends before topk's inputs do.
+VERIFY_BASES = {
+    **BASES,
+    "tail": 128,
+    "router": 0,
+    "topk": 0,
+    "pred": 128,
+    "slt": 16,
+    "xq": 144,
+}
 
 # A launch that takes its q | k | v projection from the previous launch
 # (proj_in) has no qkvg stage: its attention starts at once on CTAs 0 ..
@@ -133,6 +146,20 @@ HAND_OFF_BASES = {
 }
 
 
+def _tail_and_route(
+    tail: tuple[Stage, ...], route: tuple[Stage, ...]
+) -> tuple[Stage, ...]:
+    """o_proj, the router, tail1, tail2, then topk. The router reads only
+    o_proj's sums (``red``), as tail1 does. Its tasks (up to 128:
+    moe_route.router_rows) take CTAs 0 .. 127 and the tail's 128 .. 255, so
+    neither waits for the other's CTAs: with 2 rows a router task, 16 rows'
+    256 router tasks also took CTAs 128 .. 255 and the tail, topk and the
+    pooler started there only after them (~7 us after o_proj ended, C2
+    served trace)."""
+    (oproj, tail1, tail2), (router, topk) = tail, route
+    return (oproj, router, tail1, tail2, topk)
+
+
 def layer_plan(
     *,
     full: bool,
@@ -159,7 +186,7 @@ def layer_plan(
         )
     if (proj_in or proj_out) and rows == 1:
         raise ValueError("the projection hand-off serves launches past one row")
-    splits = attention.FULL_SPLITS if full else attention.SLIDING_SPLITS
+    splits = attention.FULL_SPLITS if full else attention.sliding_splits(rows, chain)
     # Both kinds of layer lay the regions out alike (sized for the full
     # layer's splits): consecutive launches of either kind share a scratch.
     regions = (
@@ -187,8 +214,12 @@ def layer_plan(
         )
         # Full layers keep o_proj whole: their attention holds a quarter of
         # the CTAs past the others, and the split costs registers.
-        + attn_tail.stages({k: b[k] for k in ("oproj", "tail")}, rows, 1 if full else 4)
-        + moe_route.stages({k: b[k] for k in ("router", "topk")}, rows)
+        + _tail_and_route(
+            attn_tail.stages(
+                {k: b[k] for k in ("oproj", "tail")}, rows, 1 if full else 4
+            ),
+            moe_route.stages({k: b[k] for k in ("router", "topk")}, rows),
+        )
         + moe_pool.stages({k: b[k] for k in ("pool", "pred")}, rows)
         + moe_experts.stages({k: b[k] for k in ("slt", "xq", "ex1", "ex2")}, rows)
         + moe_tail.stages(
@@ -264,14 +295,17 @@ def layer_tail(
     """The CTA's tasks of the layer's tail: comb1 .. out and, with a qnext
     stage, the next layer's projection (``moe_tail``, ``qkvg``). A function
     of its own so that a single-GPU bench can run the tail alone."""
+    u_task, u_active = schedule.stage_task(PLAN, "unpool")
+    up_desc, up_ring = moe_tail.unpool_ring(w_post)
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         icache.ahead()
-        moe_tail.comb_stages(mb, task, pen_gain, RANK)
-    task, active = schedule.stage_task(PLAN, "unpool")
-    if active:
-        icache.ahead()
-        moe_tail.unpool_stage(mb, task, w_post, "unpool")
+        moe_tail.comb_stages(
+            mb, task, pen_gain, up_desc, up_ring, u_task, u_active, RANK
+        )
+    if u_active:
+        # unpool_stage prefetches its code itself (see there).
+        moe_tail.unpool_stage(mb, u_task, up_desc, up_ring, active, True, "unpool")
     if schedule.has_stage(PLAN, "qnext"):
         # The next layer's weight slices (a qnext or a gnext task, one LDS
         # ring) load while unr and out run. The gnext CTAs (0 .. 63) all run
@@ -285,12 +319,17 @@ def layer_tail(
             g_task, g_active = schedule.stage_task(PLAN, "qnext")
         r_task, r_active = schedule.stage_task(PLAN, "unr")
         desc, ring = qkvg.qnext_ring(w_next)
-        if q_active:
-            icache.ahead()
-            qkvg.qnext_prefetch(mb, q_task, desc, ring, "qnext")
         if r_active:
             icache.ahead()
             moe_tail.unr_stage(mb, r_task, post_gain, alpha2, beta2, RANK, "unr")
+        if q_active:
+            # After unr, once unpool's outputs are in: issued right after the
+            # CTA's own unpool task, the 42 MB slowed the late unpool tasks
+            # (their tail was ~0.8 us longer), and unr waits for the last.
+            # qnext's rows come ~8 us later, which the stream needs ~4 of.
+            icache.ahead()
+            moe_tail.wait_unpool(mb)
+            qkvg.qnext_prefetch(mb, q_task, desc, ring, "qnext")
         if G_ON:
             if g_active:
                 icache.ahead()
@@ -312,6 +351,12 @@ def layer_tail(
         _unr_out(mb, post_gain, alpha2, beta2, in_gain, a_out, h_next, PLAN, RANK)
 
 
+@gluon.constexpr_function
+def _win_ok(win):
+    """Whether ``win`` is a layer's window: 0 (full) or WINDOW (sliding)."""
+    return int(win) in (0, WINDOW)
+
+
 # The layer index changes every launch, and the page-table row stride with
 # the request lengths: runtime values, so they never compile a new binary.
 @gluon.jit(do_not_specialize=("layer", "table_stride"))
@@ -329,7 +374,6 @@ def gluon_muse_spark_layer_gfx1250(
     w_next,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
-    SPLITS: gl.constexpr,
     WIN: gl.constexpr,
     ROPE: gl.constexpr,
     stuck_rec=None,
@@ -449,6 +493,10 @@ def gluon_muse_spark_layer_gfx1250(
             PROJ,
             "head",
         )
+    # The plan fixes the split count (its attn tasks); WIN is 0 or WINDOW,
+    # so a launcher that still passes a split count before WIN is refused.
+    gl.static_assert(_win_ok(WIN), "WIN must be 0 or WINDOW")
+    SPLITS: gl.constexpr = attention.plan_splits(PLAN)
     # Several requests' attention tasks may outnumber the CTAs: rounds.
     G: gl.constexpr = schedule.grid(PLAN)
     attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
@@ -472,31 +520,50 @@ def gluon_muse_spark_layer_gfx1250(
             tree_mask,
         )
     merge_task, merge_rounds = schedule.stage_rounds(PLAN, "merge")
-    for i in range(merge_rounds):
-        icache.ahead()
-        attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
+    if schedule.stage_tasks(PLAN, "merge") > G:
+        # Past 8 rows (32 tasks a row): a CTA's rounds go in pairs, each
+        # loading both before merging either, which overlaps the second's
+        # latency; an odd last round alone.
+        for i in range(0, merge_rounds - 1, 2):
+            icache.ahead()
+            attention.merge_pair_stage(
+                mb, merge_task + i * G, merge_task + (i + 1) * G, SPLITS, "merge"
+            )
+        if merge_rounds % 2 == 1:
+            icache.ahead()
+            attention.merge_stage(
+                mb, merge_task + (merge_rounds - 1) * G, SPLITS, "merge"
+            )
+    else:
+        for i in range(merge_rounds):
+            icache.ahead()
+            attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
         icache.ahead()
         attn_tail.oproj_stage(mb, task, w_o, RANK, "oproj")
-    task, active = schedule.stage_task(PLAN, "tail1")
-    if active:
-        icache.ahead()
-        attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, RANK)
+    # The router before the tail: see _tail_and_route.
     task, active = schedule.stage_task(PLAN, "router")
     if active:
         icache.ahead()
         moe_route.router_stage(
             mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK, "router"
         )
+    p_task, p_active = schedule.stage_task(PLAN, "pool")
+    p_desc, p_ring = moe_pool.pool_ring(w_pool)
+    if p_active:
+        moe_pool.pool_prefetch(p_task, p_desc, p_ring)
+    task, active = schedule.stage_task(PLAN, "tail1")
+    if active:
+        icache.ahead()
+        attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, RANK)
     task, active = schedule.stage_task(PLAN, "topk")
     if active:
         icache.ahead()
         moe_route.topk_stage(mb, task, router_bias, "topk")
-    task, active = schedule.stage_task(PLAN, "pool")
-    if active:
+    if p_active:
         icache.ahead()
-        moe_pool.pool_stage(mb, task, w_pool, "pool")
+        moe_pool.pool_stage(mb, p_task, p_desc, p_ring, "pool")
     task, active = schedule.stage_task(PLAN, "pred")
     if active:
         icache.ahead()

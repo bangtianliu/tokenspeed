@@ -1901,6 +1901,55 @@ def test_owned_row_prefill_flags_are_refused_for_other_checkpoints(
     args.resolve_model_defaults()
 
 
+def _checkpoint_args(tmp_path, architecture: str, **fields):
+    """ServerArgs over a checkpoint directory of ``architecture``."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [architecture]}))
+    args = ServerArgs(model="x")
+    args.model = str(tmp_path)
+    for name, value in fields.items():
+        setattr(args, name, value)
+    return args
+
+
+@pytest.mark.parametrize("max_rows", [8, 16])
+def test_muse_spark_decode_monokernels_take_an_explicit_row_bound(
+    tmp_path, max_rows: int
+) -> None:
+    """--decode-monokernel for a Muse Spark checkpoint requires
+    --decode-monokernel-max-rows (it selects which forwards launch), and
+    takes 8 or 16."""
+    muse = "MuseSparkForConditionalGeneration"
+    with pytest.raises(ValueError, match="requires --decode-monokernel-max-rows"):
+        args = _checkpoint_args(tmp_path, muse, decode_monokernel=True)
+        args.resolve_model_defaults()
+    _checkpoint_args(
+        tmp_path, muse, decode_monokernel=True, decode_monokernel_max_rows=max_rows
+    ).resolve_model_defaults()
+    with pytest.raises(ValueError, match="one of 8, 16"):
+        _checkpoint_args(
+            tmp_path, muse, decode_monokernel=True, decode_monokernel_max_rows=12
+        ).resolve_model_defaults()
+
+
+def test_the_row_bound_is_refused_without_the_switch_or_for_other_models(
+    tmp_path,
+) -> None:
+    """--decode-monokernel-max-rows applies to a Muse Spark checkpoint under
+    --decode-monokernel only: another model with monokernels keeps its own
+    bound (and needs none), and without the switch the bound is refused."""
+    muse, qwen = "MuseSparkForConditionalGeneration", "Qwen4ExpForCausalLM"
+    with pytest.raises(ValueError, match="applies only with --decode-monokernel"):
+        args = _checkpoint_args(tmp_path, muse, decode_monokernel_max_rows=8)
+        args.resolve_model_defaults()
+    with pytest.raises(ValueError, match="has no row bound"):
+        _checkpoint_args(
+            tmp_path, qwen, decode_monokernel=True, decode_monokernel_max_rows=8
+        ).resolve_model_defaults()
+    _checkpoint_args(tmp_path, qwen, decode_monokernel=True).resolve_model_defaults()
+
+
 def test_heads_all_to_all_without_iris_fails_startup_with_the_cause() -> None:
     """--owned-attention-output all-to-all runs only on Iris owned rows: a
     server whose Iris cannot be prepared refuses it at startup instead of

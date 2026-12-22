@@ -69,8 +69,12 @@ def attention_kernel(
     SPLITS: gl.constexpr,
     WINDOW: gl.constexpr,
     ROPE: gl.constexpr,
+    PAIR_MERGE: gl.constexpr,
     tree_mask=None,
 ):
+    """``PAIR_MERGE``: a CTA's merge rounds in pairs as the layer runs them
+    (``merge_pair_stage``, plans of more merge tasks than CTAs), else one
+    ``merge_stage`` a round."""
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
     task, active = schedule.stage_task(PLAN, "head")
     if active:
@@ -108,8 +112,18 @@ def attention_kernel(
             tree_mask,
         )
     merge_task, merge_rounds = schedule.stage_rounds(PLAN, "merge")
-    for i in range(merge_rounds):
-        attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
+    if PAIR_MERGE:
+        for i in range(0, merge_rounds - 1, 2):
+            attention.merge_pair_stage(
+                mb, merge_task + i * G, merge_task + (i + 1) * G, SPLITS, "merge"
+            )
+        if merge_rounds % 2 == 1:
+            attention.merge_stage(
+                mb, merge_task + (merge_rounds - 1) * G, SPLITS, "merge"
+            )
+    else:
+        for i in range(merge_rounds):
+            attention.merge_stage(mb, merge_task + i * G, SPLITS, "merge")
 
 
 def _plan(splits: int, rows: int, chain: int, late_gate: bool = False) -> Plan:
@@ -226,6 +240,10 @@ _LENGTHS = [
     (40000, 0, FULL),
 ]
 _LAUNCHES = (((1, 1), (8, 2)), ((1, 2), (8, 1)))
+# Launches of several requests at the sliding layer's fewer splits a
+# request (attention.sliding_splits): 8 rows of 4-token requests, 8 of 2,
+# 16 of 4 (rows a request, requests).
+_SLIDING_LAUNCHES = ((4, 2), (2, 4), (4, 4))
 
 
 def _attention_cases() -> list:
@@ -234,7 +252,11 @@ def _attention_cases() -> list:
         for d, (kv_dtype, name) in enumerate(
             ((torch.bfloat16, "bf16"), (torch.float8_e4m3fn, "fp8"))
         ):
-            for rows, requests in _LAUNCHES[(i + d) % 2]:
+            extra = _SLIDING_LAUNCHES if window and length > PAGE else ()
+            for rows, requests in _LAUNCHES[(i + d) % 2] + extra:
+                if window:
+                    # The splits the layer gives a launch of these requests.
+                    splits = attention.sliding_splits(rows * requests, rows)
                 cases.append(
                     pytest.param(
                         length,
@@ -259,7 +281,15 @@ def test_attention_matches_the_regular_path_math(
     attends its own cache (its length and page table) and takes its own
     tokens' keys from the projection."""
     _check_attention(
-        length, window, splits, rows, requests, kv_dtype, page_base=0, position_base=0
+        length,
+        window,
+        splits,
+        rows,
+        requests,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        pair_merge=True,
     )
 
 
@@ -279,13 +309,48 @@ def test_a_long_context_attends_its_full_pages_unmasked(
     pages a split (a full layer) or right past the window's start (a sliding
     one)."""
     _check_attention(
-        length, window, splits, 8, 1, kv_dtype, page_base=0, position_base=0
+        length,
+        window,
+        splits,
+        8,
+        1,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        pair_merge=True,
     )
+
+
+@pytest.mark.parametrize(
+    "length, window, splits, rows, requests, kv_dtype",
+    [
+        (3000, 2048, SLIDING, 8, 2, torch.bfloat16),
+        (3000, 0, FULL, 8, 2, torch.float8_e4m3fn),
+        (131072, 2048, SLIDING, 16, 1, torch.float8_e4m3fn),
+        (40000, 0, FULL, 5, 2, torch.bfloat16),
+        (40000, 0, FULL, 12, 2, torch.bfloat16),
+    ],
+)
+def test_two_merge_rounds_loaded_ahead_merge_as_one_a_round(
+    length, window, splits, rows, requests, kv_dtype
+):
+    """Past 8 rows the merge's tasks outnumber the CTAs: a CTA loads both
+    of its rounds before merging either (merge_pair_stage). Every head's z
+    is the same bits as merging one round at a time. 10 rows: some CTAs
+    have one round, some two; 24 rows: two or three (a pair, then one)."""
+    outs = []
+    for pair_merge in (False, True):
+        out = {}
+        _check_attention(
+            length, window, splits, rows, requests, kv_dtype, 0, 0,
+            out=out, pair_merge=pair_merge,
+        )  # fmt: skip
+        outs.append(out["z"])
+    assert torch.equal(outs[0], outs[1])
 
 
 # The first page whose first element lies past 2^31 elements of a cache.
 FAR_PAGE = (1 << 31) // (PAGE * KV_HEADS * HEAD) + 1
-
 
 
 @pytest.mark.parametrize(
@@ -312,6 +377,7 @@ def test_splits_behind_a_gate_stage_take_fewer_pages(length, rows, kv_dtype):
         page_base=0,
         position_base=0,
         late_gate=True,
+        pair_merge=True,
     )
 
 
@@ -322,7 +388,9 @@ def test_splits_of_many_pages_attend_in_two_key_halves(rows, kv_dtype):
     through two wave groups, one per 32-key half, whose sums add after the
     loop, in one pass (5 rows) or two (12). Two requests of different
     lengths, so their last pages are partly filled."""
-    _check_attention(40000, 0, FULL, rows, 2, kv_dtype, page_base=0, position_base=0)
+    _check_attention(
+        40000, 0, FULL, rows, 2, kv_dtype, page_base=0, position_base=0, pair_merge=True
+    )
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -333,7 +401,15 @@ def test_a_16_token_request_attends_in_two_passes(length, window, splits, kv_dty
     """A request of 16 tokens (128 WMMA rows of (row, head)) runs its
     softmax in two passes of 64 rows over each page."""
     _check_attention(
-        length, window, splits, 16, 1, kv_dtype, page_base=0, position_base=0
+        length,
+        window,
+        splits,
+        16,
+        1,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        pair_merge=True,
     )
 
 
@@ -347,7 +423,15 @@ def test_attention_reaches_pages_past_2_31_cache_elements(
     """Every page of the launch starts past 2^31 elements of the cache, so a
     page or slot offset computed in int32 reads and writes the wrong place."""
     _check_attention(
-        length, window, splits, 8, 2, kv_dtype, page_base=FAR_PAGE, position_base=0
+        length,
+        window,
+        splits,
+        8,
+        2,
+        kv_dtype,
+        page_base=FAR_PAGE,
+        position_base=0,
+        pair_merge=True,
     )
 
 
@@ -365,6 +449,7 @@ def test_sliding_attention_reaches_rope_rows_past_2_31_elements():
         torch.bfloat16,
         page_base=0,
         position_base=FAR_POSITION,
+        pair_merge=True,
     )
 
 
@@ -380,6 +465,8 @@ def _check_attention(
     trees=None,
     out=None,
     late_gate=False,
+    *,
+    pair_merge,
 ):
     """One launch of ``requests`` requests of ``rows`` tokens against the
     regular path's math; the cache's pages are numbered from ``page_base``.
@@ -387,7 +474,8 @@ def _check_attention(
     ``PAGE``). ``trees``: each request's tree parents (a tree verify with
     ancestor masks; ``[]`` passes the chain's masks), else chained rows.
     ``out``: a dict that receives the launch's z payloads, written K and V
-    rows, and the inputs of a reference tree verify."""
+    rows, and the inputs of a reference tree verify. ``pair_merge``: merge
+    two rounds as the layer does past 256 merge tasks (``attention_kernel``)."""
     assert position_base % PAGE == 0
     assert position_base == 0 or (window and length >= window)
     rope = window != 0
@@ -426,10 +514,7 @@ def _check_attention(
     if trees is not None:
         parents = [t if t else list(range(-1, rows - 1)) for t in trees]
         positions = torch.cat(
-            [
-                n - 1 + torch.tensor(tree_depths(p))
-                for n, p in zip(lengths, parents)
-            ]
+            [n - 1 + torch.tensor(tree_depths(p)) for n, p in zip(lengths, parents)]
         )
         masks = torch.tensor(
             [m for p in parents for m in tree_masks(p)], dtype=torch.int64
@@ -472,6 +557,7 @@ def _check_attention(
         splits,
         window,
         rope,
+        pair_merge and plan.stage("merge").tasks > plan.grid,
         num_warps=dims.NUM_WARPS,
         **({} if trees is None else {"tree_mask": masks.cuda()}),
         **extern_compile_options(),
@@ -573,7 +659,9 @@ def test_tree_attention_matches_the_math(
     depth, its window starts at its own position, and it sees the launch's
     tokens of its ancestors and itself. Two requests take different trees."""
     names = list(TREES)
-    trees = [TREES[names[(names.index(tree) + b) % len(names)]] for b in range(requests)]
+    trees = [
+        TREES[names[(names.index(tree) + b) % len(names)]] for b in range(requests)
+    ]
     _check_attention(
         length,
         window,
@@ -584,6 +672,7 @@ def test_tree_attention_matches_the_math(
         page_base=0,
         position_base=0,
         trees=trees,
+        pair_merge=True,
     )
 
 
@@ -597,10 +686,30 @@ def test_chain_shaped_tree_is_the_chain_bit_for_bit(length, window, splits, kv_d
     the tree binary on chains)."""
     chain, tree = {}, {}
     _check_attention(
-        length, window, splits, 8, 2, kv_dtype, 0, 0, trees=None, out=chain
+        length,
+        window,
+        splits,
+        8,
+        2,
+        kv_dtype,
+        0,
+        0,
+        trees=None,
+        out=chain,
+        pair_merge=True,
     )
     _check_attention(
-        length, window, splits, 8, 2, kv_dtype, 0, 0, trees=[[], []], out=tree
+        length,
+        window,
+        splits,
+        8,
+        2,
+        kv_dtype,
+        0,
+        0,
+        trees=[[], []],
+        out=tree,
+        pair_merge=True,
     )
     assert torch.equal(chain["z"], tree["z"])
     assert torch.equal(chain["k"].view(torch.uint8), tree["k"].view(torch.uint8))
@@ -626,7 +735,8 @@ def _regular_tree_verify():
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
-    "length, window, splits", [(3000, 2048, SLIDING), (2100, 2048, SLIDING), (3000, 0, FULL)]
+    "length, window, splits",
+    [(3000, 2048, SLIDING), (2100, 2048, SLIDING), (3000, 0, FULL)],
 )
 def test_tree_matches_the_regular_tree_verify_kernel(length, window, splits, kv_dtype):
     """The same tree verify through the regular path's tree kernel: its
@@ -634,7 +744,9 @@ def test_tree_matches_the_regular_tree_verify_kernel(length, window, splits, kv_
     slots), then the gated head norm, agrees with the launch's z."""
     verify = _regular_tree_verify()
     if verify is None:
-        pytest.skip("MT1_TREE_VERIFY_PY (regular-path tree_verify_attention.py) not set")
+        pytest.skip(
+            "MT1_TREE_VERIFY_PY (regular-path tree_verify_attention.py) not set"
+        )
     rows, requests = 8, 2
     out = {}
     _check_attention(
@@ -648,6 +760,7 @@ def test_tree_matches_the_regular_tree_verify_kernel(length, window, splits, kv_
         0,
         trees=[TREES["branch"], TREES["lattice"]],
         out=out,
+        pair_merge=True,
     )
     rope = window != 0
     qkvg, cs = out["qkvg"], out["cs"]
@@ -665,18 +778,22 @@ def test_tree_matches_the_regular_tree_verify_kernel(length, window, splits, kv_
         ]
     ).cuda()
     seq_lens = torch.tensor([n - 1 + rows for n in lengths], dtype=torch.int32)
-    a = verify(
-        q,
-        out["kc"],
-        out["vc"],
-        out["table"].cuda(),
-        seq_lens.cuda(),
-        out["masks"].cuda(),
-        rows,
-        HEAD**-0.5,
-        window_left=window - 1 if window else -1,
-        out_dtype=torch.bfloat16,
-    ).float().cpu()
+    a = (
+        verify(
+            q,
+            out["kc"],
+            out["vc"],
+            out["table"].cuda(),
+            seq_lens.cuda(),
+            out["masks"].cuda(),
+            rows,
+            HEAD**-0.5,
+            window_left=window - 1 if window else -1,
+            out_dtype=torch.bfloat16,
+        )
+        .float()
+        .cpu()
+    )
     gate = torch.sigmoid(qkvg[:, GATE_ROW:].float().view(-1, HEADS, HEAD))
     z = a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * gate
     got = out["z"].view(torch.bfloat16).float().view(-1, HEADS, HEAD)
@@ -694,5 +811,5 @@ def test_a_16_node_tree_attends_in_two_passes(length, window, splits, kv_dtype):
     their rows' depths and ancestor masks."""
     parents = [-1, 0, 0, 1, 1, 2, 3, 5, 4, 8, 6, 9, 9, 10, 12, 14]
     _check_attention(
-        length, window, splits, 16, 1, kv_dtype, 0, 0, trees=[parents]
+        length, window, splits, 16, 1, kv_dtype, 0, 0, trees=[parents], pair_merge=True
     )

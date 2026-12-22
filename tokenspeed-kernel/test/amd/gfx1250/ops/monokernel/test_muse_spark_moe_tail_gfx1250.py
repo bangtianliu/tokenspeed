@@ -76,12 +76,16 @@ def moe_tail_kernel(
 ):
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, 4)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    u_task, u_active = schedule.stage_task(PLAN, "unpool")
+    up_desc, up_ring = moe_tail.unpool_ring(w_post)
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
-        moe_tail.comb_stages(mb, task, pen_gain, RANK)
-    task, active = schedule.stage_task(PLAN, "unpool")
-    if active:
-        moe_tail.unpool_stage(mb, task, w_post, "unpool")
+        moe_tail.comb_stages(
+            mb, task, pen_gain, up_desc, up_ring, u_task, u_active, RANK
+        )
+    if u_active:
+        # No icache.pad here: the stage must not prefetch.
+        moe_tail.unpool_stage(mb, u_task, up_desc, up_ring, active, False, "unpool")
     task, active = schedule.stage_task(PLAN, "unr")
     if active:
         moe_tail.unr_stage(mb, task, post_gain, alpha, beta, RANK, "unr")

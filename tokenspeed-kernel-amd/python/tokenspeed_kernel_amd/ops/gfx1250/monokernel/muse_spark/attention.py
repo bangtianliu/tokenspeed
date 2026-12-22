@@ -97,6 +97,11 @@ GROUP = gl.constexpr(Q_HEADS // KV_HEADS)  # q heads a KV head: 8
 PAGE = gl.constexpr(64)  # tokens a KV page, and the keys of a step
 KV_STRIDE = KV  # cache elements a slot: its 4 KV heads
 NBUF = gl.constexpr(3)
+# A full layer reads each request's whole cache once a step (~67 MB a 131k request on a TP4 rank, FP8): loaded
+# non-temporal, as the weight streams are (gemv.WEIGHT_CACHE), so it does not evict the activations and scratch the
+# stages hand off through, nor the sliding layers' windows. A sliding layer keeps the default policy: its window is
+# read again next step, and with the weights non-temporal it can stay cached in between.
+KV_CACHE = gl.constexpr(".cs")
 # Fewest pages per split for the two-group one-pass loop (attention_stage).
 BATCH_MIN_PAGES = gl.constexpr(8)  # pages in LDS: two load while one is computed
 WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own included
@@ -112,6 +117,25 @@ GATE_COLS = gl.constexpr(QKVG - GATE_ROW)
 # 256-CTA grid for one request.
 SLIDING_SPLITS = 32
 FULL_SPLITS = 64
+# A launch of more than one request gives each request's sliding window
+# fewer splits, so its attention tasks stay on as few CTAs as one request's
+# 32 do (4 heads x 32 = 128, CTAs 0 .. 127): at 16 rows of two 8-token
+# requests, 32 splits a request put 64 of the 256 tasks on CTAs 192 .. 255
+# behind the gate's weight stream, and the merge waited on them (per-CTA
+# traces: attn END 11.6 us there vs 8.5 us on the others). The merge then
+# sums 16 partials a request, not 32: another summation order, so such
+# launches are not bit-identical to 32 splits. At least 16 (2 pages a
+# split): fewer was not measured.
+SLIDING_MIN_SPLITS = 16
+
+
+def sliding_splits(rows: int, chain: int) -> int:
+    """Splits of each request's attention on a sliding layer, in a launch of
+    ``rows`` rows of requests of ``chain`` tokens: a power of two, a
+    multiple of ``KV_HEADS``."""
+    if chain < 1 or rows < chain or rows % chain:
+        raise ValueError(f"a launch serves whole requests, got {rows} rows of {chain}")
+    return max(SLIDING_SPLITS // (rows // chain), SLIDING_MIN_SPLITS)
 
 
 def regions(splits: int) -> tuple[tuple[str, int], ...]:
@@ -122,7 +146,10 @@ def regions(splits: int) -> tuple[tuple[str, int], ...]:
         ("pflag", splits * kv),  # a flag per attn task, in its request's first row
         ("z", heads * head // 2),  # BF16 pairs
         ("qn", heads * head // 2),  # normed, rotated q: BF16 pairs (head_stage)
-        ("kvn", kv * head),  # k then v of each KV head as the cache holds them: BF16 pairs
+        (
+            "kvn",
+            kv * head,
+        ),  # k then v of each KV head as the cache holds them: BF16 pairs
     )
 
 
@@ -168,6 +195,15 @@ LATE_STAGES = ("gate", "gatec")
 # too few pages shed leaves the late splits last, too many the early ones.
 LATE_PAGES_ONE_PASS = gl.constexpr(16)
 LATE_PAGES_TWO_PASSES = gl.constexpr(13)
+
+
+@gluon.constexpr_function
+def plan_splits(plan):
+    """A request's attention splits in layer plan ``plan`` (its key): the
+    attn tasks over the requests' KV heads. Kernels take the count from the
+    plan, so a launch cannot pass one the plan was not built with."""
+    requests = schedule.rows(plan) // plan.plan.chain
+    return schedule.stage_tasks(plan, "attn") // (requests * int(KV_HEADS))
 
 
 @gluon.constexpr_function
@@ -412,7 +448,9 @@ def head_stage(
     qe = gl.arange(0, 2 * _parts(PROJ), gl.SliceLayout(0, gl.SliceLayout(1, q3)))[
         None, None, :
     ]
-    q_at = _pair_index(qj[:, :, None], qe, GATE_ROW, ((g * GROUP + hq) * HEAD)[:, :, None])
+    q_at = _pair_index(
+        qj[:, :, None], qe, GATE_ROW, ((g * GROUP + hq) * HEAD)[:, :, None]
+    )
     kw, vw, qw = _fetch(
         mb,
         proj_in,
@@ -461,11 +499,15 @@ def head_stage(
 
 
 @gluon.jit
-def _issue_page(k_cache, v_cache, table, page, last, g, k_slot, v_slot):
+def _issue_page(
+    CACHE: gl.constexpr, k_cache, v_cache, table, page, last, g, k_slot, v_slot
+):
     """Start loading logical page ``page``'s K and V tiles of KV head ``g``.
     A page past ``last`` loads ``last`` again, so that every step issues the
     same two loads and waits for the same count (its keys are masked)."""
-    _issue_physical(k_cache, v_cache, _physical(table, page, last), g, k_slot, v_slot)
+    _issue_physical(
+        CACHE, k_cache, v_cache, _physical(table, page, last), g, k_slot, v_slot
+    )
 
 
 @gluon.jit
@@ -475,18 +517,19 @@ def _physical(table, page, last):
 
 
 @gluon.jit
-def _issue_physical(k_cache, v_cache, physical, g, k_slot, v_slot):
+def _issue_physical(CACHE: gl.constexpr, k_cache, v_cache, physical, g, k_slot, v_slot):
     """Start loading physical page ``physical``'s K and V tiles of KV head
     ``g``."""
     at = physical * (PAGE * KV_STRIDE) + g * HEAD
-    _issue_tile(k_cache + at, k_slot)
-    _issue_tile(v_cache + at, v_slot)
+    _issue_tile(CACHE, k_cache + at, k_slot)
+    _issue_tile(CACHE, v_cache + at, v_slot)
 
 
 @gluon.jit
-def _issue_tile(base, buf):
+def _issue_tile(CACHE: gl.constexpr, base, buf):
     """Start loading the ``[64, 64]`` tile of one KV head's page at ``base``
-    (``KV_STRIDE`` apart a key) into ``buf``."""
+    (``KV_STRIDE`` apart a key) into ``buf``, with load cache policy ``CACHE``
+    (see KV_CACHE)."""
     desc = tdm.make_tensor_descriptor(
         base=base,
         shape=(PAGE, HEAD),
@@ -494,7 +537,7 @@ def _issue_tile(base, buf):
         block_shape=(PAGE, HEAD),
         layout=buf.type.layout,
     )
-    tdm.async_load(desc, [0, 0], buf)
+    tdm.async_load(desc, [0, 0], buf, cache_modifier=CACHE)
 
 
 @gluon.jit
@@ -653,7 +696,9 @@ def attn_stage(
     # waves, the page's two 32-key halves on the other half) pipelines its
     # pages by one (see below) and keeps one page more in the ring, so as
     # many loads stay in flight past the page it computes on.
-    PIPELINED: gl.constexpr = (PASSES == 1) & (LAYER_WINDOW == 0) & (nw == 2 * (QP // 16))
+    PIPELINED: gl.constexpr = (
+        (PASSES == 1) & (LAYER_WINDOW == 0) & (nw == 2 * (QP // 16))
+    )
     RING: gl.constexpr = NBUF + 1 if PIPELINED else NBUF
     qk_mma: gl.constexpr = _mma(QP, PAGE, nw)
     pv_mma: gl.constexpr = _mma(QP, HEAD, nw)
@@ -661,6 +706,9 @@ def attn_stage(
     k_op: gl.constexpr = gl.DotOperandLayout(1, qk_mma, 8)
     v_op: gl.constexpr = gl.DotOperandLayout(1, pv_mma, 8)
     kv_dtype: gl.constexpr = k_cache.dtype.element_ty
+    # Full layers read the cache once a step: non-temporal; a sliding
+    # window is read again next step (see KV_CACHE).
+    KVC: gl.constexpr = KV_CACHE if LAYER_WINDOW == 0 else ""
     mb.stamp(STAGE, trace.START)
     # A request's tasks interleave its KV heads in blocks (_split_of_py), so
     # CTAs that start late (_late_splits) hold the same few splits of every
@@ -692,7 +740,9 @@ def attn_stage(
         # their CTAs) and take SHED pages fewer than the others: early
         # splits E pages each, late ones E - SHED (at least 0), which still
         # cover every page.
-        SHED: gl.constexpr = LATE_PAGES_TWO_PASSES if PASSES == 2 else LATE_PAGES_ONE_PASS
+        SHED: gl.constexpr = (
+            LATE_PAGES_TWO_PASSES if PASSES == 2 else LATE_PAGES_ONE_PASS
+        )
         EARLY: gl.constexpr = SPLITS - LATE
         E = (page_hi - page_lo + LATE * SHED + SPLITS - 1) // SPLITS
         Lt = gl.maximum(E - SHED, 0)
@@ -708,7 +758,15 @@ def attn_stage(
     v_ring = gl.allocate_shared_memory(kv_dtype, [RING, PAGE, HEAD], _v_smem())
     for i in gl.static_range(RING - 1):
         _issue_page(
-            k_cache, v_cache, table, p0 + i, last, g, k_ring.index(i), v_ring.index(i)
+            KVC,
+            k_cache,
+            v_cache,
+            table,
+            p0 + i,
+            last,
+            g,
+            k_ring.index(i),
+            v_ring.index(i),
         )
 
     # The launch's k and v (16 rows: rows past C repeat C - 1) as the cache
@@ -837,6 +895,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_page(
+                    KVC,
                     k_cache,
                     v_cache,
                     table,
@@ -849,11 +908,22 @@ def attn_stage(
                 tdm.async_wait(2 * (RING - 1))
                 gl.barrier()
                 kh = (
-                    k_ring.index(b).reshape([2, HK2, HEAD]).permute([0, 2, 1]).load(k_op3b)
+                    k_ring.index(b)
+                    .reshape([2, HK2, HEAD])
+                    .permute([0, 2, 1])
+                    .load(k_op3b)
                 ).to(gl.bfloat16)
-                vh = v_ring.index(b).reshape([2, HK2, HEAD]).load(v_op3b).to(gl.bfloat16)
-                pa = gl.exp2(cdna5.wmma(q_ha, kh, gl.zeros([2, QP, HK2], gl.float32, qk3b)) * QK_SCALE)
-                pb = gl.exp2(cdna5.wmma(q_hb, kh, gl.zeros([2, QP, HK2], gl.float32, qk3b)) * QK_SCALE)
+                vh = (
+                    v_ring.index(b).reshape([2, HK2, HEAD]).load(v_op3b).to(gl.bfloat16)
+                )
+                pa = gl.exp2(
+                    cdna5.wmma(q_ha, kh, gl.zeros([2, QP, HK2], gl.float32, qk3b))
+                    * QK_SCALE
+                )
+                pb = gl.exp2(
+                    cdna5.wmma(q_hb, kh, gl.zeros([2, QP, HK2], gl.float32, qk3b))
+                    * QK_SCALE
+                )
                 if page * PAGE + PAGE > L0:
                     # Slots past L0 may hold anything, NaN included: their
                     # weights are 0, and 0 * NaN would poison the sum.
@@ -863,8 +933,12 @@ def attn_stage(
                     vh = gl.where(page * PAGE + vkeyb < L0, vh, 0.0)
                 lpa = lpa + gl.sum(pa, axis=2)
                 lpb = lpb + gl.sum(pb, axis=2)
-                acca = cdna5.wmma(gl.convert_layout(pa.to(gl.bfloat16), p_op3b), vh, acca)
-                accb = cdna5.wmma(gl.convert_layout(pb.to(gl.bfloat16), p_op3b), vh, accb)
+                acca = cdna5.wmma(
+                    gl.convert_layout(pa.to(gl.bfloat16), p_op3b), vh, acca
+                )
+                accb = cdna5.wmma(
+                    gl.convert_layout(pb.to(gl.bfloat16), p_op3b), vh, accb
+                )
             tdm.async_wait(0)
             gl.barrier()
             lp = gl.convert_layout(
@@ -928,6 +1002,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_page(
+                    KVC,
                     k_cache,
                     v_cache,
                     table,
@@ -945,7 +1020,9 @@ def attn_stage(
                     keys = (
                         k_ring.index(b).slice(hh * HK, HK).permute([1, 0]).load(k_oph)
                     ).to(gl.bfloat16)
-                    values = v_ring.index(b).slice(hh * HK, HK).load(v_op).to(gl.bfloat16)
+                    values = (
+                        v_ring.index(b).slice(hh * HK, HK).load(v_op).to(gl.bfloat16)
+                    )
                     if (page * PAGE + PAGE <= L0) & (page * PAGE >= seen_by_all):
                         # Every row sees every key of the page: no masks (most pages
                         # of a long context; the masks were about a third of a
@@ -957,13 +1034,17 @@ def attn_stage(
                             )
                     else:
                         js = page * PAGE + hh * HK + kjh
-                        valid = (js[None, :] < L0) & (js[None, :] >= row_first_h[:, None])
+                        valid = (js[None, :] < L0) & (
+                            js[None, :] >= row_first_h[:, None]
+                        )
                         # Slots past L0 may hold anything, NaN included: their
                         # weights are 0, and 0 * NaN would poison the sum.
                         values = gl.where(
                             (page * PAGE + hh * HK + vjh < L0)[:, None], values, 0.0
                         )
-                        lp, acc = _half_step(qh, keys, values, valid, lp, acc, qkh, True)
+                        lp, acc = _half_step(
+                            qh, keys, values, valid, lp, acc, qkh, True
+                        )
                         if PASSES == 2:
                             valid1 = (js[None, :] < L0) & (
                                 js[None, :] >= row_first1_h[:, None]
@@ -1028,6 +1109,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_physical(
+                    KVC,
                     k_cache,
                     v_cache,
                     physical,
@@ -1047,8 +1129,8 @@ def attn_stage(
                 gl.barrier()
                 # This page's p.v first, then the next page's q.k: the V and K
                 # operands are not live at once.
-                values3 = v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(
-                    gl.bfloat16
+                values3 = (
+                    v_ring.index(b).reshape([2, HK, HEAD]).load(v_op3).to(gl.bfloat16)
                 )
                 p3 = gl.exp2(scores3 * QK_SCALE)
                 if page * PAGE + PAGE > L0:
@@ -1110,6 +1192,7 @@ def attn_stage(
                 gl.barrier()
                 ahead = (b + RING - 1) % RING
                 _issue_page(
+                    KVC,
                     k_cache,
                     v_cache,
                     table,
@@ -1142,7 +1225,9 @@ def attn_stage(
                     values = gl.where((page * PAGE + vj < L0)[:, None], values, 0.0)
                     lp, acc = _fixed_step(q, keys, values, valid, lp, acc, qk_mma, True)
                     if PASSES == 2:
-                        valid1 = (js[None, :] < L0) & (js[None, :] >= row_first1[:, None])
+                        valid1 = (js[None, :] < L0) & (
+                            js[None, :] >= row_first1[:, None]
+                        )
                         lp1, acc1 = _fixed_step(
                             q1, keys, values, valid1, lp1, acc1, qk_mma, True
                         )
@@ -1162,6 +1247,7 @@ def attn_stage(
             gl.barrier()
             ahead = (b + RING - 1) % RING
             _issue_page(
+                KVC,
                 k_cache,
                 v_cache,
                 table,
@@ -1217,9 +1303,7 @@ def attn_stage(
     # The launch's tokens: token u is the key at L0 + u (L0 + depth(u) for a
     # tree); row t attends u <= t (a tree row: its ancestors and itself).
     own = (
-        _sees(tree_mask, base, qi_tok, kj, TREE)
-        & (kj[None, :] < C)
-        & (s == SPLITS - 1)
+        _sees(tree_mask, base, qi_tok, kj, TREE) & (kj[None, :] < C) & (s == SPLITS - 1)
     )
     cur_keys = cur_k.permute([1, 0]).load(k_op)
     cur_values = cur_v.load(v_op)
@@ -1263,6 +1347,30 @@ def merge_stage(mb, task, SPLITS: gl.constexpr, STAGE: gl.constexpr):
     projection. A lane holds a pair of columns (even and odd), as the pair
     word it puts."""
     mb.stamp(STAGE, trace.START)
+    loaded = _merge_load(mb, task, SPLITS)
+    mb.stamp(STAGE, trace.READY)
+    _merge_finish(loaded, STAGE)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def merge_pair_stage(mb, task, second, SPLITS: gl.constexpr, STAGE: gl.constexpr):
+    """:func:`merge_stage` of tasks ``task`` and ``second`` (a CTA's two
+    rounds, past 8 rows): both polls and loads before either merge, so the
+    second's latency overlaps the first's. Each head computes as alone."""
+    mb.stamp(STAGE, trace.START)
+    first_loaded = _merge_load(mb, task, SPLITS)
+    second_loaded = _merge_load(mb, second, SPLITS)
+    mb.stamp(STAGE, trace.READY)
+    _merge_finish(first_loaded, STAGE)
+    _merge_finish(second_loaded, STAGE)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _merge_load(mb, task, SPLITS: gl.constexpr):
+    """The polls and loads of merge task ``task``: returns what
+    :func:`_merge_finish` takes."""
     row, h, tok = schedule.row_task(mb.plan, task, MERGE_TASKS)
     # The splits' flags sit in the request's first row (row - tok).
     flag0 = -tok * schedule.row_pairs(mb.plan)
@@ -1291,7 +1399,16 @@ def merge_stage(mb, task, SPLITS: gl.constexpr, STAGE: gl.constexpr):
     p_lo = mb.load_words("part", part).to(gl.float32, bitcast=True)
     p_hi = mb.load_words("part", part + 1).to(gl.float32, bitcast=True)
     lse = mb.load_words("lse", s * Q_HEADS + h).to(gl.float32, bitcast=True)
-    mb.stamp(STAGE, trace.READY)
+    return mb, h, j, gk, p_lo, p_hi, lse, got_glo, got_ghi
+
+
+@gluon.jit
+def _merge_finish(loaded, STAGE: gl.constexpr):
+    """The merge and put of what :func:`_merge_load` returned."""
+    mb, h, j, gk, p_lo, p_hi, lse, got_glo, got_ghi = loaded
+    nw: gl.constexpr = gl.num_warps()
+    ml: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
+    P: gl.constexpr = gl.SliceLayout(0, ml)
     top = gl.max(lse, axis=0)
     w = gl.where(lse == float("-inf"), 0.0, gl.exp2(lse - top))
     inv_w = 1.0 / gl.sum(w, axis=0)
@@ -1311,4 +1428,3 @@ def merge_stage(mb, task, SPLITS: gl.constexpr, STAGE: gl.constexpr):
     z_hi = a_hi * inv * gl.fdiv(1.0, 1.0 + gl.exp(-gate_hi), approx=True)
     mb.stamp(STAGE, trace.COMPUTED)
     mb.put("z", h * (HEAD // 2) + j, _bf16_word(z_lo, z_hi))
-    mb.stamp(STAGE, trace.END)

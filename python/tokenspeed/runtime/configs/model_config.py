@@ -971,6 +971,13 @@ class ModelConfig:
             # draft's config has no such class: load_model_config declares
             # the field on it from its target.
             self.hf_text_config.decode_monokernel = True
+            if server_args.decode_monokernel_max_rows is not None:
+                # ServerArgs accepts the bound only for
+                # DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES (and requires it
+                # there), whose text config classes declare the field.
+                self.hf_text_config.decode_monokernel_max_rows = (
+                    server_args.decode_monokernel_max_rows
+                )
         is_qwen4_exp_model = is_qwen4_exp(self.hf_config)
         enable_ple_hot_cache = server_args.enable_ple_hot_cache and not is_draft_worker
         if enable_ple_hot_cache and (

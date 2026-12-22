@@ -57,7 +57,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, mailbox, trace
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, icache, mailbox, trace
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
     norm_scales,
     sums_index,
@@ -150,13 +150,19 @@ def _hi(word):
 
 
 @gluon.jit
-def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
+def comb_stages(
+    mb, task, pen_gain, up_desc, up_ring, up_task, up_active, RANK: gl.constexpr
+):
     """Comb1 and comb2 task ``task``: block ``task % T`` of the pooled
     columns of row ``task // T``, for ``T`` tasks a row (:func:`comb_tasks`).
 
     Args:
         pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, all 4096
             columns.
+        up_desc, up_ring: :func:`unpool_ring` of the CTA's unpool task.
+        up_task, up_active: the CTA's unpool task, and whether it has one:
+            its first weight tiles issue once comb1's inputs have arrived
+            (:func:`unpool_stage` then issues none).
     """
     mb.stamp("comb1", trace.START)
     COMB_TASKS: gl.constexpr = schedule.stage_tasks(mb.plan, "comb1") // schedule.rows(
@@ -189,6 +195,11 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
         ("rr",), (((src * TOP_K + k) * POOLED + task * COMB_COLS) // 2 + j,)
     )
     mb.stamp("comb1", trace.READY)
+    # The unpool weights stream during the rest of comb1 and comb2's wait
+    # for every comb1 task's sums; issued before the rr poll, they slowed
+    # the peers' rr stores that the poll waits for.
+    if up_active:
+        unpool_issue(up_desc, up_ring, up_task)
     lo_all = _lo(got)
     hi_all = _hi(got)
     # The rank order of the regular path's reduction: 0, then 1, ...
@@ -227,13 +238,38 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
 
 
 @gluon.jit
-def unpool_stage(mb, task, w, STAGE: gl.constexpr):
-    """Unpool task ``task``: owned hidden columns ``128 (task // 16) ..``
-    over K part ``task % 16``, for every row.
+def unpool_ring(w):
+    """The weight descriptor and LDS ring of the CTA's unpool task.
 
     Args:
         w: This rank's post-expert projection rows, BF16 ``[2048, 4096]``,
             row-major.
+    """
+    desc = gemv.weight_descriptor(w, OWNED, POOLED, POOLED, GEMV_ROWS, UBK)
+    return desc, gemv.weight_ring(desc, UBUFFERS)
+
+
+@gluon.jit
+def unpool_issue(desc, ring, task):
+    """Issue the first weight tiles of unpool task ``task``."""
+    gemv.prefetch(desc, ring, task // UKS * GEMV_ROWS, task % UKS * UK, UK // UBK)
+
+
+@gluon.jit
+def unpool_stage(
+    mb, task, desc, ring, issued, PREFETCH: gl.constexpr, STAGE: gl.constexpr
+):
+    """Unpool task ``task``: owned hidden columns ``128 (task // 16) ..``
+    over K part ``task % 16``, for every row.
+
+    Args:
+        desc, ring: :func:`unpool_ring`.
+        issued: whether :func:`unpool_issue` already ran for ``task`` (in
+            the CTA's comb1 task); otherwise it runs here.
+        PREFETCH: prefetch the stage's code (:func:`icache.ahead`). Only a
+            kernel that ends with :func:`icache.pad` may: elsewhere the
+            prefetch can reach past the code object and fault the launch,
+            whether or not the kernel set ``MODE.SCALAR_PREFETCH_EN``.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
     mb.stamp(STAGE, trace.START)
@@ -241,9 +277,15 @@ def unpool_stage(mb, task, w, STAGE: gl.constexpr):
     part = task % UKS
     n0 = blk * GEMV_ROWS
     k0 = part * UK
-    desc = gemv.weight_descriptor(w, OWNED, POOLED, POOLED, GEMV_ROWS, UBK)
-    ring = gemv.weight_ring(desc, UBUFFERS)
-    gemv.prefetch(desc, ring, n0, k0, UK // UBK)
+    if not issued:
+        unpool_issue(desc, ring, task)
+    # The stage's code prefetch, after the branch rather than before it: a
+    # block of only the prefetch and the branch is small enough for the
+    # compiler to copy into the out-of-line exit of comb's last poll, which
+    # it lays out after icache.pad, so the copy could prefetch past the code
+    # (rows 1 and 2).
+    if PREFETCH:
+        icache.ahead()
     xs = gemv.row_buffer(UBK, UK // UBK)
     # Throttle: the 256 unpool CTAs wait here for most of the expert work.
     # When cmb came from the peers, all their waves spinning on its
@@ -258,6 +300,8 @@ def unpool_stage(mb, task, w, STAGE: gl.constexpr):
     mb.stamp(STAGE, trace.READY)
     acc = gemv.gemv(xs, desc, ring, n0, k0)
     mb.stamp(STAGE, trace.COMPUTED)
+    # The partial sums go out in whole lines (gemv.line_layout).
+    acc = gl.convert_layout(acc, gemv.line_layout(gl.num_warps()))
     r, c = gemv.result_indices(acc)
     mb.put(
         "up",
@@ -266,6 +310,17 @@ def unpool_stage(mb, task, w, STAGE: gl.constexpr):
         mask=(r < R)[:, None] & (c >= 0)[None, :],
     )
     mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def wait_unpool(mb):
+    """Wave 0 waits for the last row of 32 unpool tasks, spread over the
+    column blocks and K parts, then the CTA meets at a barrier: a throttle
+    for work that should not compete with unpool's weight stream."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    lanes = gl.arange(0, 32 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
+    t = (lanes % 32) * (UNPOOL_TASKS // 32) + lanes % (UNPOOL_TASKS // 32)
+    mb.row(R - 1).pre_poll("up", t % UKS * OWNED + t // UKS * GEMV_ROWS + GEMV_ROWS - 1)
 
 
 @gluon.jit
@@ -338,7 +393,10 @@ def unr_stage(
     v = gl.arange(0, GEMV_ROWS, gl.SliceLayout(0, ul))[None, :]
     ahw = gl.convert_layout(ah.to(gl.int32, bitcast=True), gl.SliceLayout(0, ul))
     mb.put_peers(
-        "ffn", dst, AH_AT + hc0 + v + gl.zeros_like(dst), ahw[None, :] + gl.zeros_like(dst)
+        "ffn",
+        dst,
+        AH_AT + hc0 + v + gl.zeros_like(dst),
+        ahw[None, :] + gl.zeros_like(dst),
     )
     for p in gl.static_range(WORLD):
         mb.put_peer(

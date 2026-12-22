@@ -91,9 +91,7 @@ REGIONS = (
 )
 
 
-def stages(
-    bases: dict[str, int], own: bool, cont: bool
-) -> tuple[Stage, ...]:
+def stages(bases: dict[str, int], own: bool, cont: bool) -> tuple[Stage, ...]:
     """QKVG (when the launch projects its own q | k | v: ``own``) and gate,
     placed by ``bases``; with ``cont``, only the gate tasks' second halves
     (gatec, :func:`gate_cont_stage`)."""

@@ -46,7 +46,7 @@ from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention  # noqa: E402
-from tokenspeed.runtime.models import muse_spark  # noqa: E402
+from tokenspeed.runtime.models import muse_spark, muse_spark_monokernel  # noqa: E402
 from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     CHAIN_ROWS,
     HIDDEN,
@@ -63,6 +63,7 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     hands_whole_rows,
     kv_reasons,
     launch_residual,
+    launch_rows,
     layer_features,
     model_reasons,
     projection_hand_off,
@@ -121,6 +122,55 @@ def test_a_kernel_of_one_requests_rows_leaves_two_verifies_to_the_regular_path()
     assert takes(CHAIN_ROWS, 1)
     assert takes(2, 2)
     assert not takes(2 * CHAIN_ROWS, 2)
+
+
+def test_the_row_bound_is_the_server_args_where_the_kernels_serve_it(
+    monkeypatch,
+) -> None:
+    """--decode-monokernel-max-rows is the rows the layers pack for: one
+    request's or two requests' rows, refused where the layer kernel here
+    does not serve that many (the kernels' rows traits; this test stands in
+    for the GPU's)."""
+    monkeypatch.setattr(
+        muse_spark_monokernel,
+        "muse_spark_layer_rows_supported",
+        lambda rows: rows <= 16,
+    )
+    assert launch_rows(CHAIN_ROWS) == CHAIN_ROWS
+    assert launch_rows(MAX_ROWS) == MAX_ROWS
+    with pytest.raises(ValueError, match="8 or 16"):
+        launch_rows(12)
+    monkeypatch.setattr(
+        muse_spark_monokernel,
+        "muse_spark_layer_rows_supported",
+        lambda rows: rows <= 8,
+    )
+    assert launch_rows(CHAIN_ROWS) == CHAIN_ROWS
+    with pytest.raises(ValueError, match="does not serve"):
+        launch_rows(MAX_ROWS)
+
+
+def test_a_bound_of_one_requests_rows_keeps_two_verifies_regular_on_every_layer(
+    monkeypatch,
+) -> None:
+    """Layers packed under --decode-monokernel-max-rows 8 launch one
+    request's 8-token verify and two requests' decode steps, and a forward
+    of two requests' verifies (16 rows, C2) keeps the regular path on every
+    layer: the existing more-rows-than-packed case, no other branch."""
+    monkeypatch.setattr(
+        muse_spark_monokernel,
+        "muse_spark_layer_rows_supported",
+        lambda rows: rows <= 16,
+    )
+    bound = launch_rows(CHAIN_ROWS)
+    layers = {i: _fused(frozenset(), max_rows=bound) for i in range(1, 61)}
+    for fused in layers.values():
+        assert fused.max_rows == CHAIN_ROWS
+        assert takes_monokernels(8, _ctx(ForwardMode.DECODE, 1, 8), fused.max_rows)
+        assert takes_monokernels(2, _ctx(ForwardMode.DECODE, 2, 2), fused.max_rows)
+        assert not takes_monokernels(
+            2 * CHAIN_ROWS, _ctx(ForwardMode.DECODE, 2, 2 * CHAIN_ROWS), fused.max_rows
+        )
 
 
 def test_each_request_split_of_the_same_rows_compiles_ahead_once() -> None:
@@ -375,7 +425,9 @@ _GFX950_FEATURES = frozenset(
 _GFX1250_FEATURES = frozenset({"whole_rows", "whole_residual", "projection_hand_off"})
 
 
-def _fused(features: frozenset[str], scratch_pairs: int = 4096):
+def _fused(
+    features: frozenset[str], scratch_pairs: int = 4096, max_rows: int = MAX_ROWS
+):
     from tokenspeed_kernel.ops.model.muse_spark.monokernel import FusedDecodeLayer
 
     return FusedDecodeLayer(
@@ -384,7 +436,7 @@ def _fused(features: frozenset[str], scratch_pairs: int = 4096):
         scratch_pairs=scratch_pairs,
         late_weights=None,
         features=features,
-        max_rows=MAX_ROWS,
+        max_rows=max_rows,
         proj_words=2560,
     )
 
@@ -482,8 +534,9 @@ def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
     [([], 0), ([2, 31, 58], 3), ([1, 31], 0)],
     ids=["no-draft", "launches-store-taps", "a-tap-after-layer-0"],
 )
+@pytest.mark.parametrize("max_rows", [CHAIN_ROWS, MAX_ROWS])
 def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
-    monkeypatch, taps, stored
+    monkeypatch, taps, stored, max_rows
 ) -> None:
     """The model reserves its state's Iris heap buffers before the heap
     exists, and the heap is created with only those bytes on top of the
@@ -504,7 +557,7 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
             scratch_pairs=4096 + index,
             late_weights=None,
             features=_GFX950_FEATURES,
-            max_rows=MAX_ROWS,
+            max_rows=max_rows,
             proj_words=2560,
         )
     model.layers_to_capture = taps
@@ -532,6 +585,7 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
     monkeypatch.setitem(global_server_args_dict, "monokernel_stuck_record_dir", None)
     fused = {i: layer.fused for i, layer in enumerate(model.layers) if layer.fused}
     state = MuseSparkMonokernelState(fused, None, None, 0, taps)
+    assert state.max_rows == max_rows
     assert state.scratch.numel() == 4096 + 60
     assert len(state.tap_slots) == stored
     assert sum(allocated) == reserved

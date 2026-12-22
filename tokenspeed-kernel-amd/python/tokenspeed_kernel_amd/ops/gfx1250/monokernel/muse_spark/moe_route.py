@@ -28,7 +28,8 @@ post-attention norm's ``inv``: the router multiplies ``beta b g`` and
 the router waits for neither norm exchange, only for ``b``, which it sums
 itself from the ranks' o_proj partials (``red``) in rank order.
 
-* router, 32 tasks of 8 experts (past one row, 32 per pair of rows): this
+* router, 32 tasks of 8 experts (past one row, 32 per 2 rows up to 8 rows
+  and per 4 rows past, a pair of rows at a time): this
   rank's partial logits of ``alpha h g`` (at once) and of ``beta b g``,
   put into every rank's ``lg2`` and ``lg`` slots of this rank.
 * topk, 1 task per row: the rank-order sum of ``inv lg + lg2`` times ``s``
@@ -64,7 +65,17 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
 TOP_K = gl.constexpr(8)
 ROUTER_ROWS = gl.constexpr(8)  # experts a router task
 ROUTER_TASKS = gl.constexpr(EXPERTS // ROUTER_ROWS)  # 32
-ROW_PAIR = gl.constexpr(2)  # token rows a router task serves past one row
+ROW_PAIR = gl.constexpr(2)  # token rows a router pass serves past one row
+
+
+@gluon.constexpr_function
+def router_rows(rows):
+    """Token rows a router task serves past one row, in ROW_PAIR passes: 2
+    up to 8 rows, 4 past (the router's tasks then fit CTAs 0 .. 127, beside
+    the tail's; see layer._tail_and_route)."""
+    return 2 if rows <= 8 else 4
+
+
 ROUTER_SCALE = gl.constexpr(0.17677669529663687)  # output_multiplier
 LOWEST_CHOICE = gl.constexpr(-3.4028234663852886e38)  # -FLT_MAX
 
@@ -92,7 +103,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     return (
         Stage(
             "router",
-            int(ROUTER_TASKS) * (1 if rows == 1 else -(-rows // int(ROW_PAIR))),
+            int(ROUTER_TASKS) * (1 if rows == 1 else -(-rows // router_rows(rows))),
             router,
             reads=("red",),
             writes=("lg", "lg2"),
@@ -129,7 +140,7 @@ def router_stage(
     mb, task, w, pre_gain, h, alpha, beta, RANK: gl.constexpr, STAGE: gl.constexpr
 ):
     """Router task ``task``: experts ``8 (task % 32) ..`` of one row, or of
-    rows ``2 (task // 32)`` and ``+ 1`` of several.
+    rows ``n (task // 32) ..`` of several (``n``: :func:`router_rows`).
 
     Args:
         w: This rank's router columns, FP32 ``[256, 2048]``.
@@ -177,27 +188,86 @@ def _router_row(
     word = gl.sum(weights * v[None, :], axis=1).to(gl.int32, bitcast=True)
     lg_at = mb.sentinel_row("lg", 0) + RANK * EXPERTS + e
     for p in gl.static_range(WORLD):
-        mb.store_sentinel_peer_once("lg", p, lg_at, word, gl.full_like(e, 1), ROUTER_ROWS)
+        mb.store_sentinel_peer_once(
+            "lg", p, lg_at, word, gl.full_like(e, 1), ROUTER_ROWS
+        )
 
 
 @gluon.jit
 def _router_rows(
     mb, task, w, pre_gain, h, alpha, beta, RANK: gl.constexpr, STAGE: gl.constexpr
 ):
-    """:func:`router_stage` of a pair of rows. The waves split the experts
-    (one each) and the lanes the columns, so a row's sum stays within a
-    wave. The rows' b goes through LDS once."""
+    """:func:`router_stage` of :func:`router_rows` rows: a pair of rows at
+    a time (:func:`_router_pair`), the weights loaded once. The
+    waves split the experts (one each) and the lanes the columns, so a
+    row's sum stays within a wave."""
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = ROW_PAIR
     nw: gl.constexpr = gl.num_warps()
     gl.static_assert(nw == ROUTER_ROWS, "one expert a wave")
-    first = (task // ROUTER_TASKS) * ROW_PAIR
+    first = (task // ROUTER_TASKS) * router_rows(R)
     task = task % ROUTER_TASKS
     wl: gl.constexpr = gl.BlockedLayout([1, 16], [1, 32], [nw, 1], [1, 0])
     e = task * ROUTER_ROWS + gl.arange(0, ROUTER_ROWS, gl.SliceLayout(1, wl))
     k = gl.arange(0, OWNED, gl.SliceLayout(0, wl))
-    col = gl.arange(0, RP, gl.SliceLayout(0, wl))[None, :]
     weights = gl.load(w + e[:, None] * OWNED + k[None, :])
+    if router_rows(R) == RP:
+        # For one pair, allocate the b buffer after READY.
+        _router_pair(
+            mb, first, weights, e, k, pre_gain, h, alpha, beta, None, True, RANK, STAGE
+        )
+    else:
+        flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+        b_smem = gl.allocate_shared_memory(gl.float32, [RP * OWNED], flat)
+        # A runtime loop: unrolled, the second pass's loads were hoisted
+        # into the first (VGPRs 330 -> 512 at 16 rows).
+        for q in range(router_rows(R) // RP):
+            if q > 0:
+                # The waves are done reading the last pair's b.
+                gemv.lds_barrier()
+            _router_pair(
+                mb,
+                first + q * RP,
+                weights,
+                e,
+                k,
+                pre_gain,
+                h,
+                alpha,
+                beta,
+                b_smem,
+                q == 0,
+                RANK,
+                STAGE,
+            )
+
+
+@gluon.jit
+def _router_pair(
+    mb,
+    first,
+    weights,
+    e,
+    k,
+    pre_gain,
+    h,
+    alpha,
+    beta,
+    b_smem,
+    STAMP,
+    RANK: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Rows ``first`` and ``+ 1`` of :func:`_router_rows`: their logits to
+    every rank's ``lg2`` and ``lg``. The rows' b goes through ``b_smem``
+    once (``b_smem``, or None: a buffer of its own). The gain products
+    are loaded a pass (held across both passes they spill at 16 rows).
+    ``STAMP``: stamp READY once the b words landed."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = ROW_PAIR
+    nw: gl.constexpr = gl.num_warps()
+    wl: gl.constexpr = gl.BlockedLayout([1, 16], [1, 32], [nw, 1], [1, 0])
+    col = gl.arange(0, RP, gl.SliceLayout(0, wl))[None, :]
     gain = gl.load(pre_gain + k)
     ag = gl.load(alpha + k) * gain
     bg = gl.load(beta + k) * gain
@@ -221,9 +291,11 @@ def _router_rows(
         None, None, :
     ]
     lo, hi = _owned_b(mb, gl.minimum(first + br, R - 1), bs, bj, RANK)
-    mb.stamp(STAGE, trace.READY)
-    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    b_smem = gl.allocate_shared_memory(gl.float32, [RP * OWNED], flat)
+    if STAMP:
+        mb.stamp(STAGE, trace.READY)
+    if b_smem is None:
+        flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+        b_smem = gl.allocate_shared_memory(gl.float32, [RP * OWNED], flat)
     b_smem.store(gl.reshape(gl.join(lo, hi), [RP * OWNED]))
     gemv.lds_barrier()
     lg = gl.zeros([ROUTER_ROWS, RP], gl.float32, wl)

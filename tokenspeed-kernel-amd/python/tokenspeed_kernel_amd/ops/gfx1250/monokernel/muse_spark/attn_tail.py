@@ -32,11 +32,11 @@ the MoE tail and the router (its slice of their weights).
   rounded to BF16 like the regular path's partial. A whole block is 512
   KiB, which one CTA streams at its own bandwidth (~8 us, most of it after
   ``z`` lands, as its ring holds a quarter); a K quarter of 128 KiB fits
-  the ring before ``z`` lands. Parts 1 .. ``ksplit - 1`` put FP32 partial
-  sums into this rank's ``op``; part 0 adds them in part order, then puts
-  the block's columns of every row into every rank's ``red`` slot of this
-  rank (four times the puts of a reduce-scatter, for two fabric round
-  trips fewer).
+  the ring before ``z`` lands. Every part puts its FP32 partial sums into
+  this rank's ``op``; then part ``k`` adds the parts in part order for the
+  ``k``-th share of the block's columns and puts that share of every row
+  into every rank's ``red`` slot of this rank (four times the puts of a
+  reduce-scatter, for two fabric round trips fewer).
 * tail1, tail2, the same tasks (16 a row of 512 columns up to 8 rows, 8 of
   1024 past them, :func:`tail_tasks`: the router keeps its CTAs):
 
@@ -72,7 +72,7 @@ OPROJ_COLS = GEMV_ROWS  # 128 output columns a task
 OPROJ_BLOCKS = gl.constexpr(HIDDEN // OPROJ_COLS)  # 64
 MAX_KSPLIT = gl.constexpr(4)
 BK = gl.constexpr(128)
-BUFFERS = gl.constexpr(4)
+BUFFERS = gl.constexpr(6)
 SUMS = gl.constexpr(4)  # partial sums a tail task puts (see tail_stages)
 
 PEERS = ("red",)
@@ -88,8 +88,8 @@ def tail_tasks(rows: int) -> int:
 def regions() -> tuple[tuple[str, int], ...]:
     world, owned = int(WORLD), int(OWNED)
     return (
-        # FP32 o_proj partials of K quarters 1 .. 3 [quarter - 1][column]
-        ("op", (int(MAX_KSPLIT) - 1) * int(HIDDEN)),
+        # FP32 o_proj partials of the K parts [part][column]
+        ("op", int(MAX_KSPLIT) * int(HIDDEN)),
         ("red", world * int(HIDDEN) // 2),  # BF16 pairs [source rank][column]
         ("ss1", int(MAX_TAIL_TASKS) * int(SUMS)),  # FP32 partial sums [task][sum]
         ("hp", owned),  # FP32 owned slice of the residual after attention (h')
@@ -105,7 +105,7 @@ def stages(bases: dict[str, int], rows: int, ksplit: int) -> tuple[Stage, ...]:
     oproj, tail = placement(bases, ("oproj", "tail"))
     tasks = tail_tasks(rows) * rows
     return (
-        # Quarter-0 tasks read the op of the other quarters of the stage.
+        # A block's K-part tasks read each other's op.
         Stage(
             "oproj",
             int(OPROJ_BLOCKS) * ksplit,
@@ -145,23 +145,70 @@ def oproj_stage(mb, task, w, RANK: gl.constexpr, STAGE: gl.constexpr):
     mb.stamp(STAGE, trace.READY)
     out = gemv.gemv(xs, desc, ring, n0, k0)  # FP32 [16, 128]
     mb.stamp(STAGE, trace.COMPUTED)
-    rr, cc = gemv.result_indices(out)
-    rr = rr[:, None]
-    at_op = mb.row_offset(gl.minimum(rr, R - 1)) + n0 + cc[None, :]
     if OPROJ_KSPLIT == 1:
         _put_red(mb, out, blk, RANK)
-    elif kq != 0:
+    else:
+        # The partial sums go out in whole lines (gemv.line_layout).
+        out = gl.convert_layout(out, gemv.line_layout(gl.num_warps()))
+        rr, cc = gemv.result_indices(out)
+        rr = rr[:, None]
         mb.put(
             "op",
-            at_op + (kq - 1) * HIDDEN,
+            mb.row_offset(gl.minimum(rr, R - 1)) + kq * HIDDEN + n0 + cc[None, :],
             out.to(gl.int32, bitcast=True),
             mask=(rr < R) & (cc[None, :] >= 0),
         )
-    else:
-        for q in gl.static_range(1, OPROJ_KSPLIT):
-            out += mb.poll("op", at_op + (q - 1) * HIDDEN).to(gl.float32, bitcast=True)
-        _put_red(mb, out, blk, RANK)
+        _reduce_part(mb, n0 + kq * (OPROJ_COLS // OPROJ_KSPLIT), OPROJ_KSPLIT, RANK)
     mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _reduce_part(mb, n0, KSPLIT: gl.constexpr, RANK: gl.constexpr):
+    """Columns ``n0 ..`` (a ``1 / KSPLIT`` share of a block) of every row:
+    the K parts' FP32 partials from ``op`` added in part order, rounded to
+    BF16 and put into every rank's ``red`` slot of this rank. Each part's
+    task reduces its own share, so a task polls a quarter of the block (a
+    single reducing task polled the whole block, ~2-4 us on one GPU)."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    nw: gl.constexpr = gl.num_warps()
+    PAIRS: gl.constexpr = OPROJ_COLS // KSPLIT // 2
+    # [row, pair, element]: a row's pairs over 16 lanes, the pair's two
+    # columns in one thread.
+    lay: gl.constexpr = gl.BlockedLayout([1, 1, 2], [2, 16, 1], [nw, 1, 1], [2, 1, 0])
+    r = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, gl.SliceLayout(2, lay)))
+    p = gl.arange(0, PAIRS, gl.SliceLayout(0, gl.SliceLayout(2, lay)))
+    e = gl.arange(0, 2, gl.SliceLayout(0, gl.SliceLayout(1, lay)))
+    at = (
+        mb.row_offset(gl.minimum(r, R - 1))[:, None, None]
+        + n0
+        + 2 * p[None, :, None]
+        + e[None, None, :]
+    )
+    if KSPLIT == 2:
+        got = mb.poll_many(("op", "op"), (at, at + HIDDEN))
+    else:
+        got = mb.poll_many(
+            ("op", "op", "op", "op"),
+            (at, at + HIDDEN, at + 2 * HIDDEN, at + 3 * HIDDEN),
+        )
+    total = got[0].to(gl.float32, bitcast=True)
+    for q in gl.static_range(1, KSPLIT):
+        total += got[q].to(gl.float32, bitcast=True)
+    lo, hi = gl.split(total.to(gl.bfloat16))
+    word = (lo.to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
+        hi.to(gl.int16, bitcast=True).to(gl.int32) << 16
+    )
+    wl: gl.constexpr = word.type.layout
+    r2 = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, wl))[:, None]
+    p2 = gl.arange(0, PAIRS, gl.SliceLayout(0, wl))[None, :]
+    for q in gl.static_range(WORLD):
+        mb.put_peer(
+            "red",
+            q,
+            mb.row_offset(gl.minimum(r2, R - 1)) + RANK * (HIDDEN // 2) + n0 // 2 + p2,
+            word,
+            mask=(r2 < R) & (p2 >= 0),
+        )
 
 
 @gluon.jit

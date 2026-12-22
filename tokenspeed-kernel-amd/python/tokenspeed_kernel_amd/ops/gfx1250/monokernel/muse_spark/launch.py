@@ -30,8 +30,7 @@ import re
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache, mailbox
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     dims,
@@ -498,7 +497,6 @@ def launch_gluon_muse_spark_layer_gfx1250(
         None if warm_next is None else warm_next.qkvg,
         plan.key,
         weights.rank,
-        attention.FULL_SPLITS if weights.full else attention.SLIDING_SPLITS,
         0 if weights.full else layer.WINDOW,
         # The sliding layers rotate q and k; the full-attention ones are NoPE.
         not weights.full,

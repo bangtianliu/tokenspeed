@@ -241,6 +241,11 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
 )
+# Checkpoint architectures whose decode monokernels take an explicit row
+# bound (--decode-monokernel-max-rows): the most rows a launch serves, a
+# measured per-hardware choice. Above it a forward keeps the regular path.
+DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
+DECODE_MONOKERNEL_ROW_BOUNDS = (8, 16)
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 # Target architectures whose MTP drafts take --speculative-draft-lm-head-
@@ -286,6 +291,41 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
         f"--decode-monokernel: no decode monokernel for {architectures or 'this model'} "
         f"(models with one: {', '.join(DECODE_MONOKERNEL_ARCHITECTURES)})"
     )
+
+
+def decode_monokernel_max_rows_refusal(
+    architectures: list[str], decode_monokernel: bool, max_rows: int | None
+) -> str | None:
+    """Why ``--decode-monokernel-max-rows`` (``max_rows``, None when not
+    given) does not fit a checkpoint of ``architectures`` under
+    ``--decode-monokernel`` (``decode_monokernel``), or None when it does: a
+    DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES checkpoint with the switch
+    needs it, anything else must not get it. The kernels' own limit is
+    checked where the layers are packed."""
+    bounded = any(a in DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES for a in architectures)
+    if max_rows is None:
+        if decode_monokernel and bounded:
+            return (
+                "--decode-monokernel for "
+                f"{', '.join(DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES)} requires "
+                "--decode-monokernel-max-rows "
+                f"{{{','.join(str(r) for r in DECODE_MONOKERNEL_ROW_BOUNDS)}}}"
+            )
+        return None
+    if not decode_monokernel:
+        return "--decode-monokernel-max-rows applies only with --decode-monokernel"
+    if not bounded:
+        return (
+            f"--decode-monokernel-max-rows: {architectures or 'this model'} has "
+            "no row bound (models with one: "
+            f"{', '.join(DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES)})"
+        )
+    if max_rows not in DECODE_MONOKERNEL_ROW_BOUNDS:
+        return (
+            f"--decode-monokernel-max-rows {max_rows}: one of "
+            f"{', '.join(str(r) for r in DECODE_MONOKERNEL_ROW_BOUNDS)}"
+        )
+    return None
 
 
 def draft_quantization_refusal(
@@ -824,6 +864,10 @@ class ServerArgs:
     # Run each decoder layer's small decode steps as one persistent
     # monokernel launch (DECODE_MONOKERNEL_ARCHITECTURES). Off by default.
     decode_monokernel: bool = False
+    # The most token rows a decode monokernel launch serves
+    # (DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES): required with
+    # --decode-monokernel for those, refused otherwise.
+    decode_monokernel_max_rows: int | None = None
     # A directory for each rank's decode monokernel stuck-poll record file
     # (None: the records stay in pinned memory).
     monokernel_stuck_record_dir: str | None = None
@@ -1410,6 +1454,12 @@ class ServerArgs:
             )
         if self.decode_monokernel and architectures is not None:
             refusal = decode_monokernel_refusal(architectures)
+            if refusal is not None:
+                raise ValueError(refusal)
+        if architectures is not None:
+            refusal = decode_monokernel_max_rows_refusal(
+                architectures, self.decode_monokernel, self.decode_monokernel_max_rows
+            )
             if refusal is not None:
                 raise ValueError(refusal)
         if architectures is not None:
@@ -5463,6 +5513,21 @@ class ServerArgs:
                 )
                 + "); every other draft keeps the regular path. Other steps "
                 "keep the regular path."
+            ),
+        )
+        parser.add_argument(
+            "--decode-monokernel-max-rows",
+            type=int,
+            choices=DECODE_MONOKERNEL_ROW_BOUNDS,
+            default=ServerArgs.decode_monokernel_max_rows,
+            help=(
+                "The most token rows one decode monokernel launch serves "
+                "(two requests' 8-token verifies are 16 rows): a forward of "
+                "more rows runs every layer on the regular path. Required "
+                "with --decode-monokernel for "
+                f"{', '.join(DECODE_MONOKERNEL_ROW_BOUND_ARCHITECTURES)}, "
+                "refused for other models and above what the kernels serve "
+                "on this hardware; measured per hardware."
             ),
         )
         parser.add_argument(

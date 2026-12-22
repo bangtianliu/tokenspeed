@@ -82,22 +82,39 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
 
 
 @gluon.jit
-def pool_stage(mb, task, w, STAGE: gl.constexpr):
-    """Pool task ``task``: pooled columns ``128 (task // 8) ..`` of this
-    rank over K eighth ``task % 8``, for every row.
+def pool_ring(w):
+    """The descriptor and LDS ring of the pool tasks' weights, for
+    :func:`pool_prefetch` and :func:`pool_stage`.
 
     Args:
         w: This rank's pooler rows, BF16 ``[1024, 8192]``, row-major.
     """
+    desc = gemv.weight_descriptor(w, POOL_ROWS, HIDDEN, HIDDEN, GEMV_ROWS, BK)
+    return desc, gemv.weight_ring(desc, BUFFERS)
+
+
+@gluon.jit
+def pool_prefetch(task, desc, ring):
+    """Issue pool task ``task``'s weight loads, its whole K eighth (nothing
+    waits). The CTA issues them before its attention tail tasks, while HBM
+    is idle (the tail moves no weights): issued at the pool task's start,
+    the 256 KiB were still landing when xin did."""
+    gemv.prefetch(
+        desc, ring, task // KSPLIT * GEMV_ROWS, task % KSPLIT * KCHUNK, KCHUNK // BK
+    )
+
+
+@gluon.jit
+def pool_stage(mb, task, desc, ring, STAGE: gl.constexpr):
+    """Pool task ``task`` after :func:`pool_prefetch`: pooled columns
+    ``128 (task // 8) ..`` of this rank over K eighth ``task % 8``, for
+    every row."""
     R: gl.constexpr = schedule.rows(mb.plan)
     mb.stamp(STAGE, trace.START)
     blk = task // KSPLIT
     eighth = task % KSPLIT
     n0 = blk * GEMV_ROWS
     k0 = eighth * KCHUNK
-    desc = gemv.weight_descriptor(w, POOL_ROWS, HIDDEN, HIDDEN, GEMV_ROWS, BK)
-    ring = gemv.weight_ring(desc, BUFFERS)
-    gemv.prefetch(desc, ring, n0, k0, KCHUNK // BK)
     xs = gemv.row_buffer(BK, KCHUNK // BK)
     gemv.store_pair_rows(xs, mb, "xin", k0)
     gemv.lds_barrier()
@@ -134,10 +151,21 @@ def pred_stage(mb, task, RANK: gl.constexpr, STAGE: gl.constexpr):
     col = blk * GEMV_ROWS + 2 * p[None, :, None] + e[None, None, :]
     got = mb.poll("pp", s[:, None, None] * POOL_ROWS + col)
     mb.stamp(STAGE, trace.READY)
-    parts = got.to(gl.float32, bitcast=True)
-    total = gl.sum(gl.where(s[:, None, None] == 0, parts, 0.0), axis=0)
+    # The sum runs over the eighths, which the poll's layout spreads over the
+    # waves: summed there, each of the KSPLIT masked sums below was a
+    # cross-wave reduction through LDS behind barriers (~1.4 us at 8 and 16
+    # rows). One exchange gives a thread all eighths of
+    # its pairs, and the same sums run in its registers: each is one eighth
+    # plus zeros, so the bits are those of the cross-wave sums.
+    tl: gl.constexpr = gl.BlockedLayout(
+        [KSPLIT, 1, 2], [1, 32, 1], [1, nw, 1], [2, 1, 0]
+    )
+    parts = gl.convert_layout(got.to(gl.float32, bitcast=True), tl)
+    st = gl.arange(0, KSPLIT, gl.SliceLayout(1, gl.SliceLayout(2, tl)))[:, None, None]
+    total = gl.sum(gl.where(st == 0, parts, 0.0), axis=0)
     for k in gl.static_range(1, KSPLIT):
-        total += gl.sum(gl.where(s[:, None, None] == k, parts, 0.0), axis=0)
+        total += gl.sum(gl.where(st == k, parts, 0.0), axis=0)
+    total = gl.convert_layout(total, gl.SliceLayout(0, pl))
     lo, hi = gl.split(total.to(gl.bfloat16))
     word = (lo.to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
         hi.to(gl.int16, bitcast=True).to(gl.int32) << 16
