@@ -148,7 +148,9 @@ class PrepTape:
         self._keepalive: list[torch.Tensor] = []
         self._descs: torch.Tensor | tuple[torch.Tensor, ...] | None = None
         if regs_dev is None:
-            regs_dev = torch.zeros(self.NUM_REGS, dtype=torch.int64, device=self._device)
+            regs_dev = torch.zeros(
+                self.NUM_REGS, dtype=torch.int64, device=self._device
+            )
         elif (
             regs_dev.dtype != torch.int64
             or regs_dev.shape != (self.NUM_REGS,)

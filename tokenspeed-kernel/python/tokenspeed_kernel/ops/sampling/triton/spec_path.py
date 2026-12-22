@@ -488,9 +488,9 @@ def _dflash2_score_edges_kernel(
         acc = tl.dot(ph, tl.trans(succ), acc)
 
     unary_base = b * unary_stride_b + l * unary_stride_l
-    unary = tl.load(
-        unary_logits_ptr + unary_base + c_offs, mask=mask_c, other=0.0
-    ).to(tl.float32)
+    unary = tl.load(unary_logits_ptr + unary_base + c_offs, mask=mask_c, other=0.0).to(
+        tl.float32
+    )
     scores = unary[None, :] + acc.to(tl.bfloat16).to(tl.float32)
 
     out_base = pid * (TOP_K * TOP_K)

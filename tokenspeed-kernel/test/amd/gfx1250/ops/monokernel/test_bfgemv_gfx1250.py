@@ -120,7 +120,9 @@ def stage2_kernel(
     _store_rows(h, x_smem, rows, K, BK)
     acc = _chain(desc, w_ring, x_smem, n0, K // BK, BK).to(gl.bfloat16)
     ri, ci = bfgemv.result_indices(acc)
-    gl.store(out + ri[:, None] * HIDDEN + n0 + ci[None, :], acc, mask=(ri < rows)[:, None])
+    gl.store(
+        out + ri[:, None] * HIDDEN + n0 + ci[None, :], acc, mask=(ri < rows)[:, None]
+    )
 
 
 def _regular(x, w13, w2, topk_ids):
@@ -170,8 +172,16 @@ def test_bf16_expert_steps_match_the_regular_stages_bitwise(inter, tokens):
     hidden, experts, top_k = 4096, 256, 8
     g = torch.Generator().manual_seed(tokens * 131 + inter)
     x = (torch.randn(tokens, hidden, generator=g) * 2).to(torch.bfloat16).cuda()
-    w13 = (torch.randn(experts, 2 * inter, hidden, generator=g) / 32).to(torch.bfloat16).cuda()
-    w2 = (torch.randn(experts, hidden, inter, generator=g) / 16).to(torch.bfloat16).cuda()
+    w13 = (
+        (torch.randn(experts, 2 * inter, hidden, generator=g) / 32)
+        .to(torch.bfloat16)
+        .cuda()
+    )
+    w2 = (
+        (torch.randn(experts, hidden, inter, generator=g) / 16)
+        .to(torch.bfloat16)
+        .cuda()
+    )
     topk_ids = torch.stack(
         [torch.randperm(experts, generator=g)[:top_k] for _ in range(tokens)]
     ).to(torch.int32)
@@ -185,12 +195,24 @@ def test_bf16_expert_steps_match_the_regular_stages_bitwise(inter, tokens):
         # The task multiplies every row of the launch, as a slot does; only
         # the rows that picked the expert are compared.
         h = torch.empty(16, inter, device="cuda", dtype=torch.bfloat16)
-        stage1_kernel[(inter // 128,)](x, w13, h, expert, tokens, inter, hidden, 128, 128, 4, num_warps=8)
+        stage1_kernel[(inter // 128,)](
+            x, w13, h, expert, tokens, inter, hidden, 128, 128, 4, num_warps=8
+        )
         assert torch.equal(h[tok], intermediate[routes]), expert
         # Stage 2 of those rows' intermediates (as ex2 gathers them).
         rows_h = intermediate[routes].contiguous()
         y = torch.empty(16, hidden, device="cuda", dtype=torch.bfloat16)
         stage2_kernel[(hidden // 128,)](
-            rows_h, w2, y, expert, rows_h.shape[0], hidden, inter, 128, 128, 4, num_warps=8
+            rows_h,
+            w2,
+            y,
+            expert,
+            rows_h.shape[0],
+            hidden,
+            inter,
+            128,
+            128,
+            4,
+            num_warps=8,
         )
         assert torch.equal(y[: rows_h.shape[0]], outputs[routes]), expert

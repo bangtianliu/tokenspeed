@@ -61,7 +61,9 @@ def acc_layout(bn, num_warps):
     more columns a wave owns, the fewer times the CTA reads the rows."""
     slices = bn // (16 * num_warps)
     if slices * 16 * num_warps != bn or slices & (slices - 1):
-        raise ValueError(f"{bn} columns are not a power of two 16-column slices a wave of {num_warps}")
+        raise ValueError(
+            f"{bn} columns are not a power of two 16-column slices a wave of {num_warps}"
+        )
     return gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,

@@ -30,9 +30,7 @@ import torch.nn.functional as F
 
 def _kernel_test_utils():
     kernel_test_dir = os.path.join(
-        os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        ),
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "tokenspeed-kernel",
         "test",
     )
@@ -78,9 +76,7 @@ def _reference_prepare(
 
 @pytest.mark.parametrize("hidden", [4096, 8192])
 @pytest.mark.parametrize("rows", [1, 2, 8, 16])
-def test_dflash2_grouped_conv_prepare_cpu_block_k128_ulp_bound(
-    hidden: int, rows: int
-):
+def test_dflash2_grouped_conv_prepare_cpu_block_k128_ulp_bound(hidden: int, rows: int):
     """CPU check of BLOCK_K=128 FP32-accumulated BF16-rounded K-reduction
     reordering vs torch matmul: <= 1 BF16 ulp on coeff_side1 and <= 2 BF16 ulp
     on convolved output."""
@@ -88,7 +84,10 @@ def test_dflash2_grouped_conv_prepare_cpu_block_k128_ulp_bound(
     taps, group_size, block_size = 3, 128, 8
     num_groups = hidden // group_size
     x = torch.randn((rows, hidden), dtype=torch.bfloat16, generator=g) * 0.1
-    w = torch.randn((2 * taps * num_groups, hidden), dtype=torch.bfloat16, generator=g) * 0.1
+    w = (
+        torch.randn((2 * taps * num_groups, hidden), dtype=torch.bfloat16, generator=g)
+        * 0.1
+    )
     base = torch.randn((taps, hidden), dtype=torch.bfloat16, generator=g) * 0.1
 
     want_y, want_c1 = _reference_prepare(x, w, base, block_size, group_size)
@@ -134,20 +133,28 @@ def test_dflash2_grouped_conv_prepare_gpu_matches_reference_no_recompile(
     g = torch.Generator(device=device).manual_seed(404 + hidden)
     taps, group_size, block_size = 3, 128, 8
     num_groups = hidden // group_size
-    w = torch.randn(
-        (2 * taps * num_groups, hidden), dtype=torch.bfloat16, device=device, generator=g
-    ) * 0.1
-    base = torch.randn(
-        (taps, hidden), dtype=torch.bfloat16, device=device, generator=g
-    ) * 0.1
+    w = (
+        torch.randn(
+            (2 * taps * num_groups, hidden),
+            dtype=torch.bfloat16,
+            device=device,
+            generator=g,
+        )
+        * 0.1
+    )
+    base = (
+        torch.randn((taps, hidden), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.1
+    )
 
     def check(rows: int):
-        x = torch.randn(
-            (rows, hidden), dtype=torch.bfloat16, device=device, generator=g
-        ) * 0.1
-        got_y, got_c1 = dflash2_grouped_conv_prepare(
-            x, w, base, block_size, group_size
+        x = (
+            torch.randn(
+                (rows, hidden), dtype=torch.bfloat16, device=device, generator=g
+            )
+            * 0.1
         )
+        got_y, got_c1 = dflash2_grouped_conv_prepare(x, w, base, block_size, group_size)
         want_y, want_c1 = _reference_prepare(x, w, base, block_size, group_size)
         torch.testing.assert_close(got_c1, want_c1, rtol=1e-2, atol=2e-2)
         torch.testing.assert_close(got_y, want_y, rtol=1e-2, atol=2e-2)

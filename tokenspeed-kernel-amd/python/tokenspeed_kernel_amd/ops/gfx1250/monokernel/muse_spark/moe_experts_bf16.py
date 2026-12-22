@@ -58,7 +58,10 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     POOLED,
     PRE_EPS,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.moe_experts import (
+
+# The BF16 stages reuse the slot table and call _picked_rows with
+# ROWS_IN_THREAD disabled, the measured layout for these experts.
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.moe_experts import (  # noqa: F401
     EX2_LANES,
     EX2_N,
     EX2_TASKS,
@@ -72,13 +75,12 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.moe_experts import 
     _lane_table,
     _lane_table_load,
     _lane_table_store,
-    # Called with ROWS_IN_THREAD False: BF16 experts were not measured with it.
     _picked_rows,
     _picks_buffer,
     _poll_slots,
     _rows_of,
     _xq_with_lane_table,
-    slot_table_stage,  # noqa: F401  (this module's slt stage: the same table)
+    slot_table_stage,
 )
 
 # A task's intermediate columns (ex1).

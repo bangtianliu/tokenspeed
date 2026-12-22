@@ -597,7 +597,9 @@ def _vocab_topk_merge_verify_stop_kernel(
             NUM_DRAFT_TOKENS,
         )
         row_b = base + (length - 1).to(tl.int64)
-        pair_b = pairs_ptr + row_b * stride_row64 + rank_idx.to(tl.int64) * stride_rank64
+        pair_b = (
+            pairs_ptr + row_b * stride_row64 + rank_idx.to(tl.int64) * stride_rank64
+        )
         # A zero-length row has no bonus token. Its index would be -1
         # on the first request, even when the outputs are all masked.
         has_bonus = rank_valid & (length > 0)
@@ -607,7 +609,9 @@ def _vocab_topk_merge_verify_stop_kernel(
         key_b = tl.where(rank_valid, key_b, -1)
         best_key_b = tl.max(key_b, axis=0)
         win_b = rank_valid & (key_b == best_key_b)
-        win_b_nan = tl.max(tl.where(win_b, (val_b != val_b).to(tl.int32), 0), axis=0) != 0
+        win_b_nan = (
+            tl.max(tl.where(win_b, (val_b != val_b).to(tl.int32), 0), axis=0) != 0
+        )
         win_b_tok = tl.sum(tl.where(win_b, tok_b, 0.0).to(tl.int32), axis=0)
         synth_target = tl.where(win_b_nan, -1, win_b_tok)
 

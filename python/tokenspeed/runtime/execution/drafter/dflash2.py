@@ -297,9 +297,7 @@ class DFlash2(DFlash):
             anchor_token_ids = (
                 prepared_anchor_ids
                 if prepared_anchor_ids is not None
-                else block_ids[:, 0]
-                .to(torch.int64)
-                .clamp(0, self.draft_vocab_size - 1)
+                else block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
             )
             candidate_ids, unary_logits = self._compute_candidates(
                 hidden_states.reshape(-1, self.hidden_size)

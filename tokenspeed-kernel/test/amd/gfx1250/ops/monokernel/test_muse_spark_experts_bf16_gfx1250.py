@@ -61,10 +61,7 @@ WORLD, POOLED, INTER, EXPERTS, TOP_K = 4, 4096, 1024, 256, 8
 
 
 @gluon.jit
-def experts_bf16_kernel(
-    scratch, step, bases, w13, w2, w13_we, w2_we, pre_gain,
-    PLAN: gl.constexpr, RANK: gl.constexpr,
-):  # fmt: skip
+def experts_bf16_kernel(scratch, step, bases, w13, w2, w13_we, w2_we, pre_gain, PLAN: gl.constexpr, RANK: gl.constexpr,):  # fmt: skip
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "slt")

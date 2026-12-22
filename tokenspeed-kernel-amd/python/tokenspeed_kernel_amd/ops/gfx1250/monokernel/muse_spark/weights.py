@@ -321,7 +321,9 @@ def pack_layer(
     own = slice(rank * OWNED, (rank + 1) * OWNED)
     if not sharded:
         shards = pool.split(POOL_OWNED)
-        pool = shards[rank] if world == 4 else torch.cat((shards[rank], shards[rank ^ 4]))
+        pool = (
+            shards[rank] if world == 4 else torch.cat((shards[rank], shards[rank ^ 4]))
+        )
     return LayerWeights(
         world=world,
         rank=rank,

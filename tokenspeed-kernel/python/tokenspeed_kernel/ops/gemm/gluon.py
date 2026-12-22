@@ -2049,13 +2049,13 @@ if platform.is_cdna5:
         gluon_wmma_dense_gemv_silu_and_mul_num_counters_gfx1250 as _wmma_dense_gemv_silu_and_mul_counters_gfx1250,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        supports_gluon_grouped_mm_a16w16_fp8_gfx1250 as _supports_grouped_mm_a16w16_fp8_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_silu_and_mul_gfx1250 as _supports_mm_a16w16_silu_and_mul_gfx1250,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         supports_gluon_wmma_dense_gemv_silu_and_mul_gfx1250 as _supports_wmma_dense_gemv_silu_and_mul_gfx1250,
-    )
-    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
-        supports_gluon_grouped_mm_a16w16_fp8_gfx1250 as _supports_grouped_mm_a16w16_fp8_gfx1250,
     )
 
     # Rows and columns where the dense WMMA GEMM beat hipBLASLt (torch.mm) in

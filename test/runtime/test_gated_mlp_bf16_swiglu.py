@@ -25,6 +25,8 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, Platform, PlatformInfo
+
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.linear import (
     MergedColumnParallelLinear,
@@ -32,7 +34,6 @@ from tokenspeed.runtime.layers.linear import (
 )
 from tokenspeed.runtime.layers.mlp import GatedMLP, GatedMLPFusion
 from tokenspeed.runtime.utils.env import global_server_args_dict
-from tokenspeed_kernel.platform import ArchVersion, Platform, PlatformInfo
 
 
 def _platform_info(*, is_cdna5: bool) -> PlatformInfo:
@@ -102,18 +103,139 @@ def _build_gated_mlp(
     ),
     [
         # Drafter TP1 & TP8 served layouts on gfx1250 -> BF16_GEMM_SWIGLU
-        (8192, 4096, False, torch.bfloat16, True, 1, 0, "default", None, GatedMLPFusion.BF16_GEMM_SWIGLU),
-        (8192, 3072, False, torch.bfloat16, True, 1, 0, "default", None, GatedMLPFusion.BF16_GEMM_SWIGLU),
-        (8192, 16384, False, torch.bfloat16, True, 8, 3, "default", None, GatedMLPFusion.BF16_GEMM_SWIGLU),
-        (8192, 12288, False, torch.bfloat16, True, 8, 3, "default", None, GatedMLPFusion.BF16_GEMM_SWIGLU),
+        (
+            8192,
+            4096,
+            False,
+            torch.bfloat16,
+            True,
+            1,
+            0,
+            "default",
+            None,
+            GatedMLPFusion.BF16_GEMM_SWIGLU,
+        ),
+        (
+            8192,
+            3072,
+            False,
+            torch.bfloat16,
+            True,
+            1,
+            0,
+            "default",
+            None,
+            GatedMLPFusion.BF16_GEMM_SWIGLU,
+        ),
+        (
+            8192,
+            16384,
+            False,
+            torch.bfloat16,
+            True,
+            8,
+            3,
+            "default",
+            None,
+            GatedMLPFusion.BF16_GEMM_SWIGLU,
+        ),
+        (
+            8192,
+            12288,
+            False,
+            torch.bfloat16,
+            True,
+            8,
+            3,
+            "default",
+            None,
+            GatedMLPFusion.BF16_GEMM_SWIGLU,
+        ),
         # Unsupported cases -> NONE
-        (8192, 4096, True, torch.bfloat16, True, 1, 0, "default", None, GatedMLPFusion.NONE),
-        (100, 4096, False, torch.bfloat16, True, 1, 0, "default", None, GatedMLPFusion.NONE),
-        (8192, 100, False, torch.bfloat16, True, 1, 0, "default", None, GatedMLPFusion.NONE),
-        (8192, 4096, False, torch.float16, True, 1, 0, "default", None, GatedMLPFusion.NONE),
-        (8192, 4096, False, torch.bfloat16, False, 1, 0, "default", None, GatedMLPFusion.NONE),
-        (8192, 4096, False, torch.bfloat16, True, 8, 3, "rl-bitwise", None, GatedMLPFusion.NONE),
-        (8192, 4096, False, torch.bfloat16, True, 8, 3, "default", "triton", GatedMLPFusion.NONE),
+        (
+            8192,
+            4096,
+            True,
+            torch.bfloat16,
+            True,
+            1,
+            0,
+            "default",
+            None,
+            GatedMLPFusion.NONE,
+        ),
+        (
+            100,
+            4096,
+            False,
+            torch.bfloat16,
+            True,
+            1,
+            0,
+            "default",
+            None,
+            GatedMLPFusion.NONE,
+        ),
+        (
+            8192,
+            100,
+            False,
+            torch.bfloat16,
+            True,
+            1,
+            0,
+            "default",
+            None,
+            GatedMLPFusion.NONE,
+        ),
+        (
+            8192,
+            4096,
+            False,
+            torch.float16,
+            True,
+            1,
+            0,
+            "default",
+            None,
+            GatedMLPFusion.NONE,
+        ),
+        (
+            8192,
+            4096,
+            False,
+            torch.bfloat16,
+            False,
+            1,
+            0,
+            "default",
+            None,
+            GatedMLPFusion.NONE,
+        ),
+        (
+            8192,
+            4096,
+            False,
+            torch.bfloat16,
+            True,
+            8,
+            3,
+            "rl-bitwise",
+            None,
+            GatedMLPFusion.NONE,
+        ),
+        (
+            8192,
+            4096,
+            False,
+            torch.bfloat16,
+            True,
+            8,
+            3,
+            "default",
+            "triton",
+            GatedMLPFusion.NONE,
+        ),
     ],
 )
 def test_gated_mlp_bf16_gemm_swiglu_selection_on_cpu(
@@ -136,7 +258,9 @@ def test_gated_mlp_bf16_gemm_swiglu_selection_on_cpu(
     if expected is GatedMLPFusion.BF16_GEMM_SWIGLU and not has_mm_silu_and_mul_kernel(
         2 * (intermediate_size // tp_size), input_size, dtype
     ):
-        pytest.skip("mm_silu_and_mul kernel is only registered when imported on gfx1250")
+        pytest.skip(
+            "mm_silu_and_mul kernel is only registered when imported on gfx1250"
+        )
     with (
         patch(
             "tokenspeed.runtime.layers.dense.unquant.resolve_kernel_override",

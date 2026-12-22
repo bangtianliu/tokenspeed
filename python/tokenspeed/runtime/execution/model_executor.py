@@ -2007,10 +2007,11 @@ class ModelExecutor:
                 logits_output.logprob_scores = full_scores
         ib = self.input_buffers
         if self._can_use_fused_verify_stop(logits_output, ctx, candidates):
+            from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
+
             from tokenspeed.runtime.sampling.backends.greedy import (
                 GreedySamplingBackend,
             )
-            from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
 
             assert isinstance(self.sampling_backend, GreedySamplingBackend)
             assert candidates is not None
@@ -2990,9 +2991,7 @@ class ModelExecutor:
         if not specs or any(spec.attn_kind == "state" for spec in specs):
             return None
         group_ids = tuple(str(spec.group_id) for spec in specs)
-        windows = {
-            str(k): v for k, v in forward_op.block_table_windows().items()
-        }
+        windows = {str(k): v for k, v in forward_op.block_table_windows().items()}
         spans = {str(k): v for k, v in forward_op.block_table_spans().items()}
         group_bytes = []
         for gid in group_ids:
@@ -3546,9 +3545,7 @@ class ModelExecutor:
                     # Every row as the stop conditions and the commit left it,
                     # into the same staging block as the outputs.
                     output_request_ends = staging.request_ends[:bs]
-                    output_request_ends.copy_(
-                        self.request_ends[:bs], non_blocking=True
-                    )
+                    output_request_ends.copy_(self.request_ends[:bs], non_blocking=True)
 
                 if output_logprobs is not None:
                     output_logprobs = output_logprobs.to("cpu", non_blocking=True)

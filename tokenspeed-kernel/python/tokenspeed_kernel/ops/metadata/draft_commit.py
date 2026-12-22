@@ -156,7 +156,9 @@ def commit_draft_candidates(
     if spec_candidates_ready.ndim != 1 or not spec_candidates_ready.is_contiguous():
         raise ValueError("spec_candidates_ready must be a contiguous 1-D tensor")
     if next_tokens.shape[0] != req_pool_indices.shape[0]:
-        raise ValueError("next_tokens and req_pool_indices must have matching row count")
+        raise ValueError(
+            "next_tokens and req_pool_indices must have matching row count"
+        )
     if next_tokens.shape[1] != future_input_map.shape[1]:
         raise ValueError("next_tokens and future_input_map must have matching width")
     kernel = select_kernel(

@@ -24,9 +24,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import CacheRuntimeContract
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
-
 import numpy as np
 import pytest
 import torch
@@ -34,21 +31,29 @@ import torch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
+    CacheRuntimeContract,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
 
 def _contract(*groups):
     return CacheRuntimeContract(
-        prefix_granularity=128, num_lcm_blocks=128, token_capacity=16384,
+        prefix_granularity=128,
+        num_lcm_blocks=128,
+        token_capacity=16384,
         group_specs=groups,
-        group_page_counts={g.group_id:129 for g in groups},
-        group_packing={g.group_id:1 for g in groups},
+        group_page_counts={g.group_id: 129 for g in groups},
+        group_packing={g.group_id: 1 for g in groups},
     )
 
 
 class _FakeStacks:
     def __init__(self, group_ids=("full_attention",), max_bs=4, max_pages=16):
         self.group_ids = group_ids
-        self.tables = torch.zeros((len(group_ids), max_bs, max_pages), dtype=torch.int32)
+        self.tables = torch.zeros(
+            (len(group_ids), max_bs, max_pages), dtype=torch.int32
+        )
 
     def fill(self, bs, live_bs, block_tables):
         for i, gid in enumerate(self.group_ids):
@@ -57,7 +62,9 @@ class _FakeStacks:
                 src = block_tables[gid]
                 self.tables[i, :live_bs, : src.shape[1]].copy_(src[:live_bs])
 
-    def fill_decode(self, bs, actual_bs, block_tables, seq_lens, tokens_per_req, *, targets):
+    def fill_decode(
+        self, bs, actual_bs, block_tables, seq_lens, tokens_per_req, *, targets
+    ):
         self.fill(bs, actual_bs, block_tables)
 
     def table(self, gid, bs):
@@ -250,7 +257,10 @@ def test_state_group_returns_no_draft_table_key_cpu():
     ex = object.__new__(ModelExecutor)
     ex._validate_page_ids = False
     ex.draft_attn_backend = router
-    ex._cache_runtime_contract = _contract(CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False), CacheGroupSpec("linear_state", "state", replayable=False))
+    ex._cache_runtime_contract = _contract(
+        CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False),
+        CacheGroupSpec("linear_state", "state", replayable=False),
+    )
     arr = np.array([[1, 2]], dtype=np.int32)
     sp = np.array([2], dtype=np.int32)
     fop = SimpleNamespace(
@@ -265,7 +275,9 @@ def test_state_group_returns_no_draft_table_key_cpu():
     assert ex._build_decode_table_key(fop, 1) is None
 
     # Non-state group only -> returns a valid key
-    ex._cache_runtime_contract = _contract(CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False))
+    ex._cache_runtime_contract = _contract(
+        CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False)
+    )
     router_paged, _ = _make_router(group_ids=("full_attention",))
     ex.draft_attn_backend = router_paged
     assert ex._build_decode_table_key(fop, 1) is not None
@@ -275,9 +287,7 @@ def test_state_group_returns_no_draft_table_key_cpu():
 @pytest.mark.parametrize("width", [1, 7, 8])
 @pytest.mark.parametrize("bs", [1, 2, 8, 16])
 @pytest.mark.parametrize("cand_smaller", [False, True])
-def test_gather_clamped_decode_inputs_gpu(
-    width: int, bs: int, cand_smaller: bool
-):
+def test_gather_clamped_decode_inputs_gpu(width: int, bs: int, cand_smaller: bool):
     from tokenspeed_kernel.ops.metadata import gather_clamped_decode_inputs
 
     input_vocab = 200

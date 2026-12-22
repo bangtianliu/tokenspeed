@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from tokenspeed_kernel.ops.layernorm import (
     embedding_weightless_rmsnorm,
     weightless_rmsnorm,
@@ -37,9 +36,7 @@ from tokenspeed_kernel.ops.layernorm._triton.weightless import (
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("num_tokens", [1, 2, 8, 16, 64])
 @pytest.mark.parametrize("hidden_size", [128, 8192])
-def test_embedding_weightless_rmsnorm_bitwise_gpu(
-    num_tokens: int, hidden_size: int
-):
+def test_embedding_weightless_rmsnorm_bitwise_gpu(num_tokens: int, hidden_size: int):
     from tokenspeed_kernel.ops.embedding import vocab_shard_embedding
 
     vocab_size = 512
@@ -48,7 +45,9 @@ def test_embedding_weightless_rmsnorm_bitwise_gpu(
     weight = torch.randn(
         (vocab_size, hidden_size), generator=gen, dtype=torch.bfloat16
     ).cuda()
-    ids = torch.randint(-4, vocab_size + 4, (num_tokens,), generator=gen, dtype=torch.int32)
+    ids = torch.randint(
+        -4, vocab_size + 4, (num_tokens,), generator=gen, dtype=torch.int32
+    )
     ids[0] = -1
     if num_tokens >= 2:
         ids[-1] = vocab_size + 2
@@ -59,7 +58,12 @@ def test_embedding_weightless_rmsnorm_bitwise_gpu(
     )
     ref = weightless_rmsnorm(ref_emb, eps, torch.float32)
     got = embedding_weightless_rmsnorm(
-        ids, weight, vocab_start=0, vocab_end=vocab_size, eps=eps, out_dtype=torch.float32
+        ids,
+        weight,
+        vocab_start=0,
+        vocab_end=vocab_size,
+        eps=eps,
+        out_dtype=torch.float32,
     )
     assert torch.equal(got, ref)
 
@@ -73,7 +77,12 @@ def test_embedding_weightless_rmsnorm_no_recompile_gpu():
     weight = torch.randn((vocab_size, hidden_size), dtype=torch.bfloat16, device="cuda")
     ids1 = torch.zeros((8,), dtype=torch.int32, device="cuda")
     embedding_weightless_rmsnorm(
-        ids1, weight, vocab_start=0, vocab_end=vocab_size, eps=1e-6, out_dtype=torch.float32
+        ids1,
+        weight,
+        vocab_start=0,
+        vocab_end=vocab_size,
+        eps=1e-6,
+        out_dtype=torch.float32,
     )
     with assert_no_triton_compile(_embedding_weightless_rmsnorm_kernel):
         for n in (1, 2, 16, 64):

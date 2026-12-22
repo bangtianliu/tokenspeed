@@ -258,7 +258,9 @@ class CacheGroupRouter(AttentionBackend):
         self._pending_fused_prep_capture = False
 
     def has_fused_prep_in_captured_graph(self, graph_key: tuple | None) -> bool:
-        return graph_key is not None and graph_key in self._fused_prep_in_captured_graphs
+        return (
+            graph_key is not None and graph_key in self._fused_prep_in_captured_graphs
+        )
 
     def can_skip_draft_decode_refresh(
         self,

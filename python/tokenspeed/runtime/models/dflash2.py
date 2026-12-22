@@ -756,14 +756,10 @@ class DFlash2DraftModel(DFlashDraftModel):
             Whether the draft prepared anything.
         """
         prepared = self._prepare_fused_reduce_norm(max_num_tokens)
-        self.fused_conv_ar = (
-            self.fused_reduce_norm is not None
-            and all(
-                conv.group_size % 2 == 0
-                and conv.base_kernel.dtype == torch.bfloat16
-                for layer in self.layers
-                for conv in (layer.attention_conv, layer.mlp_conv)
-            )
+        self.fused_conv_ar = self.fused_reduce_norm is not None and all(
+            conv.group_size % 2 == 0 and conv.base_kernel.dtype == torch.bfloat16
+            for layer in self.layers
+            for conv in (layer.attention_conv, layer.mlp_conv)
         )
         for layer in self.layers:
             layer.fused_conv_ar = self.fused_conv_ar

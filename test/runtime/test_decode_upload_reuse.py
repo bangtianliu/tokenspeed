@@ -22,9 +22,8 @@
 
 from __future__ import annotations
 
+from test.runtime.test_draft_table_refresh import _contract
 from types import SimpleNamespace
-
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
 import numpy as np
 import pytest
@@ -34,9 +33,7 @@ from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.execution.staging_ring import StepStaging, StepStagingLayout
-
-
-from test.runtime.test_draft_table_refresh import _contract
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
 
 def _make_fop(
@@ -75,7 +72,17 @@ def test_shared_decode_table_key_covers_all_groups_and_invalidates_cpu():
     ex.decode_tables_uploaded = 0
     ex.draft_attn_backend = None
     ex.input_buffers = None
-    ex._cache_runtime_contract = _contract(CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False), CacheGroupSpec("sliding_window", "sliding_window", 128, 1, sliding_window_tokens=512, replayable=False))
+    ex._cache_runtime_contract = _contract(
+        CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False),
+        CacheGroupSpec(
+            "sliding_window",
+            "sliding_window",
+            128,
+            1,
+            sliding_window_tokens=512,
+            replayable=False,
+        ),
+    )
 
     f0 = np.array([[10, 20]], dtype=np.int32)
     s0 = np.array([[30, 40]], dtype=np.int32)
@@ -92,12 +99,17 @@ def test_shared_decode_table_key_covers_all_groups_and_invalidates_cpu():
     f_swap = np.array([[20, 10]], dtype=np.int32)
     assert ex._build_decode_table_key(_make_fop(1, [1], f_swap, s0), 1) != k0
     assert ex._build_decode_table_key(_make_fop(1, [2], f0, s0), 1) != k0
-    assert ex._build_decode_table_key(_make_fop(1, [1], f0, s0, num_extends=1), 1) is None
+    assert (
+        ex._build_decode_table_key(_make_fop(1, [1], f0, s0, num_extends=1), 1) is None
+    )
     ex._validate_page_ids = True
     assert ex._build_decode_table_key(_make_fop(1, [1], f0, s0), 1) is None
     ex._validate_page_ids = False
 
-    ex._cache_runtime_contract = _contract(CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False), CacheGroupSpec("linear_state", "state", replayable=False))
+    ex._cache_runtime_contract = _contract(
+        CacheGroupSpec("full_attention", "full_history", 128, 1, replayable=False),
+        CacheGroupSpec("linear_state", "state", replayable=False),
+    )
     assert ex._build_decode_table_key(_make_fop(1, [1], f0, s0), 1) is None
 
     ex._cached_decode_table_key = k0
@@ -134,8 +146,14 @@ def test_step_inputs_skip_matches_fresh_upload_all_buffers_cpu(monkeypatch):
 
     ib = _make_ib()
     ref = _make_ib()
-    monkeypatch.setattr(ib, '_bulk_pinned', lambda *specs: [torch.empty(n, dtype=dt) for n, dt in specs])
-    monkeypatch.setattr(ref, '_bulk_pinned', lambda *specs: [torch.empty(n, dtype=dt) for n, dt in specs])
+    monkeypatch.setattr(
+        ib, "_bulk_pinned", lambda *specs: [torch.empty(n, dtype=dt) for n, dt in specs]
+    )
+    monkeypatch.setattr(
+        ref,
+        "_bulk_pinned",
+        lambda *specs: [torch.empty(n, dtype=dt) for n, dt in specs],
+    )
     layout = StepStagingLayout(
         max_bs=4,
         tape_regs=ib.step_inputs_layout.tape_regs,
@@ -221,7 +239,11 @@ def test_step_inputs_skip_matches_fresh_upload_all_buffers_cpu(monkeypatch):
 
     # 7. Upload exception leaves key cleared (never stale)
     orig = ib._upload_step_inputs
-    monkeypatch.setattr(ib, "_upload_step_inputs", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(
+        ib,
+        "_upload_step_inputs",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
     with pytest.raises(RuntimeError, match="boom"):
         ib.fill_input_buffers(_fop([3], [8], [False]), rs, 8, staging=staging)
     assert ib._last_step_inputs_key is None

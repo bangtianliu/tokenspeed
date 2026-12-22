@@ -27,9 +27,7 @@ import sys
 import pytest
 import torch
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=15, suite="runtime-1gpu")
@@ -55,9 +53,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
 
 def _kernel_test_utils():
     kernel_test_dir = os.path.join(
-        os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        ),
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "tokenspeed-kernel",
         "test",
     )
@@ -112,16 +108,26 @@ def test_dflash_prepare_decode_writes_clamped_anchor_ids_without_recompile():
     device = torch.device("cuda")
     verify_width = 8
     draft_query_width = 8
-    valid_cache_lengths = torch.tensor([10, 200, 5000, 3], dtype=torch.int64, device=device)
+    valid_cache_lengths = torch.tensor(
+        [10, 200, 5000, 3], dtype=torch.int64, device=device
+    )
 
     def run_once(bs: int, max_draft_prefix: int, vocab_limit: int, tokens):
         output_tokens = torch.tensor(tokens, dtype=torch.int32, device=device)
-        accept_lengths = torch.tensor([1, 8, 3, 2][:bs], dtype=torch.int32, device=device)
-        req_pool_indices = torch.tensor([3, 1, 0, 2][:bs], dtype=torch.int32, device=device)
+        accept_lengths = torch.tensor(
+            [1, 8, 3, 2][:bs], dtype=torch.int32, device=device
+        )
+        req_pool_indices = torch.tensor(
+            [3, 1, 0, 2][:bs], dtype=torch.int32, device=device
+        )
         draft_seq_lens = torch.empty(bs, dtype=torch.int64, device=device)
         block_end_lens = torch.empty(bs, dtype=torch.int64, device=device)
-        block_ids = torch.full((bs, draft_query_width), 999, dtype=torch.int32, device=device)
-        block_positions = torch.empty((bs, draft_query_width), dtype=torch.int64, device=device)
+        block_ids = torch.full(
+            (bs, draft_query_width), 999, dtype=torch.int32, device=device
+        )
+        block_positions = torch.empty(
+            (bs, draft_query_width), dtype=torch.int64, device=device
+        )
         anchor_ids = torch.empty(bs, dtype=torch.int64, device=device)
 
         dflash_prepare_decode(
@@ -144,9 +150,7 @@ def test_dflash_prepare_decode_writes_clamped_anchor_ids_without_recompile():
 
     # Warm up specialization for WRITE_ANCHOR_IDS=True.
     run_once(1, 1024, 100, [[-5, 1, 2, 3, 4, 5, 6, 7]])
-    with _kernel_test_utils().assert_no_triton_compile(
-        dflash_prepare_decode_kernel
-    ):
+    with _kernel_test_utils().assert_no_triton_compile(dflash_prepare_decode_kernel):
         run_once(
             4,
             4096,
@@ -176,7 +180,9 @@ def test_vocab_shard_block_mask_embedding_bitwise_and_no_recompile():
     hidden = 4096
     block_width = 8
     weight = torch.randn((40, hidden), dtype=torch.bfloat16, device=device, generator=g)
-    mask_embed = torch.randn((hidden,), dtype=torch.bfloat16, device=device, generator=g)
+    mask_embed = torch.randn(
+        (hidden,), dtype=torch.bfloat16, device=device, generator=g
+    )
     org_range = (10, 30)
     num_org_padding = 4
     added_range = (100, 116)

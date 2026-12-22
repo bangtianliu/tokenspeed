@@ -146,9 +146,9 @@ class LamportResidualRMSNorm:
         """
         rows, width = tensor.shape
         assert tensor.dtype == torch.bfloat16
-        assert tensor.is_contiguous() and tensor.data_ptr() % 4 == 0, (
-            "run_rmsnorm requires a contiguous, 4-byte aligned tensor"
-        )
+        assert (
+            tensor.is_contiguous() and tensor.data_ptr() % 4 == 0
+        ), "run_rmsnorm requires a contiguous, 4-byte aligned tensor"
         return self._launch(
             tensor,
             # Unread without the MoE combine or grouped conv.
@@ -561,12 +561,12 @@ def _iris_grouped_conv_pairs(
     base0 = gl.amd.cdna4.buffer_load(base_words, pair, mask=valid, other=0)
     delta0 = gl.load(delta_row + group, mask=valid, other=0.0).to(gl.float32)
     x0 = gl.amd.cdna4.buffer_load(input_words, row * PAIRS + pair, mask=valid, other=0)
-    acc_even = (
-        (base0 << 16).to(gl.float32, bitcast=True) + delta0
-    ) * (x0 << 16).to(gl.float32, bitcast=True)
-    acc_odd = (
-        (base0 & 0xFFFF0000).to(gl.float32, bitcast=True) + delta0
-    ) * (x0 & 0xFFFF0000).to(gl.float32, bitcast=True)
+    acc_even = ((base0 << 16).to(gl.float32, bitcast=True) + delta0) * (x0 << 16).to(
+        gl.float32, bitcast=True
+    )
+    acc_odd = ((base0 & 0xFFFF0000).to(gl.float32, bitcast=True) + delta0) * (
+        x0 & 0xFFFF0000
+    ).to(gl.float32, bitcast=True)
 
     for tap in gl.static_range(1, CONV_TAPS):
         if position >= tap:
@@ -579,12 +579,12 @@ def _iris_grouped_conv_pairs(
             x_t = gl.amd.cdna4.buffer_load(
                 input_words, (row - tap) * PAIRS + pair, mask=valid, other=0
             )
-            acc_even += (
-                (b_t << 16).to(gl.float32, bitcast=True) + d_t
-            ) * (x_t << 16).to(gl.float32, bitcast=True)
-            acc_odd += (
-                (b_t & 0xFFFF0000).to(gl.float32, bitcast=True) + d_t
-            ) * (x_t & 0xFFFF0000).to(gl.float32, bitcast=True)
+            acc_even += ((b_t << 16).to(gl.float32, bitcast=True) + d_t) * (
+                x_t << 16
+            ).to(gl.float32, bitcast=True)
+            acc_odd += ((b_t & 0xFFFF0000).to(gl.float32, bitcast=True) + d_t) * (
+                x_t & 0xFFFF0000
+            ).to(gl.float32, bitcast=True)
     return _iris_pack_bf16x2(acc_even, acc_odd)
 
 

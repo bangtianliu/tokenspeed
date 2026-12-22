@@ -368,20 +368,16 @@ def _check_rmsnorm_no_residual_on_one_gpu(world_size: int) -> None:
                     for _ in range(world_size)
                 ]
                 for rank in range(world_size):
-                    partials[rank][:, rank * shard : (rank + 1) * shard] = (
-                        torch.randn(
-                            (rows, shard),
-                            dtype=torch.bfloat16,
-                            device=device,
-                            generator=gen,
-                        )
+                    partials[rank][:, rank * shard : (rank + 1) * shard] = torch.randn(
+                        (rows, shard),
+                        dtype=torch.bfloat16,
+                        device=device,
+                        generator=gen,
                     )
                 outs = on_every_rank(
                     lambda rank: states[rank].run_rmsnorm(partials[rank], weight, EPS)
                 )
-                zeros = torch.zeros(
-                    (rows, width), dtype=torch.bfloat16, device=device
-                )
+                zeros = torch.zeros((rows, width), dtype=torch.bfloat16, device=device)
                 zero_res_outs = on_every_rank(
                     lambda rank: states[rank].run(partials[rank], zeros, weight, EPS)[0]
                 )
@@ -404,9 +400,7 @@ def _check_rmsnorm_no_residual_on_one_gpu(world_size: int) -> None:
                     assert torch.equal(
                         out.view(torch.int16), zero_res_outs[rank].view(torch.int16)
                     )
-                    assert torch.equal(
-                        out.view(torch.int16), outs[0].view(torch.int16)
-                    )
+                    assert torch.equal(out.view(torch.int16), outs[0].view(torch.int16))
 
         for state in states:
             for mailbox in (state.scatter, state.gather):

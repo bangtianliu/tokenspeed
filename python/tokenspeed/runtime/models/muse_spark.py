@@ -664,7 +664,9 @@ class _MuseGatheredLinear(ColumnParallelLinear):
         assert backing is not None
         shard_rows = param.shape[0]
         if loaded_weight.shape != (8 * shard_rows, backing.shape[1]):
-            raise ValueError(f"expected complete TP8 pool weight, got {loaded_weight.shape}")
+            raise ValueError(
+                f"expected complete TP8 pool weight, got {loaded_weight.shape}"
+            )
         twin_rank = self.rank ^ 4
         own_src = loaded_weight.narrow(0, self.rank * shard_rows, shard_rows)
         twin_src = loaded_weight.narrow(0, twin_rank * shard_rows, shard_rows)

@@ -236,7 +236,7 @@ def test_a_register_buffer_the_kernel_cannot_read_is_refused(regs_dev):
 def test_a_register_buffer_on_the_tapes_device_is_taken_however_named(
     tape_device, regs_device
 ):
-    """"cuda" names the current device; a buffer there is on the tape's
+    """ "cuda" names the current device; a buffer there is on the tape's
     device whether either side spells the index or not."""
     torch.cuda.set_device(0)
     buf = torch.zeros(8, dtype=torch.int32, device="cuda:0")

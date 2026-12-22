@@ -24,9 +24,7 @@ import torch
 
 def _kernel_test_utils():
     kernel_test_dir = os.path.join(
-        os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        ),
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "tokenspeed-kernel",
         "test",
     )
@@ -81,7 +79,9 @@ def test_dflash2_score_edges_cpu_block_r64_ulp_bound(rank: int, top_k: int):
     vocab, bs, steps = 256, 2, 7
     pred_table = torch.randn((vocab, rank), dtype=torch.bfloat16, generator=g)
     succ_table = torch.randn((vocab, rank), dtype=torch.bfloat16, generator=g)
-    cand_ids = torch.randint(0, vocab, (bs, steps, top_k), dtype=torch.int64, generator=g)
+    cand_ids = torch.randint(
+        0, vocab, (bs, steps, top_k), dtype=torch.int64, generator=g
+    )
     unary = torch.randn((bs, steps, top_k), dtype=torch.float32, generator=g)
     hidden = torch.randn((bs, steps, rank), dtype=torch.bfloat16, generator=g)
     anchor = torch.randint(0, vocab, (bs,), dtype=torch.int64, generator=g)
@@ -108,9 +108,7 @@ def test_dflash2_score_edges_cpu_block_r64_ulp_bound(rank: int, top_k: int):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP GPU")
 @pytest.mark.parametrize("rank", [64, 128, 256])
 @pytest.mark.parametrize("top_k", [16, 32])
-def test_dflash2_score_edges_matches_reference_without_recompile(
-    rank: int, top_k: int
-):
+def test_dflash2_score_edges_matches_reference_without_recompile(rank: int, top_k: int):
     from tokenspeed_kernel.ops.sampling.triton.spec_path import (
         _dflash2_score_edges_kernel,
         dflash2_score_edges,
@@ -119,15 +117,29 @@ def test_dflash2_score_edges_matches_reference_without_recompile(
     device = torch.device("cuda")
     g = torch.Generator(device=device).manual_seed(101 + rank + top_k)
     vocab = 512
-    pred_table = torch.randn((vocab, rank), dtype=torch.bfloat16, device=device, generator=g)
-    succ_table = torch.randn((vocab, rank), dtype=torch.bfloat16, device=device, generator=g)
+    pred_table = torch.randn(
+        (vocab, rank), dtype=torch.bfloat16, device=device, generator=g
+    )
+    succ_table = torch.randn(
+        (vocab, rank), dtype=torch.bfloat16, device=device, generator=g
+    )
 
     def run_and_check(bs: int, steps: int):
-        cand_ids = torch.randint(0, vocab, (bs, steps, top_k), dtype=torch.int64, device=device, generator=g)
-        unary = torch.randn((bs, steps, top_k), dtype=torch.float32, device=device, generator=g)
-        hidden = torch.randn((bs, steps, rank), dtype=torch.bfloat16, device=device, generator=g)
-        anchor = torch.randint(0, vocab, (bs,), dtype=torch.int64, device=device, generator=g)
-        got = dflash2_score_edges(pred_table, succ_table, cand_ids, unary, hidden, anchor)
+        cand_ids = torch.randint(
+            0, vocab, (bs, steps, top_k), dtype=torch.int64, device=device, generator=g
+        )
+        unary = torch.randn(
+            (bs, steps, top_k), dtype=torch.float32, device=device, generator=g
+        )
+        hidden = torch.randn(
+            (bs, steps, rank), dtype=torch.bfloat16, device=device, generator=g
+        )
+        anchor = torch.randint(
+            0, vocab, (bs,), dtype=torch.int64, device=device, generator=g
+        )
+        got = dflash2_score_edges(
+            pred_table, succ_table, cand_ids, unary, hidden, anchor
+        )
         want = _reference(pred_table, succ_table, cand_ids, unary, hidden, anchor)
         assert got.dtype == want.dtype
         # Summation-order class: BF16 einsum output rounds within 1 BF16 ulp.

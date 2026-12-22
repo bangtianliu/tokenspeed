@@ -23,8 +23,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import (
-    argmax as sampling_argmax,
     write_synthetic_verify_outputs,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
@@ -655,7 +655,11 @@ class GreedySamplingBackend(SamplingBackend):
         accept_length = self._accept_length_buf[:bs]
 
         gathered = shard.gather_top1(
-            None if sampling_info.vocab_mask is None else sampling_info.vocab_mask[:rows],
+            (
+                None
+                if sampling_info.vocab_mask is None
+                else sampling_info.vocab_mask[:rows]
+            ),
             self._vocab_shard_staged[: rows * 2].view(rows, 2),
             self._vocab_shard_landing[: shard.tp_size * rows * 2].view(
                 shard.tp_size * rows, 2

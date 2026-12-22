@@ -90,12 +90,16 @@ def _load_projection(ms, mapping, checkpoint, name):
         layer.quant_method.process_weights_after_loading(layer)
         local = layer._local_weight()
         backing = layer.monokernel_weight()
-        assert pointer == local.data_ptr() == layer.weight.data_ptr() == backing.data_ptr()
+        assert (
+            pointer == local.data_ptr() == layer.weight.data_ptr() == backing.data_ptr()
+        )
         assert local.shape == (rows, input_size)
         assert local.untyped_storage().nbytes() == (2 if pool else 1) * local.nbytes
         assert torch.equal(local.cpu(), source.narrow(0, rank * rows, rows).cpu())
         if pool:
-            assert torch.equal(backing[rows:].cpu(), source.narrow(0, (rank ^ 4) * rows, rows).cpu())
+            assert torch.equal(
+                backing[rows:].cpu(), source.narrow(0, (rank ^ 4) * rows, rows).cpu()
+            )
     return backing
 
 
@@ -120,16 +124,24 @@ def _check_loader():
     owned = dims.owned_of(world)
     g = torch.Generator().manual_seed(42)
 
-    ckpt_post = torch.randn(int(dims.HIDDEN), int(dims.POOLED), generator=g, dtype=torch.bfloat16)
-    ckpt_pool = torch.randn(int(dims.POOLED), int(dims.HIDDEN), generator=g, dtype=torch.bfloat16)
+    ckpt_post = torch.randn(
+        int(dims.HIDDEN), int(dims.POOLED), generator=g, dtype=torch.bfloat16
+    )
+    ckpt_pool = torch.randn(
+        int(dims.POOLED), int(dims.HIDDEN), generator=g, dtype=torch.bfloat16
+    )
     across_four_nodes = Mapping(rank=0, world_size=world, nprocs_per_node=2)
     with pytest.raises(ValueError, match="two contiguous"):
         _load_projection(ms, across_four_nodes, ckpt_pool, "pre_expert_proj")
     shared = dict(
         world=world,
         full=False,
-        qkvg=torch.randn(dims.qkvg_of(world), int(dims.HIDDEN), generator=g, dtype=torch.bfloat16),
-        o=torch.randn(int(dims.HIDDEN), dims.q_of(world), generator=g, dtype=torch.bfloat16),
+        qkvg=torch.randn(
+            dims.qkvg_of(world), int(dims.HIDDEN), generator=g, dtype=torch.bfloat16
+        ),
+        o=torch.randn(
+            int(dims.HIDDEN), dims.q_of(world), generator=g, dtype=torch.bfloat16
+        ),
         alpha1=torch.randn(int(dims.HIDDEN), generator=g),
         beta1=torch.randn(int(dims.HIDDEN), generator=g),
         pre_gain=torch.randn(int(dims.HIDDEN), generator=g),
@@ -138,8 +150,20 @@ def _check_loader():
         pool=ckpt_pool,
         post=ckpt_post,
         experts=(
-            torch.empty(int(dims.EXPERTS), 2 * dims.inter_of(world), int(dims.POOLED), dtype=torch.bfloat16, device="meta"),
-            torch.empty(int(dims.EXPERTS), int(dims.POOLED), dims.inter_of(world), dtype=torch.bfloat16, device="meta"),
+            torch.empty(
+                int(dims.EXPERTS),
+                2 * dims.inter_of(world),
+                int(dims.POOLED),
+                dtype=torch.bfloat16,
+                device="meta",
+            ),
+            torch.empty(
+                int(dims.EXPERTS),
+                int(dims.POOLED),
+                dims.inter_of(world),
+                dtype=torch.bfloat16,
+                device="meta",
+            ),
         ),
         pre_exp_gain=torch.randn(int(dims.POOLED), generator=g),
         pen_gain=torch.randn(int(dims.POOLED), generator=g),
@@ -174,10 +198,17 @@ def _check_loader():
 
 
 def test_pool_release():
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from tokenspeed_kernel.platform import current_platform
 
-    if torch.version.hip is None or not torch.cuda.is_available() or not current_platform().is_cdna5:
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    if (
+        torch.version.hip is None
+        or not torch.cuda.is_available()
+        or not current_platform().is_cdna5
+    ):
         pytest.skip("requires gfx1250 and ROCm memory saver")
     try:
         from torch_memory_saver.utils import get_binary_path_from_package
@@ -192,10 +223,13 @@ def test_pool_release():
 
 
 def _check_release():
+    from tokenspeed_kernel.platform import current_platform
+
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.models import muse_spark as ms
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
-    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
     if not current_platform().is_cdna5:
         raise RuntimeError("requires gfx1250")
@@ -210,7 +244,8 @@ def _check_release():
         saver.pause()
         torch.cuda.empty_cache()
         assert not any(
-            s["total_size"] for s in torch.cuda.memory_snapshot()
+            s["total_size"]
+            for s in torch.cuda.memory_snapshot()
             if s["device"] == torch.cuda.current_device()
             and tuple(s["segment_pool_id"]) == (0, 0)
         )

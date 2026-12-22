@@ -370,8 +370,6 @@ def test_a_decode_fill_uploads_its_step_inputs_in_one_copy():
     # copy as a blit kernel, without a direction). A fill copies nothing back
     # to the host, so every call here is an upload.
     uploads = [
-        e.name
-        for e in prof.events()
-        if e.name in ("cudaMemcpyAsync", "hipMemcpyAsync")
+        e.name for e in prof.events() if e.name in ("cudaMemcpyAsync", "hipMemcpyAsync")
     ]
     assert len(uploads) == 1, uploads

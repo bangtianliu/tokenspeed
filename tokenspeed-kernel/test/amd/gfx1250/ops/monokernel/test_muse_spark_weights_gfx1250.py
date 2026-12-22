@@ -107,9 +107,13 @@ def test_a_rank_shard_packs_the_bytes_the_replicated_layer_packs(world):
             theirs = getattr(sharded, field.name)
             assert _same_bytes(mine, theirs), f"rank {rank} of {world}: {field.name}"
         assert sharded.pool.is_contiguous() and sharded.post.is_contiguous()
-        assert torch.equal(sharded.pool[:POOLED // world], shared["pool"].chunk(world)[rank])
+        assert torch.equal(
+            sharded.pool[: POOLED // world], shared["pool"].chunk(world)[rank]
+        )
         if world == 8:
-            assert torch.equal(sharded.pool[512:], shared["pool"].chunk(world)[rank ^ 4])
+            assert torch.equal(
+                sharded.pool[512:], shared["pool"].chunk(world)[rank ^ 4]
+            )
         assert torch.equal(sharded.router, shared["router"].chunk(world)[rank].t())
         assert torch.equal(sharded.post, shared["post"].chunk(world)[rank])
 
@@ -154,7 +158,10 @@ def test_bf16_experts_pack_in_place_and_pass_their_expert_strides(world):
     *_, expert_ops = packed.kernel_args(**{n: t for n in names})
     assert len(expert_ops) == 4
     assert expert_ops[0] is w13 and expert_ops[1] is w2
-    assert expert_ops[2:] == (2 * dims.inter_of(world) * POOLED, POOLED * dims.inter_of(world))
+    assert expert_ops[2:] == (
+        2 * dims.inter_of(world) * POOLED,
+        POOLED * dims.inter_of(world),
+    )
     mx = weights.pack_layer(**_shared(world), rank=0, pool_post_layout="replicated")
     assert not mx.experts_bf16
 
@@ -163,7 +170,9 @@ def test_the_packer_refuses_bf16_experts_of_another_rank_width():
     w13, w2 = _bf16_experts(8, inter=1024)  # TP4's width at TP8
     with pytest.raises(ValueError, match=r"w13: expected .*\(256, 1024, 4096\)"):
         weights.pack_layer(
-            **{**_shared(8), "experts": (w13, w2)}, rank=0, pool_post_layout="replicated"
+            **{**_shared(8), "experts": (w13, w2)},
+            rank=0,
+            pool_post_layout="replicated",
         )
 
 
@@ -175,7 +184,9 @@ def test_a_bf16_experts_plan_shares_the_mxfp4_plans_scratch(world, rows):
     experts' p1 and xqf) and reads its rows from p1."""
     from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import layer
 
-    kw = dict(world=world, full=False, rows=rows, chain=rows, proj_in=False, proj_out=False)
+    kw = dict(
+        world=world, full=False, rows=rows, chain=rows, proj_in=False, proj_out=False
+    )
     mx = layer.layer_plan(experts_bf16=False, **kw)
     bf = layer.layer_plan(experts_bf16=True, **kw)
     assert bf.regions == mx.regions and bf.scratch_pairs == mx.scratch_pairs

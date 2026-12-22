@@ -1999,10 +1999,10 @@ class _RegisteringDecodePeer:
 @pytest.mark.parametrize("tag", ["weights", "kv_cache"])
 def test_drained_release_drops_the_drafters_last_block_tables(tag):
     import weakref
+    from test.runtime.test_draft_table_refresh import _key, _make_router
 
     import numpy as np
 
-    from test.runtime.test_draft_table_refresh import _key, _make_router
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
@@ -2064,7 +2064,9 @@ def test_drained_release_drops_the_drafters_last_block_tables(tag):
             draft_table_key=key[1],
         )
         assert drafter.round_block_tables is tables
-        assert router.can_skip_draft_decode_refresh(key, graph_key=graph, use_graph=True)
+        assert router.can_skip_draft_decode_refresh(
+            key, graph_key=graph, use_graph=True
+        )
         actual = router.stacks.table("full_attention", 1)
         assert torch.equal(actual[:, :2], tables["full_attention"])
         assert actual[:, 2:].count_nonzero() == 0

@@ -233,9 +233,7 @@ class GatedMLP(nn.Module):
                 output, _ = self.down_proj(activated)
             else:
                 gate_up, _ = self.gate_up_proj(x)
-                output, _ = self.down_proj.forward_with_activation(
-                    gate_up, self.act_fn
-                )
+                output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
         else:
             gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
             output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)

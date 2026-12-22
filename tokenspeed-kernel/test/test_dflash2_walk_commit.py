@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from tokenspeed_kernel.ops.metadata import commit_draft_candidates
 from tokenspeed_kernel.ops.sampling.triton.spec_path import (
     _dflash2_sample_path_kernel,
@@ -68,7 +67,9 @@ def _make_walk_fixture(bs: int, *, sampled: bool, seed: int, device: str = "cuda
     )
     top_p_pool = torch.full((pool_size,), 1.0, dtype=torch.float32, device=device)
     seed_pool = torch.arange(pool_size, dtype=torch.int64, device=device) + 42
-    valid_cache_lengths = torch.full((pool_size,), 128, dtype=torch.int32, device=device)
+    valid_cache_lengths = torch.full(
+        (pool_size,), 128, dtype=torch.int32, device=device
+    )
     valid_cache_lengths[0] = 0
 
     return dict(
@@ -102,11 +103,17 @@ def test_walk_commit_bitwise_matches_unfused_gpu(bs: int, sampled: bool):
 
     # --- Unfused: dflash2_sample_path + commit_draft_candidates ---
     ref_tokens = torch.empty((bs, num_steps + 1), dtype=torch.int32, device="cuda")
-    ref_q = torch.zeros((pool_size, num_steps, top_k), dtype=torch.float32, device="cuda")
-    ref_q_ids = torch.zeros((pool_size, num_steps, top_k), dtype=torch.int32, device="cuda")
+    ref_q = torch.zeros(
+        (pool_size, num_steps, top_k), dtype=torch.float32, device="cuda"
+    )
+    ref_q_ids = torch.zeros(
+        (pool_size, num_steps, top_k), dtype=torch.int32, device="cuda"
+    )
     ref_pos = torch.zeros((pool_size, num_steps + 1), dtype=torch.int32, device="cuda")
     ref_slot = torch.zeros((pool_size, num_steps + 1), dtype=torch.int32, device="cuda")
-    ref_fmap = torch.full((pool_size, num_steps + 1), -9, dtype=torch.int32, device="cuda")
+    ref_fmap = torch.full(
+        (pool_size, num_steps + 1), -9, dtype=torch.int32, device="cuda"
+    )
     ref_ready = torch.zeros((pool_size,), dtype=torch.bool, device="cuda")
 
     dflash2_sample_path(
@@ -136,7 +143,9 @@ def test_walk_commit_bitwise_matches_unfused_gpu(bs: int, sampled: bool):
     got_q_ids = torch.zeros_like(ref_q_ids)
     got_pos = torch.zeros_like(ref_pos)
     got_slot = torch.zeros_like(ref_slot)
-    got_fmap = torch.full((pool_size, num_steps + 1), -9, dtype=torch.int32, device="cuda")
+    got_fmap = torch.full(
+        (pool_size, num_steps + 1), -9, dtype=torch.int32, device="cuda"
+    )
     got_ready = torch.zeros((pool_size,), dtype=torch.bool, device="cuda")
 
     dflash2_sample_path(
@@ -197,7 +206,9 @@ def test_walk_commit_no_triton_recompile_gpu():
             torch.zeros((ps, ns + 1), dtype=torch.int32, device="cuda"),
             torch.zeros((ps, ns + 1), dtype=torch.int32, device="cuda"),
             commit_pool_indices=fx["commit_slots"],
-            future_input_map=torch.zeros((ps, ns + 1), dtype=torch.int32, device="cuda"),
+            future_input_map=torch.zeros(
+                (ps, ns + 1), dtype=torch.int32, device="cuda"
+            ),
             spec_candidates_ready=torch.zeros((ps,), dtype=torch.bool, device="cuda"),
         )
 

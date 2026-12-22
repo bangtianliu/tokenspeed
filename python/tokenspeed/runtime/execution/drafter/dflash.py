@@ -1920,7 +1920,9 @@ class DFlash(BaseDrafter):
 
     def _fused_prep_targets(self, *, capturing: bool):
         """Use the router's buffers only for the captured native block."""
-        from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
+        from tokenspeed.runtime.layers.attention.backends.paged.router import (
+            CacheGroupRouter,
+        )
 
         if (
             capturing

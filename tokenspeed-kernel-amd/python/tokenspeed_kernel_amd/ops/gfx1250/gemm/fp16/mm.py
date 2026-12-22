@@ -417,9 +417,9 @@ def _wmma_tdm_dense_kernel(
         if old == 2 * SPLIT_K - 1:
             gl.store(counter_ptr + pair_tile_id, 0)
             gate_cols = pair_n * BLOCK_N + offs_n
-            gate_offs = (
-                tile_m[:, None] * partial_row_stride + gate_cols[None, :]
-            ).to(gl.int32)
+            gate_offs = (tile_m[:, None] * partial_row_stride + gate_cols[None, :]).to(
+                gl.int32
+            )
             up_offs = gate_offs + half_n
             if REDUCE_FROM_ZERO and SPLIT_K > 1:
                 total_gate = gl.zeros(
@@ -730,9 +730,7 @@ def _wmma_tdm_dense_paired_silu_kernel(
     gate = (acc_g_lo + acc_g_hi).to(gl.bfloat16).to(gl.float32)
     up = (acc_u_lo + acc_u_hi).to(gl.bfloat16).to(gl.float32)
     gl.amd.cdna5.tdm.async_wait(0)
-    silu_out = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(
-        out_ptr.dtype.element_ty
-    )
+    silu_out = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(out_ptr.dtype.element_ty)
 
     offs_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
     tile_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
@@ -1045,7 +1043,9 @@ def _launch_wmma_tdm_dense_tiles(
     num_xcds = (
         dense_num_xcds_gfx1250(A.device) if block_m > _DISPATCH_ORDER_MAX_BLOCK_M else 1
     )
-    fused_reduce = split_k > 1 and fp8_out is None and counters is not None and not silu_and_mul
+    fused_reduce = (
+        split_k > 1 and fp8_out is None and counters is not None and not silu_and_mul
+    )
     if silu_and_mul:
         if counters is None or grouped or (n // 2) % block_n != 0:
             raise ValueError(
@@ -2664,29 +2664,21 @@ def gluon_wmma_dense_gemv_silu_and_mul_num_counters_gfx1250(
     m: int, n: int, k: int
 ) -> int:
     """Return the int32 counter count needed by :func:`gluon_wmma_dense_gemv_silu_and_mul_gfx1250`."""
-    tiles = _silu_and_mul_tiles_for_kernel(
-        m, n, k, "gluon_wmma_dense_gemv_gfx1250"
-    )
+    tiles = _silu_and_mul_tiles_for_kernel(m, n, k, "gluon_wmma_dense_gemv_gfx1250")
     if tiles is None:
         return 0
     return triton.cdiv(m, tiles[0]) * (n // (2 * tiles[1]))
 
 
-def supports_gluon_wmma_dense_gemv_silu_and_mul_gfx1250(
-    m: int, n: int, k: int
-) -> bool:
+def supports_gluon_wmma_dense_gemv_silu_and_mul_gfx1250(m: int, n: int, k: int) -> bool:
     """Return whether fused gate_up + SiLU*mul matches ``gluon_wmma_dense_gemv_gfx1250``."""
     return (
-        _silu_and_mul_tiles_for_kernel(
-            m, n, k, "gluon_wmma_dense_gemv_gfx1250"
-        )
+        _silu_and_mul_tiles_for_kernel(m, n, k, "gluon_wmma_dense_gemv_gfx1250")
         is not None
     )
 
 
-def gluon_mm_a16w16_silu_and_mul_num_counters_gfx1250(
-    m: int, n: int, k: int
-) -> int:
+def gluon_mm_a16w16_silu_and_mul_num_counters_gfx1250(m: int, n: int, k: int) -> int:
     """Return the int32 counter count needed by :func:`gluon_mm_a16w16_silu_and_mul_gfx1250`."""
     tiles = _silu_and_mul_tiles_for_kernel(m, n, k, "gluon_mm_a16w16_gfx1250")
     if tiles is None:
@@ -2694,13 +2686,10 @@ def gluon_mm_a16w16_silu_and_mul_num_counters_gfx1250(
     return triton.cdiv(m, tiles[0]) * (n // (2 * tiles[1]))
 
 
-def supports_gluon_mm_a16w16_silu_and_mul_gfx1250(
-    m: int, n: int, k: int
-) -> bool:
+def supports_gluon_mm_a16w16_silu_and_mul_gfx1250(m: int, n: int, k: int) -> bool:
     """Return whether fused gate_up + SiLU*mul matches ``gluon_mm_a16w16_gfx1250``."""
     return (
-        _silu_and_mul_tiles_for_kernel(m, n, k, "gluon_mm_a16w16_gfx1250")
-        is not None
+        _silu_and_mul_tiles_for_kernel(m, n, k, "gluon_mm_a16w16_gfx1250") is not None
     )
 
 

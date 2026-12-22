@@ -246,9 +246,7 @@ class StepStaging:
             for (name, numel, dtype), offset in zip(regions, offsets, strict=True)
         }
         self.step_inputs: torch.Tensor = views["step_inputs"]
-        inputs = step_inputs.views(
-            self.step_inputs, input_lengths_numel=layout.max_bs
-        )
+        inputs = step_inputs.views(self.step_inputs, input_lengths_numel=layout.max_bs)
         self.row_slots: torch.Tensor = inputs["row_slots"]
         self.state_write_rows: torch.Tensor = inputs["state_write_rows"]
         self.tape_regs: torch.Tensor = inputs["tape_regs"]

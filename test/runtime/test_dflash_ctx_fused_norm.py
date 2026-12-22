@@ -23,6 +23,7 @@ from __future__ import annotations
 import types
 
 import pytest
+
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.models.dflash import _takes_fused_norm
 

@@ -441,9 +441,7 @@ def _lane_slots(count, lane, LANES_: gl.constexpr):
 
 
 @gluon.jit
-def _picked_rows(
-    mb, picks_smem, j, layout: gl.constexpr, ROWS_IN_THREAD: gl.constexpr
-):
+def _picked_rows(mb, picks_smem, j, layout: gl.constexpr, ROWS_IN_THREAD: gl.constexpr):
     """For the lane's slot ``j``, in 1-D ``layout`` (16 rows): each row's
     pick of the slot's expert (-1 if none, or past the launch's rows), and
     the row and pick to poll in its place: a row that did not pick the
@@ -1016,9 +1014,7 @@ def _h1_at(mb, picks_smem, j, ROWS_IN_THREAD: gl.constexpr):
     nw: gl.constexpr = gl.num_warps()
     wl: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
     sl: gl.constexpr = gl.BlockedLayout([1, 2], [4, 8], [nw, 1], [1, 0])
-    k, pr, pk = _picked_rows(
-        mb, picks_smem, j, gl.SliceLayout(1, wl), ROWS_IN_THREAD
-    )
+    k, pr, pk = _picked_rows(mb, picks_smem, j, gl.SliceLayout(1, wl), ROWS_IN_THREAD)
     c = gl.arange(0, INTER // 8, gl.SliceLayout(0, wl))[None, :]
     if ROWS_IN_THREAD:
         # The scale pairs' rows, built again in their own layout: cheaper

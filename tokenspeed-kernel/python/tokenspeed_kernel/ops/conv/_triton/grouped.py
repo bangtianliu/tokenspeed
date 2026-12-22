@@ -234,9 +234,7 @@ def _grouped_conv_prepare_kernel(
         d_tap = tl.sum(
             tl.where(n_idx[None, :] == tap, coeff_bf16.to(tl.float32), 0.0), axis=1
         )
-        base_tap = tl.load(
-            base_ptr + tap * base_stride_tap + c_offs
-        ).to(tl.float32)
+        base_tap = tl.load(base_ptr + tap * base_stride_tap + c_offs).to(tl.float32)
         src_row = tl.maximum(r_abs - tap, 0)
         valid_tap = r_mask & (r_local >= tap)
         x_tap = tl.load(
@@ -301,16 +299,16 @@ def dflash2_grouped_conv_prepare(
         raise ValueError("dflash2_grouped_conv_prepare requires CUDA tensors")
 
     y = torch.empty_like(x)
-    coeff1 = torch.empty(
-        (num_rows, taps, num_groups), dtype=x.dtype, device=x.device
-    )
+    coeff1 = torch.empty((num_rows, taps, num_groups), dtype=x.dtype, device=x.device)
     if num_rows == 0:
         return y, coeff1
 
     num_blocks = triton.cdiv(num_rows, block_size)
     block_m = max(16, triton.next_power_of_2(block_size))
     block_n = max(16, triton.next_power_of_2(2 * taps))
-    block_k = 128 if num_channels >= 128 else max(16, triton.next_power_of_2(num_channels))
+    block_k = (
+        128 if num_channels >= 128 else max(16, triton.next_power_of_2(num_channels))
+    )
     _grouped_conv_prepare_kernel[(num_blocks, num_groups)](
         x,
         proj_weight,

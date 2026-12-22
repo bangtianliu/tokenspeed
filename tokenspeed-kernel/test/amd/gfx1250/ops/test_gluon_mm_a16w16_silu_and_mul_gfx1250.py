@@ -64,9 +64,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
         (256, 8192, 4096),
     ],
 )
-def test_mm_silu_and_mul_bitwise_matches_served_mm_plus_silu(
-    m: int, k: int, n: int
-):
+def test_mm_silu_and_mul_bitwise_matches_served_mm_plus_silu(m: int, k: int, n: int):
     device = torch.device("cuda")
     g = torch.Generator(device=device).manual_seed(505 + m + k + n)
     A = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=g) * 0.1

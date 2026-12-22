@@ -2159,9 +2159,7 @@ def _bf16_mm_shortcut(
         and not is_serving()
     ):
         return "flashinfer_bf16_gemm", None
-    tgv_tactic = (
-        flashinfer_tgv_decode_tactic(A, B, out) if not is_serving() else None
-    )
+    tgv_tactic = flashinfer_tgv_decode_tactic(A, B, out) if not is_serving() else None
     if tgv_tactic is not None:
         return "flashinfer_tgv_decode_gemm", tgv_tactic
     if _use_mv(A, B, out):
@@ -2307,9 +2305,7 @@ def mm_kernel_name(
         block_size=None,
         enable_pdl=False,
     )
-    signature = _gemm_format_signature(
-        A, B, None, None, torch.bfloat16, None, None
-    )
+    signature = _gemm_format_signature(A, B, None, None, torch.bfloat16, None, None)
     try:
         return select_kernel("gemm", "mm", signature, traits=traits).name
     except NoKernelFoundError:
@@ -3402,11 +3398,7 @@ def gluon_largem_gfx1250_serves(
         and weight.is_contiguous()
         and (
             out is None
-            or (
-                out.is_cuda
-                and out.device == activation.device
-                and out.is_contiguous()
-            )
+            or (out.is_cuda and out.device == activation.device and out.is_contiguous())
         )
         and use_gluon_largem_gfx1250(
             int(activation.shape[0]),

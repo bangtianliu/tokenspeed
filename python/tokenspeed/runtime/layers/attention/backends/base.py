@@ -901,7 +901,9 @@ class AttentionBackend(CachePoolBinding, ABC):
         bs = req_pool_indices.shape[0]
         old_lens = valid_cache_lengths.index_select(0, req_pool_indices).to(torch.int32)
         takes = accept_lengths[:bs].to(torch.int64).clamp(0, num_tokens)
-        row_starts = torch.arange(bs, device=positions.device, dtype=torch.int64) * num_tokens
+        row_starts = (
+            torch.arange(bs, device=positions.device, dtype=torch.int64) * num_tokens
+        )
         last_idx = row_starts + (takes - 1).clamp_min(0)
         last_pos = positions.index_select(0, last_idx).to(torch.int32)
         draft_seq_lens[:bs].copy_(torch.where(takes > 0, last_pos + 1, old_lens))

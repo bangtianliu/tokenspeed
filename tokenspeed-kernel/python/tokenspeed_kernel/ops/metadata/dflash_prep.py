@@ -21,7 +21,6 @@
 """Fused DFlash decode preparation: draft prefix/positions, block seq_lens, and KV write locations."""
 
 import torch
-
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import select_kernel
@@ -94,9 +93,7 @@ def _dflash_prepare_decode_and_locations_kernel(
     tl.store(block_end_lens_ptr + req, block_end)
 
     safe_accept = tl.minimum(tl.maximum(accept_len, 1), VERIFY_WIDTH)
-    current_token = tl.load(
-        output_tokens_ptr + req * VERIFY_WIDTH + safe_accept - 1
-    )
+    current_token = tl.load(output_tokens_ptr + req * VERIFY_WIDTH + safe_accept - 1)
     tl.store(block_ids_ptr + req * block_ids_stride.to(tl.int64), current_token)
     if WRITE_ANCHOR_IDS:
         anchor_id = tl.minimum(
@@ -150,9 +147,7 @@ def _dflash_prepare_decode_and_locations_kernel(
     "dflash_prepare_decode_and_locations",
     name="triton_dflash_prepare_decode_and_locations",
     solution="triton",
-    signatures=format_signatures(
-        "output_tokens", "dense", {torch.int32, torch.int64}
-    ),
+    signatures=format_signatures("output_tokens", "dense", {torch.int32, torch.int64}),
     priority=Priority.PORTABLE,
 )
 def triton_dflash_prepare_decode_and_locations(
@@ -335,7 +330,9 @@ def triton_gather_clamped_decode_inputs(
             f"input_ids_out.numel() ({input_ids_out.numel()}) != bs * width ({bs * width})"
         )
     if future_input_map.stride(1) != 1 or input_ids_out.stride(-1) != 1:
-        raise ValueError("future_input_map and input_ids_out must have unit last stride")
+        raise ValueError(
+            "future_input_map and input_ids_out must have unit last stride"
+        )
     width_pad = triton.next_power_of_2(max(width, 1))
     input_max = max(int(input_vocab_size) - 1, 0)
     cand_max = min(input_max, max(int(candidate_vocab_size) - 1, 0))
@@ -366,9 +363,7 @@ def gather_clamped_decode_inputs(
     kernel = select_kernel(
         "metadata",
         "gather_clamped_decode_inputs",
-        format_signature(
-            future_input_map=dense_tensor_format(future_input_map.dtype)
-        ),
+        format_signature(future_input_map=dense_tensor_format(future_input_map.dtype)),
     )
     kernel(
         future_input_map,

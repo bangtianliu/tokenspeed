@@ -27,9 +27,7 @@ import sys
 import pytest
 import torch
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=15, suite="runtime-1gpu")
@@ -45,9 +43,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 def _kernel_test_utils():
     kernel_test_dir = os.path.join(
-        os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        ),
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "tokenspeed-kernel",
         "test",
     )
@@ -68,9 +64,9 @@ def test_dflash_decode_cache_prep_matches_unfused(bs, width, page_size):
     max_pages = 8
     pool_size = 32
     req_pool_indices = torch.arange(bs, device=device, dtype=torch.int64) * 2 + 1
-    valid_cache_lengths = torch.arange(
-        pool_size + 1, device=device, dtype=torch.int32
-    ) * 7
+    valid_cache_lengths = (
+        torch.arange(pool_size + 1, device=device, dtype=torch.int32) * 7
+    )
     accept_lengths = (torch.arange(bs, device=device, dtype=torch.int32) % width) + 1
 
     # Mix normal positions, page boundaries, hole pages (<=0), and overflow.
@@ -87,9 +83,12 @@ def test_dflash_decode_cache_prep_matches_unfused(bs, width, page_size):
         + torch.arange(width, device=device, dtype=torch.int64).unsqueeze(0)
     ).reshape(-1)
 
-    page_table = torch.arange(
-        bs * max_pages, device=device, dtype=torch.int32
-    ).view(bs, max_pages) + 10
+    page_table = (
+        torch.arange(bs * max_pages, device=device, dtype=torch.int32).view(
+            bs, max_pages
+        )
+        + 10
+    )
     if max_pages > 2:
         page_table[:, 2] = 0  # hole page -> must route to slot 0
 
