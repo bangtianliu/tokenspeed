@@ -142,6 +142,26 @@ caches. The tag still guards reuse: a word is read only after this launch's
 flag. The choice is a stage's: plain words halve the bytes a consumer
 reads, and the producer waits for its stores to land before the flag.
 
+**Short critical hops may carry sentinel words.** A sentinel word is a
+plain 32-bit value that is its own readiness: 0 means empty, and a producer
+stores a value of 0 as 0x80000000 (-0.0), which reads as the same number.
+The consumer polls the words until none is 0, then stores 0 back. No tag
+guards these words, so three rules replace it. The words sit in a sentinel
+area at the start of the scratch whose layout depends only on the model's
+sentinel regions and its largest row count, never on a plan's rows or
+stages; so no region of another plan aliases them. Each region has two
+copies that alternate by launch parity, as a peer region does, so the
+emptying store of one launch lands before the producers of the launch two
+later write that copy. Each word has exactly one consumer thread in a
+launch. The area starts empty because the scratch is zero-initialized, and
+it shares the Iris heap's lifecycle, as the heap's Lamport mailboxes do.
+A sentinel hop saves the flag's round trip and the tag compare; use it
+where a few KiB cross on the critical path, and tagged pairs elsewhere. Every word has exactly one producer thread and, in a poll, one loading
+thread: a store or load that another wave repeats is not ordered with the
+empty, so a late repeat leaves a stale word, or a poll passes on one copy
+while the value used comes from another. Stores and polls check at
+compile time that their index layouts replicate no element.
+
 **A step starts and ends in the model.** One step is one forward. The model
 calls `start_step()` on its monokernel state before its layers and
 `finish_step()` after them. The values that cross layers within a step live in
@@ -258,6 +278,25 @@ intuition. The general rule: a task issues the loads that need no mailbox
 input before it polls. So put a stage that streams weights on CTAs that are
 idle while other stages produce its inputs. Each vendor README gives its
 tuning workflow.
+
+**A launch prefetches its code where a CTA's stages outgrow the instruction
+cache.** A monokernel is one binary that holds every stage, and each CTA runs
+the stages its placement gives it. On gfx1250 one 64 KiB instruction cache
+serves a WGP (one CTA). A Muse Spark CTA reaches 59 to 73 KB of a 98 to
+139 KB binary, so its stages evict one another's code every launch. Code
+fetched cold costs about 0.29 µs per KiB (about 1150 cycles per KiB, against
+512 warm). The kernel therefore sets MODE.SCALAR_PREFETCH_EN at entry, since
+`s_prefetch_inst` is a no-op until that bit is set and the bit is off by
+default. Each stage entry then prefetches the next 16 KiB of code. The
+compiler lays stages out in source order, so this window covers the stage
+body and the start of the next stage, and the measured cold cost falls to the
+warm rate. A prefetch must stay inside the code object. One that reaches
+an unmapped address faults the launch, so the kernel's code ends with a
+block that no wave runs, longer than the prefetch window. The launcher
+refuses a build that lacks the bit, the prefetches or that end block, or
+that places a prefetch after the end block (`check_instruction_prefetch`).
+Losing the bit or the prefetches costs only time, and no output check sees
+that.
 
 ## Adding a model
 

@@ -56,6 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa:
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
     _swizzle_mxfp4,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
     attention,
     dims,
@@ -64,6 +65,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.launch import (  # noqa: E402
     PROJ_WORDS,
     check_asm_registers,
+    check_instruction_prefetch,
     check_no_spills,
     check_occupancy,
     check_wmma_results_settled,
@@ -224,6 +226,9 @@ def _worker(
                 chain=rows,
                 proj_in=hand and launch > 0,
                 proj_out=hand and launch < launches - 1,
+                # Consecutive launches are layers of one kind: before a full
+                # layer, the gate's first halves hand off too (gnext/gatec).
+                next_full=full,
             )
             for launch in range(launches)
         ]
@@ -325,6 +330,7 @@ def _worker(
                 check_no_spills(kernel.asm["amdgcn"])
                 check_asm_registers(kernel.asm["amdgcn"])
                 check_wmma_results_settled(kernel.asm["amdgcn"])
+                check_instruction_prefetch(kernel.asm["amdgcn"])
                 refused = ""
             except RuntimeError as e:
                 refused = f"launch {launch} of {launches}: {e}"
@@ -452,6 +458,9 @@ def _worker(
         (False, 8, 3000, True, True),
         (True, 8, 3000, True, True),
         (True, 2, 3000, True, False),
+        # 16 rows: the attention's two passes of 64 WMMA rows.
+        (False, 16, 3000, True, True),
+        (True, 16, 3000, False, False),
     ],
 )
 def test_layer_matches_the_reference(
@@ -472,7 +481,9 @@ def test_layer_matches_the_reference(
 
 def test_one_row_refuses_the_hand_off():
     with pytest.raises(ValueError, match="past one row"):
-        layer.layer_plan(full=False, rows=1, chain=1, proj_in=True, proj_out=False)
+        layer.layer_plan(
+            full=False, rows=1, chain=1, proj_in=True, proj_out=False, next_full=False
+        )
 
 
 def test_check_asm_registers_refuses_high_vgprs_in_asm():
@@ -510,6 +521,48 @@ def test_check_no_spills_refuses_scratch():
         check_no_spills(clean + "; ScratchSize: 20\n")
     with pytest.raises(RuntimeError, match="spills"):
         check_no_spills("; NumVgprs: 338\n")
+
+
+def test_check_instruction_prefetch_refuses_a_build_without_it():
+    enable = (
+        "s_getreg_b32 s5, hwreg(HW_REG_WAVE_MODE)\ns_bitset1_b32 s5, 24\n"
+        "s_setreg_b32 hwreg(HW_REG_WAVE_MODE), s5\n"
+    )
+    prefetch = "s_prefetch_inst_pc_rel 0x18, null, 31\n"
+    # icache.pad as the compiler prints it: a fill in text subsection 1,
+    # which the assembler lays out after the function's code.
+    fill = (icache.SPAN.value + 1024) // 4
+    pad = (
+        f".subsection 1\n.fill {fill}, 4, 0xbf800000\n.subsection 0\ns_mov_b32 s7, 0\n"
+    )
+    check_instruction_prefetch(enable + prefetch + prefetch + pad)
+    # The pad ends the code wherever the compiler places its block, so a
+    # prefetch laid out after it is safe.
+    check_instruction_prefetch(enable + prefetch + pad + prefetch)
+    # Without the MODE bit the prefetches are NOPs.
+    with pytest.raises(RuntimeError, match="does not prefetch"):
+        check_instruction_prefetch(prefetch + pad)
+    with pytest.raises(RuntimeError, match="does not prefetch"):
+        check_instruction_prefetch(enable + pad)
+    # A prefetch issued before the bit is set is dropped.
+    with pytest.raises(RuntimeError, match="before the set"):
+        check_instruction_prefetch(prefetch + enable + prefetch + pad)
+    # Without the end padding a prefetch near the end can leave the code
+    # object, and that faults the launch.
+    with pytest.raises(RuntimeError, match="no end padding"):
+        check_instruction_prefetch(enable + prefetch)
+    # A write of bit 24 alone clears the live VGPR-MSB bits.
+    with pytest.raises(RuntimeError, match="bit 24 alone"):
+        check_instruction_prefetch(
+            "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 24, 1), 1\n" + prefetch + pad
+        )
+    # A shorter fill, or s_nop in the function's own code, is not the
+    # padding.
+    short = ".subsection 1\n.fill 64, 4, 0xbf800000\n.subsection 0\n"
+    with pytest.raises(RuntimeError, match="no end padding"):
+        check_instruction_prefetch(enable + prefetch + short)
+    with pytest.raises(RuntimeError, match="no end padding"):
+        check_instruction_prefetch(enable + prefetch + "s_nop 0\n" * fill)
 
 
 def test_check_occupancy_refuses_a_grid_that_is_not_resident():

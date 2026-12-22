@@ -31,6 +31,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import icache
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (
     attention,
     dims,
@@ -47,19 +48,31 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.weights import (
 
 MAX_ROWS = layer.MAX_ROWS
 # int32 words of a token row of a projection hand-off buffer (proj_in /
-# proj_out): FP32 partial sums of 8 K parts of the 2560 q | k | v rows.
+# proj_out): FP32 partial sums of 8 K parts of the 2560 q | k | v rows, then
+# (before a full-attention layer) gnext's sums of the gate tasks' first halves.
 PROJ_WORDS = int(qkvg.PROJ_WORDS)
 
 
 @functools.lru_cache(maxsize=None)
 def layer_plan(
-    full: bool, rows: int, chain: int, proj_in: bool, proj_out: bool
+    full: bool,
+    rows: int,
+    chain: int,
+    proj_in: bool,
+    proj_out: bool,
+    next_full: bool,
 ) -> Plan:
     """The plan of one launch: one per (kind of layer, rows, chain, whether
     it reads the previous launch's projection, whether it ends with the next
-    layer's), a compile-time argument of the kernel."""
+    layer's, whether that next layer is a full-attention one), a
+    compile-time argument of the kernel."""
     return layer.layer_plan(
-        full=full, rows=rows, chain=chain, proj_in=proj_in, proj_out=proj_out
+        full=full,
+        rows=rows,
+        chain=chain,
+        proj_in=proj_in,
+        proj_out=proj_out,
+        next_full=proj_out and next_full,
     )
 
 
@@ -77,7 +90,7 @@ def scratch_pairs(full: bool, max_rows: int) -> int:
     chain, and every plan lays the regions out alike (sized for the full
     layer's splits), so one scratch serves both kinds of layer."""
     return max(
-        layer_plan(full, rows, rows, i, o).scratch_pairs
+        layer_plan(full, rows, rows, i, o, o).scratch_pairs
         for rows in range(1, max_rows + 1)
         for i, o in hand_offs(rows)
     )
@@ -179,6 +192,56 @@ def check_wmma_results_settled(amdgcn: str) -> None:
         )
 
 
+def check_instruction_prefetch(amdgcn: str) -> None:
+    """Raise if the compiled layer does not prefetch its code, or could
+    prefetch past it. A CTA's stages span more code than the 64 KiB
+    instruction cache of its WGP, and the stage-entry prefetches
+    (``icache``) are NOPs unless the kernel set MODE.SCALAR_PREFETCH_EN
+    first: a build that lost either would serve correctly but refill its
+    code line by line, a slowdown no output check sees. A prefetch reaches
+    at most ``icache.SPAN`` past itself, and the end padding
+    (``icache.pad``, assembled after the function's last instruction
+    wherever the compiler places it) keeps that inside the code object:
+    without it a prefetch near the end faults the launch."""
+    lines = amdgcn.splitlines()
+    # icache.enable writes MODE back whole: a setreg of MODE loads the
+    # VGPR-MSB bits from the value's bits 19:12, so bit 24 alone clears them.
+    clobber = [
+        n for n, line in enumerate(lines) if "hwreg(HW_REG_WAVE_MODE, 24," in line
+    ]
+    if clobber:
+        raise RuntimeError(
+            "the Muse Spark gfx1250 layer writes MODE bit 24 alone, which clears "
+            f"the VGPR-MSB bits (amdgcn lines {clobber[:4]})"
+        )
+    enable = [
+        n
+        for n, line in enumerate(lines)
+        if "s_setreg_b32 hwreg(HW_REG_WAVE_MODE), " in line
+    ]
+    prefetch = [n for n, line in enumerate(lines) if "s_prefetch_inst_pc_rel" in line]
+    if not enable or not prefetch or min(prefetch) < min(enable):
+        raise RuntimeError(
+            "the Muse Spark gfx1250 layer does not prefetch its code: "
+            f"{len(enable)} MODE.SCALAR_PREFETCH_EN sets, {len(prefetch)} "
+            "instruction prefetches"
+            + (", the first before the set" if enable and prefetch else "")
+        )
+    # The pad: a fill of s_nop words in subsection 1, between subsection
+    # switches, of at least SPAN bytes.
+    pad = [
+        n
+        for n in range(1, len(lines) - 1)
+        if lines[n - 1].strip() == ".subsection 1"
+        and lines[n + 1].strip() == ".subsection 0"
+        and _fill_bytes(lines[n]) >= icache.SPAN.value
+    ]
+    if not pad:
+        raise RuntimeError(
+            "the Muse Spark gfx1250 layer may prefetch past its code: no end padding"
+        )
+
+
 # gfx1250: a CU has 4 SIMDs, and a CTA's waves spread over them.
 SIMDS_PER_CU = 4
 
@@ -215,6 +278,17 @@ def check_occupancy(amdgcn: str, waves_per_cta: int, ctas: int, cus: int) -> Non
         )
 
 
+def _fill_bytes(line: str) -> int:
+    """The bytes of an ``.fill count, 4, 0xbf800000`` (s_nop 0) line, else 0."""
+    parts = line.strip().removeprefix(".fill").split(",")
+    if not line.strip().startswith(".fill") or len(parts) != 3:
+        return 0
+    count, size, value = (p.strip() for p in parts)
+    if size != "4" or int(value, 0) != 0xBF800000:
+        return 0
+    return int(count, 0) * 4
+
+
 def _check(name: str, t: torch.Tensor, shape: tuple, dtypes: tuple) -> None:
     if tuple(t.shape) != shape or t.dtype not in dtypes or not t.is_contiguous():
         raise ValueError(
@@ -247,6 +321,7 @@ def launch_gluon_muse_spark_layer_gfx1250(
     v_cache: torch.Tensor,
     cos_sin: torch.Tensor | None,
     compile_only: bool,
+    tree_mask: torch.Tensor | None = None,
 ) -> None:
     """One step of one rank's layer for the rows of whole requests (a decode
     row each, or a speculative verify's ``chain`` consecutive tokens), on
@@ -289,6 +364,12 @@ def launch_gluon_muse_spark_layer_gfx1250(
         cos_sin: FP32 ``[positions, 64]`` rotary table (cos, then sin) for
             a sliding layer; None for a full-attention (NoPE) layer, which
             does not read it.
+        tree_mask: None, or (a speculative verify of ``chain`` rows a
+            request, at most 16) int64 ``[rows]``: each row's
+            ancestor-or-self bitmask over its request's rows, the root first
+            (a DFlash2 tree verify). ``seq_len`` then holds each row's
+            position plus one (its depth past the root's), and ``slot`` its
+            verify-window slot. None compiles the chain's code.
         compile_only: Only compile the launch, without running it: the caller
             compiles on every rank, synchronizes them, then launches (a
             launch polls its peers for about a minute before it traps).
@@ -344,6 +425,12 @@ def launch_gluon_muse_spark_layer_gfx1250(
             f"{mailbox.STUCK_WORDS}], got {stuck_rec.dtype} "
             f"{tuple(stuck_rec.shape)}"
         )
+    if tree_mask is not None:
+        _check("tree_mask", tree_mask, (rows,), (torch.int64,))
+        if chain < 2 or chain > 16:
+            raise ValueError(
+                f"tree_mask: a tree verify of 2 to 16 rows a request, got {chain}"
+            )
     for name, t in (("proj_in", proj_in), ("proj_out", proj_out)):
         if t is not None and (
             rows == 1
@@ -364,8 +451,21 @@ def launch_gluon_muse_spark_layer_gfx1250(
         and proj_in.data_ptr() == proj_out.data_ptr()
     ):
         raise ValueError("proj_in and proj_out: two buffers (the launch reads one)")
+    # Every sliding launch that hands off runs the next layer's gnext tasks,
+    # also before a sliding layer (whose gate stage ignores their sums), so
+    # all sliding launches run one binary. Alternating binaries costs each
+    # launch a refill of the instruction path that grows with how long ago
+    # its binary last ran (pattern bench, 8 rows, 131k: the sliding launch
+    # before a full one ran 101-105 us with a binary of its own and 86.7 us
+    # with the shared one, the same as the other sliding launches; gnext's
+    # own work costs ~1 us).
     plan = layer_plan(
-        weights.full, rows, chain, proj_in is not None, proj_out is not None
+        weights.full,
+        rows,
+        chain,
+        proj_in is not None,
+        proj_out is not None,
+        warm_next is not None and (warm_next.full or not weights.full),
     )
     if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
         raise ValueError(
@@ -404,16 +504,20 @@ def launch_gluon_muse_spark_layer_gfx1250(
         not weights.full,
         stuck_rec,
     )
+    # A tree verify compiles its own binary; a chain's takes no mask operand.
+    extra = {} if tree_mask is None else {"tree_mask": tree_mask}
     if compile_only:
         kernel = layer.gluon_muse_spark_layer_gfx1250.warmup(
             *args,
             grid=(plan.grid,),
             num_warps=dims.NUM_WARPS,
+            **extra,
             **extern_compile_options(),
         )
         check_no_spills(kernel.asm["amdgcn"])
         check_asm_registers(kernel.asm["amdgcn"])
         check_wmma_results_settled(kernel.asm["amdgcn"])
+        check_instruction_prefetch(kernel.asm["amdgcn"])
         check_occupancy(
             kernel.asm["amdgcn"],
             dims.NUM_WARPS,
@@ -422,13 +526,14 @@ def launch_gluon_muse_spark_layer_gfx1250(
         )
         return
     layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](
-        *args, num_warps=dims.NUM_WARPS, **extern_compile_options()
+        *args, num_warps=dims.NUM_WARPS, **extra, **extern_compile_options()
     )
 
 
 __all__ = [
     "MAX_ROWS",
     "check_asm_registers",
+    "check_instruction_prefetch",
     "check_occupancy",
     "check_wmma_results_settled",
     "launch_gluon_muse_spark_layer_gfx1250",

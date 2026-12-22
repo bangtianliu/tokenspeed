@@ -42,6 +42,16 @@ rounds its FP32 sums.
   pairs ``anx``). It stores its FP32 partial sums to the next launch's
   projection buffer (``PROJ_WORDS`` words a row: [K eighth][q | k | v row]),
   whose consumers add the eight parts in order.
+* gnext, 64 tasks (with qnext): the first half of each next-layer gate
+  task (block ``task // 4``, the first 8 of the 16 weight tiles of K
+  quarter ``task % 4``, 256 KiB, whole in LDS like a qnext slice). It
+  stores its FP32 WMMA accumulator, unrounded, after the q | k | v words of
+  the buffer row ([K quarter][gate row]). The next launch's gate task
+  (:func:`gate_cont_stage`) loads it and runs the last 8 tiles on top: the
+  WMMAs accumulate in the same order, so its quarter sums equal a whole
+  gate task's bit for bit, and it streams 256 KiB instead of 512 KiB. On a
+  full layer the gate tasks share CTAs with attention tasks, which waited
+  for the whole 512 KiB stream (~5 us on the launch, single GPU).
 """
 
 from __future__ import annotations
@@ -65,8 +75,14 @@ QKV_BLOCKS = gl.constexpr(GATE_ROW // GEMV_ROWS)  # 20
 GATE_BLOCKS = gl.constexpr((QKVG - GATE_ROW) // GEMV_ROWS)  # 16
 NEXT_KSPLIT = gl.constexpr(8)
 NEXT_TILES = gl.constexpr(HIDDEN // NEXT_KSPLIT // BK)  # weight tiles a qnext task
-# int32 words a row of the projection buffer: FP32 [K eighth][q | k | v row].
-PROJ_WORDS = gl.constexpr(int(NEXT_KSPLIT) * int(GATE_ROW))
+GATE_TASKS = gl.constexpr(KSPLIT * GATE_BLOCKS)  # 64
+# int32 words a row of the projection buffer: FP32 [K eighth][q | k | v row],
+# then the gnext accumulators [K quarter][gate row] (GATE_AT).
+GATE_AT = gl.constexpr(int(NEXT_KSPLIT) * int(GATE_ROW))
+PROJ_WORDS = gl.constexpr(int(GATE_AT) + int(KSPLIT) * (int(QKVG) - int(GATE_ROW)))
+# A gnext task takes the first NEXT_TILES of a gate task's TILES (its slice
+# is a qnext slice's size, so both share one LDS ring).
+GATE_SPLIT_TILES = NEXT_TILES
 
 # FP32 partial sums [K quarter][row]: of q | k | v, and of the gate.
 REGIONS = (
@@ -75,21 +91,27 @@ REGIONS = (
 )
 
 
-def stages(bases: dict[str, int], own: bool) -> tuple[Stage, ...]:
+def stages(
+    bases: dict[str, int], own: bool, cont: bool
+) -> tuple[Stage, ...]:
     """QKVG (when the launch projects its own q | k | v: ``own``) and gate,
-    placed by ``bases``."""
+    placed by ``bases``; with ``cont``, only the gate tasks' second halves
+    (gatec, :func:`gate_cont_stage`)."""
     qkv, gate = placement(bases, ("qkvg", "gate"))
     return (
         (Stage("qkvg", int(KSPLIT * QKV_BLOCKS), qkv, writes=("qkvg",)),) if own else ()
     ) + (
-        Stage("gate", int(KSPLIT * GATE_BLOCKS), gate, writes=("gate",)),
+        Stage("gatec" if cont else "gate", int(GATE_TASKS), gate, writes=("gate",)),
     )
 
 
-def next_stages(bases: dict[str, int]) -> tuple[Stage, ...]:
-    """The next layer's q | k | v tasks (qnext), placed by ``bases``."""
-    (qnext,) = placement(bases, ("qnext",))
-    return (Stage("qnext", int(NEXT_KSPLIT * QKV_BLOCKS), qnext, reads=("anx",)),)
+def next_stages(bases: dict[str, int], gnext: bool) -> tuple[Stage, ...]:
+    """The next layer's q | k | v tasks (qnext) and, with ``gnext``, the
+    first halves of its gate tasks (gnext), placed by ``bases``."""
+    q_base, g_base = placement(bases, ("qnext", "gnext"))
+    return (Stage("qnext", int(NEXT_KSPLIT * QKV_BLOCKS), q_base, reads=("anx",)),) + (
+        (Stage("gnext", int(GATE_TASKS), g_base, reads=("anx",)),) if gnext else ()
+    )
 
 
 @gluon.jit
@@ -164,6 +186,98 @@ def gate_stage(mb, task, w, a, a_stride, STAGE: gl.constexpr):
 
 
 @gluon.jit
+def gate_cont_stage(mb, task, w, a, a_stride, proj, STAGE: gl.constexpr):
+    """Gate task ``task`` of a launch whose previous launch ran gnext: the
+    last ``TILES - GATE_SPLIT_TILES`` weight tiles of the task's K quarter,
+    on top of the gnext accumulator in ``proj`` (int32 ``[rows,
+    PROJ_WORDS]``, the launch's ``proj_in``). Puts what :func:`gate_stage`
+    puts, bit for bit."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    mb.stamp(STAGE, trace.START)
+    blk = task // KSPLIT
+    quarter = task % KSPLIT
+    n0 = (QKV_BLOCKS + blk) * GEMV_ROWS
+    k0 = quarter * (HIDDEN // KSPLIT) + GATE_SPLIT_TILES * BK
+    REST: gl.constexpr = TILES - GATE_SPLIT_TILES
+    desc = gemv.weight_descriptor(w, QKVG, HIDDEN, HIDDEN, GEMV_ROWS, BK)
+    ring = gemv.weight_ring(desc, BUFFERS)
+    gemv.prefetch(desc, ring, n0, k0, REST)
+    xs = gemv.row_buffer(BK, REST)
+    gemv.store_rows(xs, a, R, a_stride, k0, R <= gemv.SPREAD_ROWS)
+    layout: gl.constexpr = gemv.wmma_layout(gl.num_warps())
+    r = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, layout))[:, None]
+    c = gl.arange(0, GEMV_ROWS, gl.SliceLayout(0, layout))[None, :]
+    at = r * PROJ_WORDS + GATE_AT + quarter * (QKVG - GATE_ROW) + blk * GEMV_ROWS + c
+    # Rows past the launch's are zero, as a whole task's padding rows.
+    acc = gl.load(proj + at, mask=(r < R) & (c >= 0), other=0).to(
+        gl.float32, bitcast=True
+    )
+    gemv.lds_barrier()
+    mb.stamp(STAGE, trace.READY)
+    out = gemv.gemv(xs, desc, ring, n0, k0, acc)
+    mb.stamp(STAGE, trace.COMPUTED)
+    _put_rows(mb, "gate", out, quarter * (QKVG - GATE_ROW) + blk * GEMV_ROWS)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def qnext_ring(w):
+    """The descriptor of the next layer's fused weight (BF16 ``[4608,
+    8192]``) and a qnext task's LDS tiles (its whole slice; nothing loads
+    yet)."""
+    desc = gemv.weight_descriptor(w, QKVG, HIDDEN, HIDDEN, GEMV_ROWS, BK)
+    return desc, gemv.weight_ring(desc, NEXT_TILES)
+
+
+@gluon.jit
+def qnext_prefetch(mb, task, desc, ring, STAGE: gl.constexpr):
+    """Issue qnext task ``task``'s weight loads, its whole slice (nothing
+    waits)."""
+    mb.stamp(STAGE, trace.START)
+    n0 = task // NEXT_KSPLIT * GEMV_ROWS
+    k0 = task % NEXT_KSPLIT * (HIDDEN // NEXT_KSPLIT)
+    gemv.prefetch(desc, ring, n0, k0, NEXT_TILES)
+
+
+@gluon.jit
+def gnext_prefetch(mb, task, desc, ring, STAGE: gl.constexpr):
+    """Issue gnext task ``task``'s weight loads (the first
+    ``GATE_SPLIT_TILES`` tiles of gate task ``task``) into a
+    :func:`qnext_ring` (nothing waits)."""
+    mb.stamp(STAGE, trace.START)
+    n0 = (QKV_BLOCKS + task // KSPLIT) * GEMV_ROWS
+    k0 = task % KSPLIT * (HIDDEN // KSPLIT)
+    gemv.prefetch(desc, ring, n0, k0, GATE_SPLIT_TILES)
+
+
+@gluon.jit
+def gnext_finish(mb, task, desc, ring, proj, STAGE: gl.constexpr):
+    """Gnext task ``task`` after :func:`gnext_prefetch`: poll this launch's
+    output rows of the task's K range (``anx``) and store the FP32 WMMA
+    accumulator of its 128 gate rows to ``proj`` (int32 ``[rows,
+    PROJ_WORDS]``, at ``GATE_AT``), for the next launch's
+    :func:`gate_cont_stage`."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    blk = task // KSPLIT
+    quarter = task % KSPLIT
+    n0 = (QKV_BLOCKS + blk) * GEMV_ROWS
+    k0 = quarter * (HIDDEN // KSPLIT)
+    xs = gemv.row_buffer(BK, GATE_SPLIT_TILES)
+    gemv.store_pair_rows(xs, mb, "anx", k0)
+    gemv.lds_barrier()
+    mb.stamp(STAGE, trace.READY)
+    acc = gemv.gemv(xs, desc, ring, n0, k0)
+    mb.stamp(STAGE, trace.COMPUTED)
+    r, c = gemv.result_indices(acc)
+    r = r[:, None]
+    c = c[None, :]
+    at = r * PROJ_WORDS + GATE_AT + quarter * (QKVG - GATE_ROW) + blk * GEMV_ROWS + c
+    # Unrounded and with its sign of zero: the next launch continues it.
+    gl.store(proj + at, acc.to(gl.int32, bitcast=True), mask=(r < R) & (c >= 0))
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
 def qnext_issue(mb, task, w, STAGE: gl.constexpr):
     """Issue qnext task ``task``'s weight loads, its whole slice (nothing
     waits). Returns the descriptor and the LDS tiles for
@@ -172,12 +286,8 @@ def qnext_issue(mb, task, w, STAGE: gl.constexpr):
     Args:
         w: The next layer's fused weight, BF16 ``[4608, 8192]``.
     """
-    mb.stamp(STAGE, trace.START)
-    desc = gemv.weight_descriptor(w, QKVG, HIDDEN, HIDDEN, GEMV_ROWS, BK)
-    ring = gemv.weight_ring(desc, NEXT_TILES)
-    n0 = task // NEXT_KSPLIT * GEMV_ROWS
-    k0 = task % NEXT_KSPLIT * (HIDDEN // NEXT_KSPLIT)
-    gemv.prefetch(desc, ring, n0, k0, NEXT_TILES)
+    desc, ring = qnext_ring(w)
+    qnext_prefetch(mb, task, desc, ring, STAGE)
     return desc, ring
 
 
