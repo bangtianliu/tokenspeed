@@ -513,14 +513,14 @@ def xq_stage(mb, task, pre_gain, STAGE: gl.constexpr):
     half = task % KSPLIT
     nw: gl.constexpr = gl.num_warps()
     G: gl.constexpr = K_HALF // 32  # MXFP4 blocks of a half
-    # [block, pair]: a block's 16 pairs over two threads.
-    pl: gl.constexpr = gl.BlockedLayout([1, 8], [16, 2], [nw, 1], [1, 0])
-    g = gl.arange(0, G, gl.SliceLayout(1, pl))[:, None]
-    j = gl.arange(0, 16, gl.SliceLayout(0, pl))[None, :]
+    # Each of four threads polls four distinct pairs per block. This also
+    # puts the result directly in the layout used for quantization.
+    pv: gl.constexpr = gl.BlockedLayout([1, 4], [8, 4], [nw, 1], [1, 0])
+    g = gl.arange(0, G, gl.SliceLayout(1, pv))[:, None]
+    j = gl.arange(0, 16, gl.SliceLayout(0, pv))[None, :]
     mine = half * (K_HALF // 2) + g * 16 + j
     other = (1 - half) * (K_HALF // 2) + g * 16 + j
-    # [block, value]: a block's 32 values over 4 threads, 8 each, no thread
-    # holding another's (the poll's layout holds every pair twice), so the
+    # [block, value]: a block's 32 values over 4 threads, 8 each, so the
     # packed bytes land in _words's layout.
     vl: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [nw, 1], [1, 0])
     gk = gl.arange(0, G, gl.SliceLayout(1, vl))[:, None]
@@ -533,21 +533,23 @@ def xq_stage(mb, task, pre_gain, STAGE: gl.constexpr):
     hi = (got & -65536).to(gl.float32, bitcast=True)
     lo2 = (got2 << 16).to(gl.float32, bitcast=True)
     hi2 = (got2 & -65536).to(gl.float32, bitcast=True)
-    # Both halves' sums of squares in one reduction (the same order each, so
-    # the same bits as two), then half ``half``'s plus the other's.
-    sq = gl.sum(
-        gl.sum(gl.join(lo * lo + hi * hi, lo2 * lo2 + hi2 * hi2), axis=1), axis=0
-    )
+    # Reproduce the original reduction. Within each block successive
+    # levels combine adjacent pairs, groups of four, then the two halves.
+    squares = gl.join(lo * lo + hi * hi, lo2 * lo2 + hi2 * hi2)
+    pairs = gl.reshape(squares, [G, 2, 2, 2, 2, 2])
+    groups2 = gl.sum(pairs, axis=4)
+    groups4 = gl.sum(groups2, axis=3)
+    halves = gl.sum(groups4, axis=2)
+    blocks = gl.sum(halves, axis=1)
+    # Restore 16 blocks per wave for the last reduction. Eight blocks per
+    # wave would move the distance-8 add past the distance-32 and -16 adds.
+    block_layout: gl.constexpr = gl.BlockedLayout([1, 2], [16, 2], [nw, 1], [1, 0])
+    sq = gl.sum(gl.convert_layout(blocks, block_layout), axis=0)
     mine_ss, other_ss = gl.split(sq)
     ss = mine_ss + other_ss
     inv = gl.rsqrt(ss / POOLED + PRE_EPS)
-    # The half's BF16 pairs, a pair a word (half the bytes of its FP32
-    # values), into the quantize layout: 4 pairs a thread, so the values
-    # join into vl's 8.
-    pv: gl.constexpr = gl.BlockedLayout([1, 4], [8, 4], [nw, 1], [1, 0])
-    gv = gl.convert_layout(got, pv)
-    lo = (gv << 16).to(gl.float32, bitcast=True)
-    hi = (gv & -65536).to(gl.float32, bitcast=True)
+    # ``got`` is already in ``pv`` (4 pairs/thread), so ``lo`` and ``hi`` join
+    # directly into ``vl``'s 8 values/thread with no LDS convert_layout.
     x = gl.convert_layout(gl.reshape(gl.join(lo, hi), [G, 32]), vl)
     x = (x * inv * gain).to(gl.bfloat16).to(gl.float32)
     l3: gl.constexpr = gl.BlockedLayout([1, 1, 8], [8, 1, 4], [nw, 1, 1], [2, 1, 0])

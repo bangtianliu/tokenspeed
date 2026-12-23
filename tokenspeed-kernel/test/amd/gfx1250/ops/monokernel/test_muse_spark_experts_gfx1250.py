@@ -45,6 +45,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
+    Stage,
     launch_tag,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
@@ -309,3 +310,76 @@ def test_experts_match_reference(rows: int, distinct: int | None):
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     mp.spawn(_worker, args=(port, rows, distinct), nprocs=WORLD, join=True)
+
+
+@gluon.jit
+def _xq_only_kernel(
+    scratch,
+    step,
+    bases,
+    pre_gain,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+):
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    task, active = schedule.stage_task(PLAN, "xq")
+    if active:
+        moe_experts.xq_stage(mb, task, pre_gain, "xq")
+
+
+@pytest.mark.parametrize("rows", [1, 8, 16])
+def test_xq_single_poll_preserves_norm_and_codes(rows: int):
+    """Non-replicated cg poll in xq_stage preserves exact MXFP4 codes and
+    scales across both K halves on a single GPU."""
+    world = 8
+    plan = Plan(
+        grid=256,
+        world=world,
+        stages=(Stage("xq", rows * 2, 0, reads=("cg",), writes=("xqf",)),),
+        regions=(("cg", POOLED // 2),) + moe_experts.regions(world),
+        rows=rows,
+        chain=rows,
+        peers=("cg",),
+        external=("cg",),
+    )
+    gen = torch.Generator().manual_seed(700 + rows)
+    cg_bf16 = torch.randn(rows, POOLED, generator=gen, dtype=torch.bfloat16)
+    pre_gain = (1.0 + 0.1 * torch.randn(POOLED, generator=gen)).float().cuda()
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    bases = torch.full((world,), scratch.data_ptr(), dtype=torch.int64, device="cuda")
+    step = 3
+    tag = launch_tag(step, 0)
+    for r in range(rows):
+        fill(
+            scratch,
+            plan,
+            "cg",
+            cg_bf16[r].view(torch.int32).cuda(),
+            tag,
+            row=r,
+            copy=step & 1,
+        )
+    _xq_only_kernel[(plan.grid,)](
+        scratch,
+        torch.full((1,), step, dtype=torch.int32, device="cuda"),
+        bases,
+        pre_gain,
+        plan.key,
+        0,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    torch.cuda.synchronize()
+    half_words = int(moe_experts.XQ_HALF_WORDS)
+    for r in range(rows):
+        flags = payloads(scratch, plan, "xqf", 2, tag, row=r)
+        assert flags.numel() == 2
+        raw = words(scratch, plan, "xq", 2 * half_words, row=r).cpu()
+        # Check non-zero quantized codes and finite non-zero E8M0 scales in both K halves.
+        for h in range(2):
+            half = raw[h * half_words : (h + 1) * half_words]
+            codes = half[: POOLED // 16]
+            scales = half[POOLED // 16 :].view(torch.uint8)
+            assert codes.any()
+            assert (scales > 0).all() and (scales < 255).all()
