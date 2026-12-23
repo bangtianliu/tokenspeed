@@ -419,7 +419,9 @@ def unr_stage(
     s_by = gl.sum(by_lo * by_lo + by_hi * by_hi, axis=0)
     s_x = gl.sum(ah_lo * by_lo + ah_hi * by_hi, axis=0)
     s_ah = gl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=0)
-    q = gl.arange(0, SUMS, gl.BlockedLayout([1], [32], [nw], [0]))
+    gl.static_assert(nw % WORLD == 0)
+    ul: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [WORLD, nw // WORLD], [1, 0])
+    q = gl.arange(0, SUMS, gl.SliceLayout(0, ul))
     sums = gl.where(q == 0, s_y, gl.where(q == 1, s_by, gl.where(q == 2, s_x, s_ah)))
     mb.stamp(STAGE, trace.COMPUTED)
     # The puts go out as [rank, word]: each wave stores whole 128 B lines
@@ -427,8 +429,6 @@ def unr_stage(
     # ranks in turn and no store fills part of a line. In the pair layout
     # every wave holds every value, so one wave would issue them all.
     WORDS: gl.constexpr = GEMV_ROWS // 2
-    gl.static_assert(nw % WORLD == 0)
-    ul: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [WORLD, nw // WORLD], [1, 0])
     dst = gl.arange(0, WORLD, gl.SliceLayout(1, ul))[:, None]
     hc0 = RANK * OWNED + blk * GEMV_ROWS  # the block's first hidden column
     w = gl.arange(0, WORDS, gl.SliceLayout(0, ul))[None, :]
@@ -444,13 +444,12 @@ def unr_stage(
         AH_AT + hc0 + v + gl.zeros_like(dst),
         ahw[None, :] + gl.zeros_like(dst),
     )
-    for p in gl.static_range(WORLD):
-        mb.put_peer(
-            "ffn",
-            p,
-            SUMS_AT + (RANK * BLOCKS + blk) * SUMS + q,
-            sums.to(gl.int32, bitcast=True),
-        )
+    mb.put_peers(
+        "ffn",
+        dst,
+        SUMS_AT + (RANK * BLOCKS + blk) * SUMS + q[None, :] + gl.zeros_like(dst),
+        sums.to(gl.int32, bitcast=True)[None, :] + gl.zeros_like(dst),
+    )
     mb.stamp(STAGE, trace.END)
 
 

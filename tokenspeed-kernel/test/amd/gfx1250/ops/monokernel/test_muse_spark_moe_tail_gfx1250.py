@@ -47,6 +47,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
+    Stage,
     launch_tag,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
@@ -285,3 +286,119 @@ def test_moe_tail_combines_projects_and_closes_the_layer(rows: int):
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     mp.spawn(_worker, args=(port, rows), nprocs=WORLD, join=True)
+
+
+@gluon.jit
+def _unr_only_kernel(
+    scratch,
+    step,
+    bases,
+    post_gain,
+    alpha,
+    beta,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+):
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    task, active = schedule.stage_task(PLAN, "unr")
+    if active:
+        moe_tail.unr_stage(mb, task, post_gain, alpha, beta, RANK, "unr")
+
+
+@pytest.mark.parametrize("world", [4, 8])
+def test_unr_publishes_all_four_ffn_sums_to_every_peer(world: int):
+    """One-peer-per-wave sums put in unr_stage writes identical tagged p,
+    ah, and all four block sums to every peer buffer across all rows at TP4 and TP8."""
+    rows = 2
+    owned = dims.owned_of(world)
+    blocks = moe_tail.blocks_of(world)
+    plan = Plan(
+        grid=256,
+        world=world,
+        stages=(Stage("unr", blocks * rows, 0, reads=("up", "hp"), writes=("ffn",)),),
+        regions=(("hp", owned),) + moe_tail.regions(world),
+        rows=rows,
+        chain=rows,
+        peers=("ffn",),
+        external=("up", "hp"),
+    )
+    scratches = [
+        torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        for _ in range(world)
+    ]
+    bases = torch.tensor(
+        [s.data_ptr() for s in scratches], dtype=torch.int64, device="cuda"
+    )
+    gen = torch.Generator().manual_seed(1100 + world)
+    up = torch.randn(rows, int(moe_tail.UKS), owned, generator=gen).float().cuda()
+    hp = torch.randn(rows, owned, generator=gen).float().cuda()
+    post_gain = (1.0 + 0.1 * torch.randn(HIDDEN, generator=gen)).float().cuda()
+    alpha = (0.5 + 0.1 * torch.randn(owned, generator=gen)).float().cuda()
+    beta = (0.5 + 0.1 * torch.randn(HIDDEN, generator=gen)).float().cuda()
+    step = 3
+    tag = launch_tag(step, 0)
+    rank = 0
+    for r in range(rows):
+        fill(
+            scratches[rank], plan, "up", up[r].reshape(-1).view(torch.int32), tag, row=r
+        )
+        fill(scratches[rank], plan, "hp", hp[r].view(torch.int32), tag, row=r)
+    _unr_only_kernel[(plan.grid,)](
+        scratches[rank],
+        torch.full((1,), step, dtype=torch.int32, device="cuda"),
+        bases,
+        post_gain,
+        alpha,
+        beta,
+        plan.key,
+        rank,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    torch.cuda.synchronize()
+    sums_at = int(moe_tail.SUMS_AT) + rank * blocks * int(moe_tail.SUMS)
+    sums_n = blocks * int(moe_tail.SUMS)
+    p_ref = up.cpu().sum(dim=1).to(torch.bfloat16).float()
+    y_ref = p_ref * post_gain.cpu()[:owned]
+    by_ref = beta.cpu()[:owned] * y_ref
+    ah_ref = alpha.cpu() * hp.cpu()
+    ffn_base = plan.offset("ffn") + (step & 1) * plan.peer_copy("ffn")
+
+    def _tagged_slice(buf, r, offset, count):
+        pairs = buf[
+            ffn_base
+            + r * plan.row_pairs
+            + offset : ffn_base
+            + r * plan.row_pairs
+            + offset
+            + count
+        ].cpu()
+        assert bool(((pairs >> 32) == tag).all())
+        return pairs.to(torch.int32)
+
+    ref_slices = {}
+    for p in range(world):
+        for r in range(rows):
+            p_got = _tagged_slice(scratches[p], r, 0, owned // 2)
+            ah_got = _tagged_slice(scratches[p], r, int(moe_tail.AH_AT), owned)
+            s_got = _tagged_slice(scratches[p], r, sums_at, sums_n)
+            if p == 0:
+                ref_slices[r] = (p_got, ah_got, s_got)
+                s_f32 = s_got.view(torch.float32).view(blocks, 4)
+                for b in range(blocks):
+                    sl = slice(b * 128, (b + 1) * 128)
+                    want = torch.tensor(
+                        [
+                            (y_ref[r, sl] ** 2).sum(),
+                            (by_ref[r, sl] ** 2).sum(),
+                            (ah_ref[r, sl] * by_ref[r, sl]).sum(),
+                            (ah_ref[r, sl] ** 2).sum(),
+                        ],
+                        dtype=torch.float32,
+                    )
+                    torch.testing.assert_close(s_f32[b], want, rtol=1e-5, atol=1e-5)
+            else:
+                assert torch.equal(p_got, ref_slices[r][0])
+                assert torch.equal(ah_got, ref_slices[r][1])
+                assert torch.equal(s_got, ref_slices[r][2])
