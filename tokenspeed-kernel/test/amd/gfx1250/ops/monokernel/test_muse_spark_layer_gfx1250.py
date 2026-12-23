@@ -953,6 +953,75 @@ def _ghost_bases(scratch: torch.Tensor, rank: int, world: int):
     return torch.tensor(ptrs, dtype=torch.int64, device=scratch.device), ghosts
 
 
+# What a peer's buffer holds before a launch: no launch tag, no empty word.
+UNWRITTEN = 0x5A5A5A5A5A5A5A5A
+
+
+def _peer_slots(plan, rank, peer):
+    """The pairs ``{region: [(first, count)]}`` of a row that rank ``rank``
+    puts into rank ``peer``'s copy of every tagged peer region of ``plan``."""
+    world = plan.world
+    owned, words = dims.owned_of(world), dims.pool_rows_of(world) // 2
+    sums = moe_tail.blocks_of(world) * int(moe_tail.SUMS)
+    # The pooled columns go to the rank's own node only, its twin's too.
+    near = dims.node_base(peer) == dims.node_base(rank)
+    shards = sorted({rank, dims.remote_twin(rank, world)}) if near else []
+    slots = dict(
+        red=[(rank * HIDDEN // 2, HIDDEN // 2)],
+        lg2=[(rank * 256, 256)],
+        cg=[(shard * words, words) for shard in shards],
+        rr=[(rank * TOP_K * POOLED // 2, TOP_K * POOLED // 2)],
+        ffn=[
+            (rank * owned // 2, owned // 2),
+            (int(moe_tail.AH_AT) + rank * owned, owned),
+            (int(moe_tail.SUMS_AT) + rank * sums, sums),
+        ],
+    )
+    # A region added to the plan must be added here.
+    assert set(slots) == set(plan.peers), plan.peers
+    assert [name for name, _ in plan.sentinels] == ["lg"], plan.sentinels
+    return slots
+
+
+def _lg_words(buffer, plan, rank, copy):
+    """Rank ``rank``'s sentinel words of ``lg`` in ``buffer`` (a view):
+    int32 ``[rows, 256]``."""
+    width = plan.sentinel_row_words("lg")
+    start = plan.sentinel_word("lg") + copy * plan.sentinel_copy_words("lg")
+    area = buffer.view(torch.int32)[start : start + plan.rows * width]
+    return area.view(plan.rows, width)[:, rank * 256 : (rank + 1) * 256]
+
+
+def _check_peer_puts(plan, scratch, ghosts, rank, tag, copy):
+    """Check every pair of the other ranks' buffers after a launch of rank
+    ``rank``. ``ghosts`` ``{peer: buffer}`` were filled with ``UNWRITTEN``
+    before it. The rank's slots must hold the tagged pairs of its own
+    ``scratch``, and all else must still be ``UNWRITTEN``. The launch empties
+    its own ``lg`` words as it reads them, so the peers' are compared with
+    each other. Returns them (int32 ``[rows, 256]``)."""
+    assert sorted(ghosts) == [r for r in range(plan.world) if r != rank]
+    lg = _lg_words(next(iter(ghosts.values())), plan, rank, copy)
+    unwritten = UNWRITTEN & 0xFFFFFFFF
+    assert not ((lg == 0) | (lg == unwritten)).any(), "lg: a word is missing"
+    for peer, ghost in ghosts.items():
+        want = torch.full_like(ghost, UNWRITTEN)
+        _lg_words(want, plan, rank, copy).copy_(lg)
+        for region, slots in _peer_slots(plan, rank, peer).items():
+            base = plan.offset(region) + copy * plan.peer_copy(region)
+            for row in range(plan.rows):
+                for first, count in slots:
+                    at = base + row * plan.row_pairs + first
+                    own = scratch[at : at + count]
+                    assert (own >> 32 == tag).all(), (region, row, "own tag")
+                    want[at : at + count] = own
+        wrong = (ghost != want).nonzero()
+        assert not len(wrong), (
+            f"rank {rank}'s launch: {len(wrong)} wrong pairs at peer {peer}, "
+            f"the first at {int(wrong[0])}"
+        )
+    return lg
+
+
 def _publish(scratch, plan, region, at, words, tag, row, copy):
     """Tagged int32 ``words`` at pair ``at`` of row ``row`` of peer region
     ``region`` (launch copy ``copy``), as a peer's put would land."""
@@ -1065,11 +1134,12 @@ def _publish_peers(scratch, plan, peers, world, tag, copy):
             _publish_sentinels(scratch, plan, "lg", src * 256, v["lg"][row], row, copy)
 
 
-def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
+def _rank_launches(world, rank, full, rows, length, hand, fp8, experts_bf16):
     """Rank ``rank`` of a group of ``world`` on one GPU: two launches, or
     with ``hand`` three (as :func:`_worker`'s), the other ranks' puts
     published before each, each checked against the reference of its
-    outputs from the published values and the rank's own."""
+    outputs from the published values and the rank's own, and its puts to
+    every other rank against its own copies."""
     dev = torch.device("cuda")
     kv = torch.float8_e4m3fn if fp8 else torch.bfloat16
     launches = 3 if hand else 2
@@ -1080,27 +1150,35 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
     window = 0 if full else layer.WINDOW
     plans = [
         layer.layer_plan(
-            world=world, full=full, experts_bf16=False, rows=rows, chain=rows,
-            proj_in=hand and launch > 0, proj_out=hand and launch < launches - 1,
+            world=world, full=full, experts_bf16=experts_bf16, rows=rows,
+            chain=rows, proj_in=hand and launch > 0,
+            proj_out=hand and launch < launches - 1,
         )
         for launch in range(launches)
     ]  # fmt: skip
     scratch = torch.zeros(
         (max(p.scratch_pairs for p in plans),), dtype=torch.int64, device=dev
     )
-    bases, _ghosts = _ghost_bases(scratch, rank, world)
+    bases, buffers = _ghost_bases(scratch, rank, world)
+    others = [r for r in range(world) if r != rank]
+    ghosts = dict(zip(others, buffers, strict=True))
     projs = [
         torch.zeros(rows, proj_words(world), dtype=torch.int32, device=dev)
         for _ in range(2)
     ]
-    raw = _raw_experts(rank, world)
-    w13, s13 = _swizzle_mxfp4(*(t.to(dev) for t in raw[:2]))
-    w2, s2 = _swizzle_mxfp4(*(t.to(dev) for t in raw[2:]))
-    expert_ops = (
-        w13, s13, w2, s2,
-        w13.stride(0), w13.stride(2), s13.stride(0), s13.stride(2),
-        w2.stride(0), w2.stride(2), s2.stride(0), s2.stride(2),
-    )  # fmt: skip
+    if experts_bf16:
+        raw, partials_of = _bf16_experts(rank, world), _bf16_expert_partials
+        w13, w2 = (t.to(dev) for t in raw)
+        expert_ops = (w13, w2, w13.stride(0), w2.stride(0))
+    else:
+        raw, partials_of = _raw_experts(rank, world), ref.expert_partials_of
+        w13, s13 = _swizzle_mxfp4(*(t.to(dev) for t in raw[:2]))
+        w2, s2 = _swizzle_mxfp4(*(t.to(dev) for t in raw[2:]))
+        expert_ops = (
+            w13, s13, w2, s2,
+            w13.stride(0), w13.stride(2), s13.stride(0), s13.stride(2),
+            w2.stride(0), w2.stride(2), s2.stride(0), s2.stride(2),
+        )  # fmt: skip
     prev_a_out = None
     for launch in range(launches):
         plan = plans[launch]
@@ -1138,7 +1216,7 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
         # The others' route partials at the scale of this rank's (of its
         # pooled columns repeated: a scale only).
         rr_scale = float(
-            ref.expert_partials_of(
+            partials_of(
                 raw, want_pooled.repeat(1, world).to(dev), sh["pre_exp_gain"],
                 want_ids.long().to(dev),
             ).float().std()
@@ -1148,6 +1226,8 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
         step, layer_index = 3, 2 + launch
         tag, copy = launch_tag(step, layer_index), layer_index & 1
         _publish_peers(scratch, plan, peers, world, tag, copy)
+        for ghost in buffers:
+            ghost.fill_(UNWRITTEN)
         args = (
             scratch,
             torch.full((1,), step, dtype=torch.int32, device=dev),
@@ -1178,6 +1258,12 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
         check_instruction_prefetch(kernel.asm["amdgcn"])
         layer.gluon_muse_spark_layer_gfx1250[(plan.grid,)](*args, **options)
         torch.cuda.synchronize()
+
+        lg = _check_peer_puts(plan, scratch, ghosts, rank, tag, copy)
+        gated = b.float() * sh["beta1"] * sh["pre_gain"]
+        want_lg = gated[:, own] @ sh["router"][:, own].T
+        err = _rel_rms(lg.contiguous().view(torch.float32).cpu(), want_lg)
+        assert err < 2**-7, err
 
         pooled = torch.stack(
             [
@@ -1219,7 +1305,7 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
         # The rest from the kernel's pooled rows and picks, this rank's
         # expert partials and the published ones (in rank order).
         mine = (
-            ref.expert_partials_of(raw, pooled.to(dev), sh["pre_exp_gain"], ids.to(dev))
+            partials_of(raw, pooled.to(dev), sh["pre_exp_gain"], ids.to(dev))
             .float()
             .cpu()
         )
@@ -1239,11 +1325,18 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
             h2, _, a = _boundary(
                 sh, "2", stream[t : t + 1], y[None], sh["post_gain"], sh["in_gain"]
             )
+            # As in _worker: BF16 experts carry BF16 roundings only.
+            tol = 2**-8 if experts_bf16 else 2**-6
             err = _rel_rms(h_next[t].cpu(), h2[0])
-            assert err < 2**-6, (launch, t, err)
+            assert err < tol, (launch, t, err)
             err = _rel_rms(a_out[t].cpu(), a[0])
-            assert err < 2**-6, (launch, t, err)
+            assert err < tol, (launch, t, err)
         prev_a_out = a_out
+
+
+def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
+    """:func:`_rank_launches` with MXFP4 experts."""
+    _rank_launches(world, rank, full, rows, length, hand, fp8, experts_bf16=False)
 
 
 # 1, 2 and 8 rows of both layer kinds, with and without the hand-off (past
@@ -1264,6 +1357,88 @@ def _one_rank_launches(world, rank, full, rows, length, hand, fp8):
 )
 def test_tp8_rank_matches_the_reference_on_one_gpu(rank, full, rows, hand, fp8):
     _one_rank_launches(8, rank, full, rows, 3000, hand, fp8)
+
+
+# The ranks between: a rank is a compile-time value and orders its puts by it.
+# With the 8-row cases above, every rank runs both kinds of layer.
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("rank", range(1, 7))
+def test_every_tp8_rank_puts_its_slots_into_every_peer(rank, full):
+    _one_rank_launches(8, rank, full, 8, 3000, False, True)
+
+
+# BF16 experts have their own route puts (moe_experts_bf16).
+def test_a_tp8_rank_with_bf16_experts_matches_the_reference_on_one_gpu():
+    _rank_launches(8, 5, False, 8, 3000, False, True, experts_bf16=True)
+
+
+@pytest.mark.parametrize("copy", [0, 1])
+@pytest.mark.parametrize("rank, peer", [(0, 1), (2, 6), (5, 0), (7, 4)])
+def test_the_peer_check_finds_a_fault_at_one_peer(rank, peer, copy):
+    # On the CPU: buffers as a correct launch leaves them, then one fault.
+    rows, tag = 2, 77
+    plan = layer.layer_plan(
+        world=8, full=False, experts_bf16=False, rows=rows, chain=rows,
+        proj_in=False, proj_out=False,
+    )  # fmt: skip
+    g = torch.Generator().manual_seed(rank)
+    words = torch.randint(1, 2**30, (plan.scratch_pairs,), generator=g)
+    scratch = (tag << 32) | words
+    lg = torch.randint(1, 2**30, (rows, 256), generator=g).to(torch.int32)
+    ghosts = {r: torch.full_like(scratch, UNWRITTEN) for r in range(8) if r != rank}
+
+    def pairs_of(region, r, row):
+        start = plan.offset(region) + copy * plan.peer_copy(region)
+        start += row * plan.row_pairs
+        return [
+            slice(start + first, start + first + count)
+            for first, count in _peer_slots(plan, rank, r)[region]
+        ]
+
+    for r, ghost in ghosts.items():
+        _lg_words(ghost, plan, rank, copy).copy_(lg)
+        for region in plan.peers:
+            for at in (at for row in range(rows) for at in pairs_of(region, r, row)):
+                ghost[at] = scratch[at]
+
+    def check():
+        return _check_peer_puts(plan, scratch, ghosts, rank, tag, copy)
+
+    def refuses(buffer, at, value, match):
+        kept = buffer[at].clone()
+        buffer[at] = value
+        with pytest.raises(AssertionError, match=match):
+            check()
+        buffer[at] = kept
+
+    assert torch.equal(check(), lg)
+    ghost, at_peer = ghosts[peer], f"at peer {peer},"
+    near = peer // 4 == rank // 4
+    for region in plan.peers:
+        slots = pairs_of(region, peer, rows - 1)
+        assert bool(slots) == (near or region != "cg")
+        for at in slots:
+            last = at.stop - 1
+            refuses(ghost, last, ghost[last] ^ 1, at_peer)  # a wrong word
+            refuses(ghost, at.start, ghost[at.start] - (1 << 32), at_peer)  # old tag
+            refuses(ghost, at, UNWRITTEN, at_peer)  # a slot never put
+            # The rank's own pair without the tag: equal buffers do not pass.
+            refuses(scratch, last, UNWRITTEN, "own tag")
+        # Extra writes: the launch's other copy, and another rank's slot.
+        start = plan.offset(region)
+        refuses(ghost, start + (1 - copy) * plan.peer_copy(region), 0, at_peer)
+        start += copy * plan.peer_copy(region)
+        free = ghost[start : start + plan.peer_copy(region)] == UNWRITTEN
+        other = start + int(free.nonzero()[0])
+        refuses(ghost, other, scratch[other], at_peer)
+    refuses(ghost, plan.offset("route"), tag << 32, at_peer)  # a local region
+    peer_lg = _lg_words(ghost, plan, rank, copy)
+    # The first peer's words are the ones the others are compared with.
+    refuses(peer_lg, (rows - 1, 255), 0, "is missing|at peer")
+    refuses(peer_lg, (0, 0), UNWRITTEN & 0xFFFFFFFF, "is missing|at peer")
+    refuses(peer_lg, (0, 7), lg[0, 7] ^ 1, "at peer")
+    refuses(_lg_words(ghost, plan, rank, 1 - copy), (0, 0), 0, at_peer)
+    check()
 
 
 def test_one_row_refuses_the_hand_off():
