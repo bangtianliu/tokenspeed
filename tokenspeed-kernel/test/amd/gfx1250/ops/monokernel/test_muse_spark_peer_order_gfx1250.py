@@ -36,3 +36,24 @@ def test_remote_first_peer_hits_every_peer_once_and_remote_first(world: int):
             assert set(order[:4]) == remote
         else:
             assert order == list(range(world))
+
+
+@pytest.mark.parametrize("world", [4, 8])
+@pytest.mark.parametrize("fn", [dims.red_striped_peer, dims.rr_striped_peer])
+def test_striped_peer_hits_every_peer_once_remote_first_and_distinct(world: int, fn):
+    for rank in range(world):
+        order = [fn(i, rank, world) for i in range(world)]
+        assert sorted(order) == list(range(world))
+        if world == 8:
+            remote = set(range(4, 8)) if rank < 4 else set(range(0, 4))
+            assert set(order[:4]) == remote
+            if fn is dims.rr_striped_peer:
+                assert order[-1] == rank
+        else:
+            assert order == list(range(world))
+    if world == 8:
+        for step in range(world):
+            node0 = [fn(step, r, world) for r in range(4)]
+            node1 = [fn(step, r, world) for r in range(4, 8)]
+            assert len(set(node0)) == 4
+            assert len(set(node1)) == 4

@@ -1173,7 +1173,7 @@ def ex2_stage(
         for p in gl.static_range(WORLD):
             mb.put_peer(
                 "rr",
-                dims.remote_first_peer(p, RANK, WORLD),
+                dims.rr_striped_peer(p, RANK, WORLD),
                 mb.row_offset(rw) + at + cw,
                 word,
                 mask=(kw >= 0) & (cw >= 0),

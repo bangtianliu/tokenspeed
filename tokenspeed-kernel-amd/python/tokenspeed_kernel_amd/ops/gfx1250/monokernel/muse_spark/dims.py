@@ -210,3 +210,23 @@ def remote_first_peer(q, rank, world):
     if world == 8 and rank < 4:
         return q ^ 4
     return q
+
+
+@gluon.constexpr_function
+def red_striped_peer(q, rank, world):
+    """Remote-first striped peer order for TP8 ``red`` puts: each node's 4
+    senders hit 4 distinct remote receivers at every loop step ``q``, then 4
+    distinct local receivers; unchanged when ``world != 8``."""
+    if world != 8:
+        return q
+    return (q ^ 4 ^ (rank & 3)) if rank < 4 else (q ^ (rank & 3))
+
+
+@gluon.constexpr_function
+def rr_striped_peer(p, rank, world):
+    """Remote-first striped peer order for TP8 ``rr`` puts: remote 4 peers
+    first (4 distinct receivers per step ``p``), intra-node peers next, self
+    last; unchanged when ``world != 8``."""
+    if world != 8:
+        return p
+    return rank ^ (7 - p)
