@@ -1062,3 +1062,87 @@ def test_only_the_last_split_attends_current_rows(prefix, window, splits, rows, 
             out2["lse"][:, :-1].view(torch.int32),
         )
         assert not torch.equal(out1["part"][:, -1], out2["part"][:, -1])
+
+
+def _tp8_short_split_cases() -> list:
+    """TP8 full-attention (128 splits, 8 rows, FP8 KV) prefixes covering
+    every split width 1..9 pages (aligned and partial tail) on both the
+    served ``late_gate='last'`` plan (16 late splits shedding 8 pages) and
+    uniform splits (``late_gate=False``)."""
+    cases = []
+    # Served late_gate="last": split 127 (last split, attends current rows)
+    # gets exact width k in 1..9 (early splits get k + 8).
+    for k in range(1, 10):
+        for d, tag in ((0, "aligned"), (-1, "partial")):
+            cached = (128 * k + 896) * PAGE + d
+            cases.append(
+                pytest.param(
+                    cached,
+                    "last",
+                    id=f"last-split127-k{k}-{tag}",
+                )
+            )
+    # Served late_gate="last": non-last splits get exact width k in 1..9
+    # while late splits (including split 127) are empty (0 cached pages).
+    for k, pages in enumerate((1, 128, 255, 384, 510, 636, 763, 896, 1008), 1):
+        for d, tag in ((0, "aligned"), (-1, "partial")):
+            cached = pages * PAGE + d
+            cases.append(
+                pytest.param(
+                    cached,
+                    "last",
+                    id=f"last-nonlast-k{k}-{tag}",
+                )
+            )
+    # Uniform 128 splits (late_gate=False): every split gets width k in 1..9
+    # with a partial tail on split 127.
+    for k in range(1, 10):
+        cached = 128 * k * PAGE - 1
+        cases.append(
+            pytest.param(
+                cached,
+                False,
+                id=f"uniform-k{k}-partial",
+            )
+        )
+    return cases
+
+
+@pytest.mark.parametrize("cached, late_gate", _tp8_short_split_cases())
+def test_tp8_full_attention_short_splits_cover_1_to_9_pages(cached, late_gate):
+    """D2 (pipelined FP8 KV ring, BATCH_MIN_PAGES=8) and skipcur across
+    every split width 1..9 pages at TP8 (128 splits, 8 rows), both aligned
+    and with a NaN-padded partial tail page."""
+    out: dict = {}
+    _check_attention(
+        cached + 1,
+        0,
+        attention.full_splits(8),
+        8,
+        1,
+        torch.float8_e4m3fn,
+        page_base=0,
+        position_base=0,
+        out=out,
+        late_gate=late_gate,
+        world=8,
+        pair_merge=True,
+    )
+    splits = attention.full_splits(8)
+    page_hi = (cached + PAGE - 1) // PAGE
+    if late_gate == "last":
+        late, shed = 16, 8
+        early = splits - late
+        per_early = (page_hi + late * shed + splits - 1) // splits
+        per_late = max(per_early - shed, 0)
+        for s in range(splits - 1):
+            p0 = (
+                s * per_early
+                if s < early
+                else early * per_early + (s - early) * per_late
+            )
+            p1 = min(p0 + (per_early if s < early else per_late), page_hi)
+            if p0 >= p1:
+                assert torch.isneginf(out["lse"][:, s, :]).all()
+                assert (out["part"][:, s, :, :] == 0).all()
+    assert torch.isfinite(out["lse"][:, -1, :]).all()
