@@ -50,7 +50,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Stage,
     launch_tag,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox, trace  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
     dims,
     moe_tail,
@@ -402,3 +402,154 @@ def test_unr_publishes_all_four_ffn_sums_to_every_peer(world: int):
                 assert torch.equal(p_got, ref_slices[r][0])
                 assert torch.equal(ah_got, ref_slices[r][1])
                 assert torch.equal(s_got, ref_slices[r][2])
+
+
+@gluon.jit
+def _unr_late_kernel(
+    scratch,
+    step,
+    bases,
+    post_gain,
+    alpha,
+    beta,
+    up_src,
+    hp_src,
+    ticks,
+    PLAN: gl.constexpr,
+    UP_LATE: gl.constexpr,
+):
+    peers = mailbox.load_peers(bases, 0, gl.load(step) & 1, 8)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    pid = gl.program_id(0)
+    task = pid % 8
+    i = gl.arange(0, 256, gl.BlockedLayout([1], [32], [8], [0]))
+    if pid < 8:
+        mb.put("xin", task * 256 + i, i)
+        moe_tail.unr_stage(mb, task, post_gain, alpha, beta, 0, "unr")
+    else:
+        mb.poll("xin", task * 256 + i)
+        gl.barrier()
+        start = trace.now()
+        now = trace.now()
+        while now - start < 2000:
+            now = trace.now()
+        if UP_LATE:
+            j = gl.arange(0, 2048, gl.BlockedLayout([1], [32], [8], [0]))
+            at = (j // 128) * 1024 + task * 128 + j % 128
+            mb.put("up", at, gl.load(up_src + at).to(gl.int32, bitcast=True))
+        else:
+            h = task * 128 + i % 128
+            mb.put(
+                "hp", h, gl.load(hp_src + h).to(gl.int32, bitcast=True), mask=i < 128
+            )
+        gl.store(ticks + task * 256 + i, now - start + gl.zeros_like(i))
+
+
+@pytest.mark.parametrize("late", ["up", "hp"])
+def test_unr_handles_late_up_and_late_hp(late: str):
+    """Publishing ah before polling up must stay exact whether up or hp arrives late."""
+    world = 8
+    owned = dims.owned_of(world)
+    blocks = moe_tail.blocks_of(world)
+    plan = Plan(
+        grid=16,
+        world=world,
+        stages=(Stage("unr", blocks, 0, reads=("up", "hp"), writes=("ffn",)),),
+        regions=(("xin", 2048), ("hp", owned)) + moe_tail.regions(world),
+        rows=1,
+        chain=1,
+        peers=("ffn",),
+        external=("xin", "up", "hp"),
+    )
+    gen = torch.Generator().manual_seed(17 if late == "up" else 19)
+    scratches = [
+        torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        for _ in range(world)
+    ]
+    bases = torch.tensor(
+        [buf.data_ptr() for buf in scratches], dtype=torch.int64, device="cuda"
+    )
+    post_gain = (1.0 + 0.1 * torch.randn(HIDDEN, generator=gen)).float().cuda()
+    alpha = (0.5 + 0.1 * torch.randn(owned, generator=gen)).float().cuda()
+    beta = (0.5 + 0.1 * torch.randn(HIDDEN, generator=gen)).float().cuda()
+    up = torch.randn(int(moe_tail.UKS), owned, generator=gen).float().cuda()
+    hp = torch.randn(owned, generator=gen).float().cuda()
+    step = 3
+    tag = launch_tag(step, 0)
+    stale_tag = tag - 1
+    # Seed the delayed input with a stale prior tag and corrupted payload;
+    # seed the other input with the current tag and real payload.
+    up_init = (up + 17.0) if late == "up" else up
+    hp_init = (hp + 17.0) if late == "hp" else hp
+    fill(
+        scratches[0],
+        plan,
+        "up",
+        up_init.reshape(-1).view(torch.int32),
+        stale_tag if late == "up" else tag,
+        row=0,
+    )
+    fill(
+        scratches[0],
+        plan,
+        "hp",
+        hp_init.view(torch.int32),
+        stale_tag if late == "hp" else tag,
+        row=0,
+    )
+    ticks = torch.zeros(2048, dtype=torch.int64, device="cuda")
+    _unr_late_kernel[(plan.grid,)](
+        scratches[0],
+        torch.full((1,), step, dtype=torch.int32, device="cuda"),
+        bases,
+        post_gain,
+        alpha,
+        beta,
+        up.reshape(-1),
+        hp,
+        ticks,
+        plan.key,
+        late == "up",
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    torch.cuda.synchronize()
+    assert int(ticks.min().item()) >= 2000
+
+    p_ref = up.cpu().sum(dim=0).to(torch.bfloat16).float()
+    y_ref = p_ref * post_gain.cpu()[:owned]
+    by_ref = beta.cpu()[:owned] * y_ref
+    ah_ref = alpha.cpu() * hp.cpu()
+    ffn_base = plan.offset("ffn") + (step & 1) * plan.peer_copy("ffn")
+    sums_at = int(moe_tail.SUMS_AT)
+    sums_n = blocks * int(moe_tail.SUMS)
+
+    def _slice(buf, offset, count):
+        pairs = buf[ffn_base + offset : ffn_base + offset + count].cpu()
+        assert bool(((pairs >> 32) == tag).all())
+        return pairs.to(torch.int32)
+
+    p0 = _slice(scratches[0], 0, owned // 2)
+    ah0 = _slice(scratches[0], int(moe_tail.AH_AT), owned)
+    s0 = _slice(scratches[0], sums_at, sums_n)
+    torch.testing.assert_close(
+        p0.view(torch.bfloat16), p_ref.to(torch.bfloat16), rtol=0, atol=0
+    )
+    torch.testing.assert_close(ah0.view(torch.float32), ah_ref, rtol=0, atol=0)
+    s_f32 = s0.view(torch.float32).view(blocks, 4)
+    for b in range(blocks):
+        sl = slice(b * 128, (b + 1) * 128)
+        want = torch.tensor(
+            [
+                (y_ref[sl] ** 2).sum(),
+                (by_ref[sl] ** 2).sum(),
+                (ah_ref[sl] * by_ref[sl]).sum(),
+                (ah_ref[sl] ** 2).sum(),
+            ],
+            dtype=torch.float32,
+        )
+        torch.testing.assert_close(s_f32[b], want, rtol=1e-5, atol=1e-5)
+    for peer in range(1, world):
+        assert torch.equal(_slice(scratches[peer], 0, owned // 2), p0)
+        assert torch.equal(_slice(scratches[peer], int(moe_tail.AH_AT), owned), ah0)
+        assert torch.equal(_slice(scratches[peer], sums_at, sums_n), s0)

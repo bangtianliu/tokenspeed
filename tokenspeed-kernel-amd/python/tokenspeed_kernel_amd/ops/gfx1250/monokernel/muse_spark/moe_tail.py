@@ -402,38 +402,17 @@ def unr_stage(
     b_hi = gl.load(beta + RANK * OWNED + c + 1)
     a_lo = gl.load(alpha + c)
     a_hi = gl.load(alpha + c + 1)
-    got, hp_lo, hp_hi = mb.poll_many(("up", "hp", "hp"), (s * OWNED + col, c, c + 1))
-    mb.stamp(STAGE, trace.READY)
-    total = gl.sum(got.to(gl.float32, bitcast=True), axis=0)  # [pair, 2]
-    lo, hi = gl.split(total)
-    p_lo = gl.convert_layout(lo, P).to(gl.bfloat16).to(gl.float32)
-    p_hi = gl.convert_layout(hi, P).to(gl.bfloat16).to(gl.float32)
-    p_word = _bf16_word(p_lo, p_hi)
-    y_lo = p_lo * post_lo
-    y_hi = p_hi * post_hi
-    ah_lo = a_lo * hp_lo.to(gl.float32, bitcast=True)
-    ah_hi = a_hi * hp_hi.to(gl.float32, bitcast=True)
-    by_lo = b_lo * y_lo
-    by_hi = b_hi * y_hi
-    s_y = gl.sum(y_lo * y_lo + y_hi * y_hi, axis=0)
-    s_by = gl.sum(by_lo * by_lo + by_hi * by_hi, axis=0)
-    s_x = gl.sum(ah_lo * by_lo + ah_hi * by_hi, axis=0)
-    s_ah = gl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=0)
+    # tail2 publishes hp independently of unpool. Send alpha * h' as soon as
+    # hp is ready. out checks each word's tag, so p and sums can follow
+    # separately.
     gl.static_assert(nw % WORLD == 0)
     ul: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [WORLD, nw // WORLD], [1, 0])
-    q = gl.arange(0, SUMS, gl.SliceLayout(0, ul))
-    sums = gl.where(q == 0, s_y, gl.where(q == 1, s_by, gl.where(q == 2, s_x, s_ah)))
-    mb.stamp(STAGE, trace.COMPUTED)
-    # The puts go out as [rank, word]: each wave stores whole 128 B lines
-    # of one rank's copy (a lane a pair), so no wave stores to several
-    # ranks in turn and no store fills part of a line. In the pair layout
-    # every wave holds every value, so one wave would issue them all.
-    WORDS: gl.constexpr = GEMV_ROWS // 2
     dst = gl.arange(0, WORLD, gl.SliceLayout(1, ul))[:, None]
     hc0 = RANK * OWNED + blk * GEMV_ROWS  # the block's first hidden column
-    w = gl.arange(0, WORDS, gl.SliceLayout(0, ul))[None, :]
-    pw = gl.convert_layout(p_word, gl.SliceLayout(0, ul))[None, :] + gl.zeros_like(dst)
-    mb.put_peers("ffn", dst, hc0 // 2 + w + gl.zeros_like(dst), pw)
+    hp_lo, hp_hi = mb.poll_many(("hp", "hp"), (c, c + 1))
+    ah_lo = a_lo * hp_lo.to(gl.float32, bitcast=True)
+    ah_hi = a_hi * hp_hi.to(gl.float32, bitcast=True)
+    s_ah = gl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=0)
     # alpha h' in column order: a pair's low value, then its high one.
     ah = gl.reshape(gl.join(ah_lo, ah_hi), [GEMV_ROWS])
     v = gl.arange(0, GEMV_ROWS, gl.SliceLayout(0, ul))[None, :]
@@ -444,6 +423,31 @@ def unr_stage(
         AH_AT + hc0 + v + gl.zeros_like(dst),
         ahw[None, :] + gl.zeros_like(dst),
     )
+    (got,) = mb.poll_many(("up",), (s * OWNED + col,))
+    mb.stamp(STAGE, trace.READY)
+    total = gl.sum(got.to(gl.float32, bitcast=True), axis=0)  # [pair, 2]
+    lo, hi = gl.split(total)
+    p_lo = gl.convert_layout(lo, P).to(gl.bfloat16).to(gl.float32)
+    p_hi = gl.convert_layout(hi, P).to(gl.bfloat16).to(gl.float32)
+    p_word = _bf16_word(p_lo, p_hi)
+    y_lo = p_lo * post_lo
+    y_hi = p_hi * post_hi
+    by_lo = b_lo * y_lo
+    by_hi = b_hi * y_hi
+    s_y = gl.sum(y_lo * y_lo + y_hi * y_hi, axis=0)
+    s_by = gl.sum(by_lo * by_lo + by_hi * by_hi, axis=0)
+    s_x = gl.sum(ah_lo * by_lo + ah_hi * by_hi, axis=0)
+    q = gl.arange(0, SUMS, gl.SliceLayout(0, ul))
+    sums = gl.where(q == 0, s_y, gl.where(q == 1, s_by, gl.where(q == 2, s_x, s_ah)))
+    mb.stamp(STAGE, trace.COMPUTED)
+    # The puts go out as [rank, word]: each wave stores whole 128 B lines
+    # of one rank's copy (a lane a pair), so no wave stores to several
+    # ranks in turn and no store fills part of a line. In the pair layout
+    # every wave holds every value, so one wave would issue them all.
+    WORDS: gl.constexpr = GEMV_ROWS // 2
+    w = gl.arange(0, WORDS, gl.SliceLayout(0, ul))[None, :]
+    pw = gl.convert_layout(p_word, gl.SliceLayout(0, ul))[None, :] + gl.zeros_like(dst)
+    mb.put_peers("ffn", dst, hc0 // 2 + w + gl.zeros_like(dst), pw)
     mb.put_peers(
         "ffn",
         dst,
