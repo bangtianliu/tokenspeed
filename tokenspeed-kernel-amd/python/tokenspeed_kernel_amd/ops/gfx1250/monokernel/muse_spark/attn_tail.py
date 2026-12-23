@@ -205,7 +205,7 @@ def _reduce_part(mb, n0, KSPLIT: gl.constexpr, RANK: gl.constexpr):
     for q in gl.static_range(schedule.world(mb.plan)):
         mb.put_peer(
             "red",
-            q,
+            dims.remote_first_peer(q, RANK, schedule.world(mb.plan)),
             mb.row_offset(gl.minimum(r2, R - 1)) + RANK * (HIDDEN // 2) + n0 // 2 + p2,
             word,
             mask=(r2 < R) & (p2 >= 0),
@@ -236,7 +236,7 @@ def _put_red(mb, out, blk, RANK: gl.constexpr):
     for q in gl.static_range(schedule.world(mb.plan)):
         mb.put_peer(
             "red",
-            q,
+            dims.remote_first_peer(q, RANK, schedule.world(mb.plan)),
             mb.row_offset(gl.minimum(r, R - 1)) + at,
             word,
             mask=(r < R) & (p >= 0),

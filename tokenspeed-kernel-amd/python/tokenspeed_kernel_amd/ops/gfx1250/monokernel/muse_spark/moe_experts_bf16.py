@@ -503,7 +503,7 @@ def ex2_stage(mb, task, w2, stride_we, RANK: gl.constexpr, STAGE: gl.constexpr):
             for p in gl.static_range(WORLD):
                 mb.put_peer(
                     "rr",
-                    p,
+                    dims.remote_first_peer(p, RANK, WORLD),
                     mb.row_offset(rw) + at + cw,
                     word,
                     mask=(kw >= 0) & (cw >= 0),
