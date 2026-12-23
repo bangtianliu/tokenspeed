@@ -382,7 +382,7 @@ def _publish_red(
 
 # TP8 puts in the striped remote-first order, TP4 in rank order.
 @pytest.mark.parametrize("world, rank", [(8, 5), (4, 2)])
-@pytest.mark.parametrize("rows", [2, 3, 8, 9])
+@pytest.mark.parametrize("rows", [2, 3, 7, 8, 9])
 @pytest.mark.parametrize("parts", [1, 2, 4])
 def test_projection_pairs_on_all_peers(rows: int, parts: int, world: int, rank: int):
     """Check round-to-nearest ties, both lanes of a pair and the entire peer buffers."""
