@@ -4444,7 +4444,8 @@ in `tokenspeed_kernel/ops/model/qwen4_exp/monokernel/README.md`.
 ### gfx1250 decode monokernels
 
 In Muse Spark, the output projection reads tagged BF16 pairs from `z`.
-For eight rows each half-wave reads sixteen adjacent pairs from one row.
+The next layer's query, key, value and gate projections read them from
+`anx`. At eight rows each half-wave reads sixteen adjacent pairs in a row.
 The two half-waves cover two complete cache lines in a single load. A
 retry reloads only pairs with stale tags. The LDS tile still has sixteen
 rows, with zeros in the unused rows. See the

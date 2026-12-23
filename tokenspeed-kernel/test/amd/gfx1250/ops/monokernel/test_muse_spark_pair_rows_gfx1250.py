@@ -88,6 +88,15 @@ def _read_rows(
 @pytest.mark.parametrize("world", [4, 8])
 @pytest.mark.parametrize("full", [False, True])
 def test_projection_pair_retries(world: int, full: bool):
+    _check_pair_retries(world, full, "z", 1 if full else 4)
+
+
+@pytest.mark.parametrize("world", [4, 8])
+def test_next_input_pair_retries(world: int):
+    _check_pair_retries(world, False, "anx", 8)
+
+
+def _check_pair_retries(world: int, full: bool, region: str, parts: int):
     plan = layer.layer_plan(
         world=world,
         rows=8,
@@ -97,8 +106,6 @@ def test_projection_pair_retries(world: int, full: bool):
         proj_in=True,
         proj_out=True,
     )
-    region = "z"
-    parts = 1 if full else 4
     pairs = dict(plan.regions)[region]
     width = pairs // parts
     tiles = width // 64
