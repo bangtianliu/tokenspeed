@@ -553,3 +553,66 @@ def test_unr_handles_late_up_and_late_hp(late: str):
         assert torch.equal(_slice(scratches[peer], 0, owned // 2), p0)
         assert torch.equal(_slice(scratches[peer], int(moe_tail.AH_AT), owned), ah0)
         assert torch.equal(_slice(scratches[peer], sums_at, sums_n), s0)
+
+
+@gluon.jit
+def _out_only_kernel(scratch, step, bases, gain, a, h, PLAN: gl.constexpr):
+    peers = mailbox.load_peers(bases, 0, gl.load(step) & 1, schedule.world(PLAN))
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    moe_tail.out_stage(mb, gl.program_id(0), gain, gain, gain, a, h, "out")
+
+
+@pytest.mark.parametrize("world", [4, 8])
+def test_out_keeps_block_order_across_waves(world: int):
+    """Cancellation in the cross term distinguishes the two addition orders."""
+    rows = 4
+    tasks = int(moe_tail.OUT_TASKS) * rows
+    plan = Plan(
+        grid=tasks,
+        world=world,
+        stages=(Stage("out", tasks, 0, reads=("ffn",)),),
+        regions=moe_tail.regions(world),
+        rows=rows,
+        chain=rows,
+        peers=("ffn",),
+        external=("ffn",),
+    )
+    step = 3
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    bases = torch.full((world,), scratch.data_ptr(), dtype=torch.int64, device="cuda")
+    # Adding blocks 0 and 8 first preserves 128 + 128 in row 0. In row 1
+    # each 128 rounds away. Rows 2 and 3 hold the corresponding exact totals.
+    sums = torch.tensor([128.0, 64.0, 0.0, 32.0]).repeat(rows, 64, 1)
+    sums[0, [0, 8, 1, 9], 2] = torch.tensor([2.0**34, -(2.0**34), 128.0, 128.0])
+    sums[1, [0, 1, 8, 9], 2] = sums[0, [0, 8, 1, 9], 2]
+    sums[2, 63, 2] = 256.0
+    p = torch.ones(HIDDEN, dtype=torch.bfloat16).view(torch.int32)
+    ah = torch.full((HIDDEN,), 0.5).view(torch.int32)
+    for row in range(rows):
+        payload = torch.cat((p, ah, sums[row].flatten().view(torch.int32)))
+        fill(
+            scratch,
+            plan,
+            "ffn",
+            payload.cuda(),
+            launch_tag(step, 0),
+            row=row,
+            copy=step & 1,
+        )
+    a = torch.full((rows, HIDDEN), torch.nan, device="cuda", dtype=torch.bfloat16)
+    h = torch.full_like(a, torch.nan, dtype=torch.float32)
+    _out_only_kernel[(tasks,)](
+        scratch,
+        torch.tensor([step], dtype=torch.int32, device="cuda"),
+        bases,
+        torch.ones(HIDDEN, device="cuda"),
+        a,
+        h,
+        plan.key,
+        num_warps=8,
+        **extern_compile_options(),
+    )
+    assert torch.isfinite(a).all() and torch.isfinite(h).all()
+    assert torch.equal(h, h[:1].expand_as(h))
+    assert torch.equal(a[:2], a[2:])
+    assert (a[0] < a[1]).all()

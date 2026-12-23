@@ -63,7 +63,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.monokernel import gemv, icache, mailbox, 
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import dims
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.attn_tail import (
     norm_scales,
-    sums_index,
+    sums_layout,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark.dims import (
     GEMV_ROWS,
@@ -501,13 +501,24 @@ def out_stage(
     b_hi = gl.load(beta + c + 1)
     in_lo = gl.load(in_gain + c)
     in_hi = gl.load(in_gain + c + 1)
-    # One round trip: the sums and the task's columns.
+    # One wave per (half of the 64 blocks, statistic). Keep block order
+    # within each wave and poll the columns in the same round trip.
+    gl.static_assert(WORLD * BLOCKS == 64 and nw == 2 * SUMS)
+    t = gl.arange(0, 256, lanes)
+    part = (t // 128) * 32 + t % 32
+    stat = (t // 32) % SUMS
+    sums_at = SUMS_AT + part * SUMS + stat
     sums, pw, ah_lo, ah_hi = mb.poll_many(
         ("ffn", "ffn", "ffn", "ffn"),
-        (SUMS_AT + sums_index(WORLD * BLOCKS, nw), i, AH_AT + c, AH_AT + c + 1),
+        (sums_at, i, AH_AT + c, AH_AT + c + 1),
     )
     mb.stamp(STAGE, trace.READY)
-    inv, inv2 = norm_scales(sums)
+    # Exchange just eight FP32 partials. Each lane gets all four sums
+    # of one half before the final addition across neighboring lanes.
+    values = gl.reshape(sums.to(gl.float32, bitcast=True), [2, SUMS, 32])
+    partials = gl.sum(values, axis=2)
+    both = gl.convert_layout(partials, sums_layout(nw))
+    inv, inv2 = norm_scales(both.to(gl.int32, bitcast=True))
     y_lo = _lo(pw) * post_lo
     y_hi = _hi(pw) * post_hi
     h_lo = gl.fma(b_lo, y_lo * inv, ah_lo.to(gl.float32, bitcast=True))

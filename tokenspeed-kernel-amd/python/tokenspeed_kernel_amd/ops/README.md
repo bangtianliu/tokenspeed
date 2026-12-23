@@ -4451,6 +4451,11 @@ retry reloads only pairs with stale tags. The LDS tile still has sixteen
 rows, with zeros in the unused rows. See the
 [gfx1250 stage contracts](gfx1250/monokernel/README.md).
 
+The feed-forward output stage polls all four normalization statistics
+alongside its columns. Each wave sums one statistic over half the blocks
+in block order. The CTA exchanges eight FP32 partials and adds the halves
+before computing the two scales.
+
 ### gfx950 decode monokernels
 
 `ops/gfx950/monokernel/` holds the building blocks: the plan, the device
