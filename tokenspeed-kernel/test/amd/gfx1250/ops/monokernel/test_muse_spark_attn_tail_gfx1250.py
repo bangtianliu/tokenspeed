@@ -360,3 +360,80 @@ def test_tail1_packed_ss1_matches_reference(rows: int):
                 plan.offset("ss1") + r * plan.row_pairs + dict(plan.regions)["ss1"]
             )
             assert not scratch[tail_start:tail_end].any()
+
+
+@gluon.jit
+def _publish_red(
+    scratch, bases, tag_ptr, PLAN: gl.constexpr, RANK: gl.constexpr, PARTS: gl.constexpr
+):
+    tag = gl.load(tag_ptr)
+    peers = mailbox.load_peers(bases, RANK, tag & 1, schedule.world(PLAN))
+    mb = mailbox.Mailbox(scratch, tag, PLAN, None, peers)
+    if PARTS == 1:
+        layout: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [8, 1], [1, 0])
+        r = gl.arange(0, 16, gl.SliceLayout(1, layout))[:, None]
+        c = gl.arange(0, 128, gl.SliceLayout(0, layout))[None, :]
+        at = mb.row_offset(gl.minimum(r, schedule.rows(PLAN) - 1)) + 128 + c
+        out = mb.poll("op", at).to(gl.float32, bitcast=True)
+        attn_tail._put_red(mb, out, 1, RANK)
+    else:
+        attn_tail._reduce_part(mb, 128, PARTS, RANK)
+
+
+@pytest.mark.parametrize("rows", [2, 3, 8, 9])
+@pytest.mark.parametrize("parts", [1, 2, 4])
+def test_projection_pairs_on_all_peers(rows: int, parts: int):
+    """Check round-to-nearest ties, both lanes of a pair and the entire peer buffers."""
+    world, rank, tag = 8, 5, 197
+    plan = Plan(
+        grid=256,
+        world=world,
+        stages=(Stage("publish", 1, 0, reads=("op",), writes=("red",)),),
+        regions=attn_tail.regions(world),
+        rows=rows,
+        chain=rows,
+        peers=("red",),
+        external=("op",),
+    )
+    width = 128 // parts
+    g = torch.Generator().manual_seed(154)
+    partials = torch.randn(rows, parts, HIDDEN, generator=g)
+    if parts > 1:
+        # Adding 3/4 of an FP32 ulp lands on the BF16 midpoint after
+        # rounding to FP32. A direct conversion of the exact sum differs.
+        partials[:, :, 128:132] = 0
+        edge = torch.tensor([0x3F817FFF, 0x3F807FFF], dtype=torch.int32).view(
+            torch.float32
+        )
+        partials[:, 0, 128:132] = torch.cat((edge, -edge))
+        partials[:, -1, 128:132] = torch.tensor([1, 1, -1, -1]) * (0.75 * 2**-23)
+    total = partials[:, 0].clone()
+    for part in range(1, parts):
+        total += partials[:, part]
+    pairs = (
+        total[:, 128 : 128 + width].to(torch.bfloat16).contiguous().view(torch.int32)
+    )
+    buffers = torch.full((world, plan.scratch_pairs), -1, dtype=torch.int64)
+    for row in range(rows):
+        fill(buffers[rank], plan, "op", partials[row], tag, row=row)
+    actual = buffers.cuda()
+    bases = torch.tensor(
+        [buf.data_ptr() for buf in actual], dtype=torch.int64, device="cuda"
+    )
+    _publish_red[(1,)](
+        actual[rank],
+        bases,
+        torch.tensor([tag], dtype=torch.int32, device="cuda"),
+        plan.key,
+        rank,
+        parts,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    offset = plan.offset("red") + plan.peer_copy("red") + (rank * HIDDEN + 128) // 2
+    for row in range(rows):
+        start = offset + row * plan.row_pairs
+        buffers[:, start : start + width // 2] = (tag << 32) | (
+            pairs[row].long() & 0xFFFFFFFF
+        )
+    assert torch.equal(actual.cpu(), buffers)

@@ -173,10 +173,21 @@ def _reduce_part(mb, n0, KSPLIT: gl.constexpr, RANK: gl.constexpr):
     R: gl.constexpr = schedule.rows(mb.plan)
     nw: gl.constexpr = gl.num_warps()
     PAIRS: gl.constexpr = OPROJ_COLS // KSPLIT // 2
-    # [row, pair, element]: a row's pairs over 16 lanes, the pair's two
-    # columns in one thread.
-    lay: gl.constexpr = gl.BlockedLayout([1, 1, 2], [2, 16, 1], [nw, 1, 1], [2, 1, 0])
-    r = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, gl.SliceLayout(2, lay)))
+    # The lane-pair assembly takes one column per lane. With two K
+    # parts each lane has two columns, so keep in-thread packing.
+    narrow: gl.constexpr = (KSPLIT == 4) & (R > 1) & (R <= 8)
+    if narrow:
+        # One row per wave. Adjacent lanes read the two elements of a pair.
+        rows: gl.constexpr = 8
+        lay: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 1], [1, 16, 2], [nw, 1, 1], [2, 1, 0]
+        )
+    else:
+        rows: gl.constexpr = gemv.ROWS
+        lay: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 2], [2, 16, 1], [nw, 1, 1], [2, 1, 0]
+        )
+    r = gl.arange(0, rows, gl.SliceLayout(1, gl.SliceLayout(2, lay)))
     p = gl.arange(0, PAIRS, gl.SliceLayout(0, gl.SliceLayout(2, lay)))
     e = gl.arange(0, 2, gl.SliceLayout(0, gl.SliceLayout(1, lay)))
     at = (
@@ -193,22 +204,55 @@ def _reduce_part(mb, n0, KSPLIT: gl.constexpr, RANK: gl.constexpr):
             (at, at + HIDDEN, at + 2 * HIDDEN, at + 3 * HIDDEN),
         )
     total = got[0].to(gl.float32, bitcast=True)
-    for q in gl.static_range(1, KSPLIT):
-        total += got[q].to(gl.float32, bitcast=True)
-    lo, hi = gl.split(total.to(gl.bfloat16))
-    word = (lo.to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
-        hi.to(gl.int16, bitcast=True).to(gl.int32) << 16
-    )
-    wl: gl.constexpr = word.type.layout
-    r2 = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, wl))[:, None]
-    p2 = gl.arange(0, PAIRS, gl.SliceLayout(0, wl))[None, :]
+    if narrow:
+        for q in gl.static_range(1, KSPLIT - 1):
+            total += got[q].to(gl.float32, bitcast=True)
+        # Keep the last FP32 add separate from the BF16 conversion so LLVM
+        # cannot fold them into v_fma_mixlo_bf16.
+        total = gl.inline_asm(
+            "v_add_f32_e32 $0, $1, $2",
+            "=v,v,v",
+            [total, got[KSPLIT - 1].to(gl.float32, bitcast=True)],
+            gl.float32,
+            is_pure=True,
+        )
+        bf16_u32 = (
+            total.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF
+        )
+        # Intra-wave XOR-1 swizzle (offset 0x041f) with its DS wait in the same
+        # asm block so LLVM cannot read $0 before the swizzle completes.
+        hi_u32 = gl.inline_asm(
+            "ds_swizzle_b32 $0, $1 offset:0x041f\ns_wait_dscnt 0x0",
+            "=v,v",
+            [bf16_u32],
+            gl.int32,
+            is_pure=False,
+        )
+        word = bf16_u32 | (hi_u32 << 16)
+        r2 = r[:, None, None]
+        p2 = p[None, :, None]
+        e2 = e[None, None, :]
+        col = p2 + e2 * 0
+        mask = (r2 < R) & (e2 == 0)
+    else:
+        for q in gl.static_range(1, KSPLIT):
+            total += got[q].to(gl.float32, bitcast=True)
+        lo, hi = gl.split(total.to(gl.bfloat16))
+        word = (lo.to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
+            hi.to(gl.int16, bitcast=True).to(gl.int32) << 16
+        )
+        wl: gl.constexpr = word.type.layout
+        r2 = gl.arange(0, gemv.ROWS, gl.SliceLayout(1, wl))[:, None]
+        p2 = gl.arange(0, PAIRS, gl.SliceLayout(0, wl))[None, :]
+        col = p2
+        mask = (r2 < R) & (p2 >= 0)
     for q in gl.static_range(schedule.world(mb.plan)):
         mb.put_peer(
             "red",
             dims.red_striped_peer(q, RANK, schedule.world(mb.plan)),
-            mb.row_offset(gl.minimum(r2, R - 1)) + RANK * (HIDDEN // 2) + n0 // 2 + p2,
+            mb.row_offset(gl.minimum(r2, R - 1)) + RANK * (HIDDEN // 2) + n0 // 2 + col,
             word,
-            mask=(r2 < R) & (p2 >= 0),
+            mask=mask,
         )
 
 
