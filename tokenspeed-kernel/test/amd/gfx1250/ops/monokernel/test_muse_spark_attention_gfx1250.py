@@ -568,6 +568,7 @@ def _check_attention(
     out=None,
     late_gate=False,
     qkvg_override=None,
+    poison_unused=False,
     *,
     world,
     pair_merge,
@@ -612,6 +613,32 @@ def _check_attention(
         pg = tables[b][tail // PAGE].long()
         k_cache[pg, tail % PAGE] = float("nan")
         v_cache[pg, tail % PAGE] = float("nan")
+    if poison_unused:
+        # Poison page 0, every unallocated page, and every page wholly before
+        # the sliding window with NaN in both K and V. In the partial page at
+        # the window's start, attention.py masks pre-window scores to -inf
+        # (weights = 0) but zeroes values only past L0; real caches hold finite
+        # values there, so 0 * NaN would poison the WMMA. Put NaN in K and a
+        # large finite value (448, exact in FP8 E4M3 and BF16) in V so any
+        # unmasked pre-window weight still fails the check.
+        live_pages = set(int(p) for t in tables for p in t[skip:].tolist())
+        for pg_idx in range(k_cache.shape[0]):
+            if pg_idx not in live_pages:
+                k_cache[pg_idx] = float("nan")
+                v_cache[pg_idx] = float("nan")
+        if window:
+            for b in range(requests):
+                first = max(lengths[b] - 1 - window + 1, position_base)
+                first_page = first // PAGE
+                if first_page > skip:
+                    before = tables[b][skip:first_page].long()
+                    k_cache[before] = float("nan")
+                    v_cache[before] = float("nan")
+                if first > first_page * PAGE:
+                    head_pg = int(tables[b][first_page])
+                    head_slots = torch.arange(0, first - first_page * PAGE)
+                    k_cache[head_pg, head_slots] = float("nan")
+                    v_cache[head_pg, head_slots] = 448.0
     R = requests * rows
     if qkvg_override is None:
         qkvg = torch.randn(R, shape.qkvg, generator=g).to(torch.bfloat16)
@@ -1145,4 +1172,63 @@ def test_tp8_full_attention_short_splits_cover_1_to_9_pages(cached, late_gate):
             if p0 >= p1:
                 assert torch.isneginf(out["lse"][:, s, :]).all()
                 assert (out["part"][:, s, :, :] == 0).all()
+    assert torch.isfinite(out["lse"][:, -1, :]).all()
+
+
+def _resident_sliding_cases() -> list:
+    """Sliding-window prefixes that produce 0-, 1-, and 2-page splits at TP4
+    and TP8 (32 splits, window=2048, MAX_PAGES=33 <= 32*2)."""
+    cases = []
+    for world, tag in ((WORLD, "tp4"), (8, "tp8")):
+        # prefix=0 -> all 0-page; 65 -> 1/0-page; 2048 -> 1-page aligned;
+        # 2049 -> 33 pages across 32 splits -> 2-, 1-, and 0-page splits.
+        for prefix, label in (
+            (0, "0page"),
+            (65, "1and0page"),
+            (2048, "1page"),
+            (2049, "2and1and0page"),
+            (2049 + 3 * PAGE, "page-lo-3-2and1and0page"),
+        ):
+            cases.append(
+                pytest.param(
+                    prefix, 2048, SLIDING, world, id=f"{tag}-p{prefix}-{label}"
+                )
+            )
+    return cases
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize("rows", [1, 8, 16])
+@pytest.mark.parametrize("prefix, window, splits, world", _resident_sliding_cases())
+def test_resident_sliding_skips_refill_with_poisoned_unread_slots(
+    prefix, window, splits, world, rows, kv_dtype
+):
+    """Single-pass resident sliding attention (rows=1, 8) and the two-pass
+    fallback (rows=16) match exact attention across 0-, 1-, and 2-page splits
+    when all unread cache pages and out-of-window slots are NaN-poisoned."""
+    out: dict = {}
+    _check_attention(
+        prefix + 1,
+        window,
+        splits,
+        rows,
+        1,
+        kv_dtype,
+        page_base=0,
+        position_base=0,
+        out=out,
+        poison_unused=True,
+        world=world,
+        pair_merge=True,
+    )
+    first = max(prefix - window + 1, 0)
+    page_lo = first // PAGE
+    page_hi = (prefix + PAGE - 1) // PAGE
+    per = (page_hi - page_lo + splits - 1) // splits
+    for s in range(splits - 1):
+        p0 = page_lo + s * per
+        p1 = min(p0 + per, page_hi)
+        if p0 >= p1:
+            assert torch.isneginf(out["lse"][:, s, :]).all()
+            assert (out["part"][:, s, :, :] == 0).all()
     assert torch.isfinite(out["lse"][:, -1, :]).all()

@@ -99,6 +99,16 @@ sliding-window layer went from 108.0 to 102.3 us. The full-attention layer
 stayed level, at 109 us: attention there starts about 3.5 us earlier, but
 qnext ends about 4 us after out.
 
+## Resident sliding-window attention
+
+For single-pass sliding-window launches (`LAYER_WINDOW > 0`, `PASSES == 1`)
+whose maximum window page span fits inside the initial prefill slots of each
+split (`(LAYER_WINDOW + PAGE - 2) // PAGE + 1 <= SPLITS * (RING - 1)`),
+`attn_stage` issues only in-range pages (`p0 + i < p1`) before the Q barrier,
+waits once (`tdm.async_wait(0)`) before that barrier, and consumes resident
+slots directly in the page loop without refilling. Two-pass launches
+(`PASSES > 1`) keep the refill loop to avoid extra register pressure.
+
 ## GEMV
 
 The gfx950 GEMVs read weights that the host packs in MFMA lane order. On

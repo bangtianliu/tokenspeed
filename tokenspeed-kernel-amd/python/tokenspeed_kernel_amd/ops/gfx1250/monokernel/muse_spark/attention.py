@@ -886,6 +886,11 @@ def attn_stage(
     )
     DEPTH: gl.constexpr = FULL_NBUF if LAYER_WINDOW == 0 else NBUF
     RING: gl.constexpr = DEPTH + 1 if PIPELINED else DEPTH
+    # A window can start on the last token of a page. Keep the refill
+    # loop for two passes to limit register pressure.
+    MAX_PAGES: gl.constexpr = (LAYER_WINDOW + PAGE - 2) // PAGE + 1
+    FITS: gl.constexpr = MAX_PAGES <= SPLITS * (RING - 1)
+    RESIDENT: gl.constexpr = (LAYER_WINDOW > 0) & (PASSES == 1) & FITS
     qk_mma: gl.constexpr = _mma(QP, PAGE, nw)
     pv_mma: gl.constexpr = _mma(QP, HEAD, nw)
     q_op: gl.constexpr = gl.DotOperandLayout(0, qk_mma, 8)
@@ -948,18 +953,19 @@ def attn_stage(
     )
     v_ring = gl.allocate_shared_memory(kv_dtype, [RING, PAGE, HEAD], _v_smem())
     for i in gl.static_range(RING - 1):
-        _issue_page(
-            KV_STRIDE,
-            KVC,
-            k_cache,
-            v_cache,
-            table,
-            p0 + i,
-            last,
-            g,
-            k_ring.index(i),
-            v_ring.index(i),
-        )
+        if not RESIDENT or p0 + i < p1:
+            _issue_page(
+                KV_STRIDE,
+                KVC,
+                k_cache,
+                v_cache,
+                table,
+                p0 + i,
+                last,
+                g,
+                k_ring.index(i),
+                v_ring.index(i),
+            )
 
     # The launch's k and v (16 rows: rows past C repeat C - 1) as the cache
     # holds them, and q of the 8 heads of every row, normed and rotated:
@@ -998,6 +1004,10 @@ def attn_stage(
     q_rows = gl.arange(0, QM, gl.SliceLayout(1, q_all.type.layout))[:, None]
     q_smem.store(gl.where(q_rows < C * GROUP, q_all, 0.0))
 
+    if RESIDENT:
+        # All waves finish their tiles before the common Q barrier. Empty
+        # splits issued nothing and still join it for the current tokens.
+        tdm.async_wait(0)
     gl.barrier()
     q = q_smem.slice(0, QP).load(q_op)
     # Row t's first attended key (a sliding layer's window).
@@ -1475,27 +1485,30 @@ def attn_stage(
             lp = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
             lp1 = gl.zeros([QP], gl.float32, gl.SliceLayout(1, qk_mma))
         for page in range(p0, p1):
-            b = (page - p0) % RING
-            # Every wave is done with the slot the next load refills (the page
-            # before this one's).
-            gl.barrier()
-            ahead = (b + RING - 1) % RING
-            _issue_page(
-                KV_STRIDE,
-                KVC,
-                k_cache,
-                v_cache,
-                table,
-                page + RING - 1,
-                last,
-                g,
-                k_ring.index(ahead),
-                v_ring.index(ahead),
-            )
-            # This page's tiles are in once the later pages' loads are the only
-            # ones in flight; another wave loaded part of each tile.
-            tdm.async_wait(2 * (RING - 1))
-            gl.barrier()
+            if RESIDENT:
+                b = page - p0
+            else:
+                b = (page - p0) % RING
+                # Every wave is done with the slot the next load refills (the page
+                # before this one's).
+                gl.barrier()
+                ahead = (b + RING - 1) % RING
+                _issue_page(
+                    KV_STRIDE,
+                    KVC,
+                    k_cache,
+                    v_cache,
+                    table,
+                    page + RING - 1,
+                    last,
+                    g,
+                    k_ring.index(ahead),
+                    v_ring.index(ahead),
+                )
+                # This page's tiles are in once the later pages' loads are the only
+                # ones in flight; another wave loaded part of each tile.
+                tdm.async_wait(2 * (RING - 1))
+                gl.barrier()
             keys = k_ring.index(b).permute([1, 0]).load(k_op).to(gl.bfloat16)
             values = v_ring.index(b).load(v_op).to(gl.bfloat16)
             if (page * PAGE + PAGE <= L0) & (page * PAGE >= seen_by_all):
@@ -1522,7 +1535,8 @@ def attn_stage(
     # No load may still write LDS when the launch moves on (nor when the
     # weight sums reduce across the waves: their scratch may be the ring's,
     # and another wave loaded part of each tile).
-    tdm.async_wait(0)
+    if not RESIDENT:
+        tdm.async_wait(0)
     gl.barrier()
     # The fixed reference is the running maximum 0 of the online softmax
     # that the launch's own tokens continue (-inf, no key, in an empty
