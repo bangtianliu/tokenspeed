@@ -4441,6 +4441,15 @@ values to each other through tagged mailbox pairs in a scratch buffer. The
 invariants are in `docs/design/monokernel.md`. The steps to add a model are
 in `tokenspeed_kernel/ops/model/qwen4_exp/monokernel/README.md`.
 
+### gfx1250 decode monokernels
+
+In Muse Spark, the output projection reads tagged BF16 pairs from `z`.
+For eight rows each half-wave reads sixteen adjacent pairs from one row.
+The two half-waves cover two complete cache lines in a single load. A
+retry reloads only pairs with stale tags. The LDS tile still has sixteen
+rows, with zeros in the unused rows. See the
+[gfx1250 stage contracts](gfx1250/monokernel/README.md).
+
 ### gfx950 decode monokernels
 
 `ops/gfx950/monokernel/` holds the building blocks: the plan, the device

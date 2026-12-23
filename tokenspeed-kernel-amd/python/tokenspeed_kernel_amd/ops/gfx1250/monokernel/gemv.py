@@ -279,7 +279,16 @@ def store_pair_rows(x_smem, mb, region: gl.constexpr, k0):
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = _polled_rows(R)
     GROUP: gl.constexpr = _poll_group(TILES, RP, BK, gl.num_warps())
-    layout: gl.constexpr = _pair_rows_layout(GROUP, gl.num_warps())
+    nw: gl.constexpr = gl.num_warps()
+    # A tagged b64 load per lane should cover two full lines. For z
+    # keep the same waves and rows, but put adjacent pairs on adjacent lanes.
+    if region == "z" and R == 8:
+        tw: gl.constexpr = min(nw, GROUP)
+        layout: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 1], [1, 2, 16], [tw, nw // tw, 1], [2, 1, 0]
+        )
+    else:
+        layout: gl.constexpr = _pair_rows_layout(GROUP, nw)
     t = gl.arange(0, GROUP, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
     r = gl.arange(0, RP, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
     p = gl.arange(0, BK // 2, gl.SliceLayout(0, gl.SliceLayout(1, layout)))
