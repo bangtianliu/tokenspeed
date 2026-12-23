@@ -157,6 +157,12 @@ pays a poll, a barrier and its puts besides its weights. ex2 therefore runs
 slots in series a lane (26 distinct experts at 8 rows: 2 slots a lane, not
 4). This took the 8-row bench (all experts routable) from about 100 to 95
 us on the sliding-window layer and from 106 to 103 us on the full one.
+
+For two to eight rows, MXFP4 ex1 derives its flag mask from the slot
+picks in registers. One wave loads each row of packed xq values, and
+eight lanes load a row of scales per step. Both K halves issue before
+the stores to LDS. Waves zero the upper eight rows of the value tile.
+
 Up to 8 rows, an ex1 lane waits only for the xq flags of the rows its
 slots picked (the slot table is in LDS by then), not for every row's: a
 slow xq row holds up only the lanes that need it. The other rows' xq may

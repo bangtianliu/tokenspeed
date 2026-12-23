@@ -35,7 +35,7 @@ from utils import is_cdna5
 if not is_cdna5():
     pytest.skip("gfx1250 is required", allow_module_level=True)
 
-from monokernel_testing import fill, payloads, words  # noqa: E402
+from monokernel_testing import fill, fill_words, payloads, words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -392,6 +392,73 @@ def test_xq_single_poll_preserves_norm_and_codes(rows: int):
 
 
 @gluon.jit
+def _dump_xq_step(tile, output, step, WIDTH: gl.constexpr):
+    lay: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [8, 1], [1, 0])
+    row = gl.arange(0, 16, gl.SliceLayout(1, lay))[:, None]
+    col = gl.arange(0, WIDTH, gl.SliceLayout(0, lay))[None, :]
+    gl.store(output + (row * 4 + step) * WIDTH + col, tile.index(step).load(lay))
+
+
+@gluon.jit
+def _read_xq_tiles(scratch, output, scales, PLAN: gl.constexpr):
+    mb = mailbox.Mailbox(scratch, gl.full((), 1, gl.int32), PLAN, None)
+    x, xs = mxgemv.row_buffers(1024, 4)
+    # Require the loader to initialize padding even on reused LDS.
+    poison: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [8, 1], [1, 0])
+    for step in gl.static_range(4):
+        x.index(step).store(gl.full([16, 512], 255, gl.uint8, poison))
+        xs.index(step).store(gl.full([16, 32], 255, gl.uint8, poison))
+    gemv.lds_barrier()
+    moe_experts._load_xq(mb, x, xs)
+    gemv.lds_barrier()
+    for step in gl.static_range(4):
+        _dump_xq_step(x, output, step, 512)
+        _dump_xq_step(xs, scales, step, 32)
+
+
+def _xq_tiles(rows: int):
+    plan = layer.layer_plan(
+        world=8,
+        full=False,
+        experts_bf16=False,
+        rows=rows,
+        chain=rows,
+        proj_in=False,
+        proj_out=False,
+    )
+    g = torch.Generator().manual_seed(82)
+    values = torch.zeros(16, 4, 512, dtype=torch.uint8)
+    scales = torch.zeros(16, 4, 32, dtype=torch.uint8)
+    values[:rows].random_(1, 256, generator=g)
+    scales[:rows].random_(1, 256, generator=g)
+    # Each half stores two steps of packed activations followed by their scales.
+    scratch = torch.full((plan.scratch_pairs,), -1, dtype=torch.int64)
+    for row in range(rows):
+        source = torch.cat(
+            (values[row].reshape(2, -1), scales[row].reshape(2, -1)), dim=1
+        )
+        fill_words(scratch, plan, "xq", source, row=row)
+    return plan, scratch, values, scales
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 6, 7, 8, 9, 16])
+def test_xq_tile_bytes_and_padding(rows: int):
+    plan, scratch, values, scales = _xq_tiles(rows)
+    output = torch.full_like(values, 255, device="cuda")
+    out_scales = torch.full_like(scales, 255, device="cuda")
+    _read_xq_tiles[(1,)](
+        scratch.cuda(),
+        output,
+        out_scales,
+        plan.key,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    assert torch.equal(output.cpu(), values)
+    assert torch.equal(out_scales.cpu(), scales)
+
+
+@gluon.jit
 def _read_slots(
     scratch,
     tag,
@@ -408,15 +475,20 @@ def _read_slots(
         moe_experts.slot_table_stage(mb, "slt")
     moe_experts._poll_slots(mb)
     picks = moe_experts._picks_buffer()
-    experts, count = moe_experts._lane_table(mb, lane, picks, LANES)
+    table, count, raw = moe_experts._lane_table_load(mb, lane, LANES)
+    experts, count = moe_experts._lane_table_store(table, count, raw, picks, LANES)
     whole = moe_experts._lane_slots(count, lane, LANES)
     units = 0
     R: gl.constexpr = schedule.rows(PLAN)
     WORLD_SIZE: gl.constexpr = schedule.world(PLAN)
     REM: gl.constexpr = moe_experts.rem_at(WORLD_SIZE)
     if SPLIT:
+        rl: gl.constexpr = gl.SliceLayout(
+            0, moe_experts._picks_layout(1, gl.num_warps())
+        )
+        rem = gl.full([16], -1, gl.int32, rl)
         if moe_experts._splits_remainder(count, WORLD_SIZE):
-            experts, whole, units = moe_experts._remainder_table(
+            experts, whole, units, rem = moe_experts._remainder_table(
                 mb, lane, count, experts, picks
             )
     gemv.lds_barrier()
@@ -425,6 +497,9 @@ def _read_slots(
             picks, whole, units, R, REM, moe_experts._lane_max_slots(R, LANES)
         )
         gl.store(needed + lane, hit)
+        if R > 1:
+            regs = moe_experts._needed_rows_regs(raw, rem, whole, units, R)
+            gl.store(needed + LANES + lane, regs)
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
     r = gl.arange(0, 16, layout)
     for j in range(whole + units):
@@ -439,8 +514,17 @@ def _read_slots(
 @pytest.mark.parametrize("bf16", [False, True], ids=["mx", "bf16"])
 def test_expert_slot_lanes(rows: int, bf16: bool):
     """Check both consumers against first-pick order, including split K halves."""
+    _check_slot_lanes(8, rows, bf16)
+
+
+@pytest.mark.parametrize("rows", [2, 4, 6, 8])
+def test_mx_slot_lanes_tp4(rows: int):
+    _check_slot_lanes(4, rows, False)
+
+
+def _check_slot_lanes(world: int, rows: int, bf16: bool):
     plan = layer.layer_plan(
-        world=8,
+        world=world,
         full=bf16,
         experts_bf16=bf16,
         rows=rows,
@@ -455,14 +539,18 @@ def test_expert_slot_lanes(rows: int, bf16: bool):
     limit = rows * TOP_K
     # Exercise an exact number of lanes and the boundaries of the split
     # remainder rule, then fill every available slot.
-    for distinct in sorted({8, 32, 33, 48, 49, 64, 65, limit}):
+    ex1_lanes = stages.ex1_lanes_of(world)
+    counts = {8, 32, 33, 48, 49, 64, 65, limit}
+    for boundary in (ex1_lanes, ex1_lanes + ex1_lanes // 2, 2 * ex1_lanes):
+        counts.update((boundary, boundary + 1))
+    for distinct in sorted(counts):
         if distinct > limit:
             continue
         ids = _picks(g, rows, distinct)
         head, picks = _slot_table(ids)
         assert len(head) == distinct
         for lanes, split in (
-            (stages.ex1_lanes_of(8), not bf16),
+            (ex1_lanes, not bf16),
             (int(moe_experts.EX2_LANES), False),
         ):
             scratch.fill_(-2)
@@ -481,7 +569,7 @@ def test_expert_slot_lanes(rows: int, bf16: bool):
                     expected[lane, j, 0] = head[slot] & 0xFFFF
                     expected[lane, j, 1 : 1 + rows] = picks[slot, :rows]
             got = torch.full_like(expected, -2, device="cuda")
-            needed = torch.full((lanes,), -1, dtype=torch.int32, device="cuda")
+            needed = torch.full((2, lanes), -1, dtype=torch.int32, device="cuda")
             _read_slots[(lanes,)](
                 scratch,
                 tag,
@@ -496,7 +584,10 @@ def test_expert_slot_lanes(rows: int, bf16: bool):
             assert torch.equal(got.cpu(), expected)
             if split and rows <= 8:
                 hit = (expected[:, :, 1:] >= 0).any(dim=1).int()
-                assert torch.equal(needed.cpu(), (hit << torch.arange(16)).sum(dim=1))
+                bits = (hit << torch.arange(16)).sum(dim=1).int()
+                assert torch.equal(needed[0].cpu(), bits)
+                if rows > 1:
+                    assert torch.equal(needed[1].cpu(), bits)
 
 
 @gluon.jit
