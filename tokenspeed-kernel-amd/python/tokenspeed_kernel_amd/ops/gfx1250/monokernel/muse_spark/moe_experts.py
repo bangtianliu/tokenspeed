@@ -1031,21 +1031,50 @@ def _load_h1(mb, picks_smem, j, ROWS_IN_THREAD: gl.constexpr):
     WORLD: gl.constexpr = schedule.world(mb.plan)
     H1_PAIRS: gl.constexpr = h1_pairs(WORLD)
     nw: gl.constexpr = gl.num_warps()
-    wl: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
-    sl: gl.constexpr = gl.BlockedLayout([1, 2], [4, 8], [nw, 1], [1, 0])
-    k, pr, pk = _picked_rows(mb, picks_smem, j, gl.SliceLayout(1, wl), ROWS_IN_THREAD)
-    if ROWS_IN_THREAD:
-        # The scale pairs' rows, built again in their own layout: cheaper
-        # than converting the word pairs' rows across the waves.
-        k_s, pr_s, pk_s = _picked_rows(
-            mb, picks_smem, j, gl.SliceLayout(1, sl), ROWS_IN_THREAD
+    R: gl.constexpr = schedule.rows(mb.plan)
+    if (R > 1) & (R <= 8):
+        # A wave reads one row of words and its scales. Both share the
+        # same pick. Redirect a missing pick to the first live row.
+        wl: gl.constexpr = gl.BlockedLayout([1, 2], [1, 32], [nw, 1], [1, 0])
+        sl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
+        rl: gl.constexpr = gl.SliceLayout(1, wl)
+        r = gl.arange(0, 8, rl)
+        picks = picks_smem.index(j).slice(0, 8)
+        # Slots past the count may still carry stale picks.
+        raw = picks.load(rl)
+        k = gl.where((r < R) & (raw >= 0) & (raw < TOP_K), raw, -1)
+        every: gl.constexpr = gl.BlockedLayout([8], [32], [nw], [0])
+        ra = gl.arange(0, 8, every)
+        ka = picks.load(every)
+        valid = (ra < R) & (ka >= 0) & (ka < TOP_K)
+        first = gl.min(
+            gl.where(valid, ra * TOP_K + gl.where(valid, ka, 0), 8 * TOP_K), axis=0
         )
-        ks = k_s[:, None]
-        ats = mb.row_offset(pr_s[:, None]) + pk_s[:, None] * H1_PAIRS
+        # Empty lanes preload but never poll. Keep the dummy address in row 0.
+        first = first % (8 * TOP_K)
+        pr = gl.where(k >= 0, r, first // TOP_K)
+        pk = gl.where(k >= 0, k, first % TOP_K)
+        atw = mb.row_offset(pr[:, None]) + pk[:, None] * H1_PAIRS
+        ats = gl.convert_layout(atw, sl)
+        ks = gl.convert_layout(k[:, None], sl)
     else:
-        ks = _rows_of(k, sl)
-        ats = mb.row_offset(_rows_of(pr, sl)) + _rows_of(pk, sl) * H1_PAIRS
-    atw = mb.row_offset(pr[:, None]) + pk[:, None] * H1_PAIRS
+        wl: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
+        sl: gl.constexpr = gl.BlockedLayout([1, 2], [4, 8], [nw, 1], [1, 0])
+        k, pr, pk = _picked_rows(
+            mb, picks_smem, j, gl.SliceLayout(1, wl), ROWS_IN_THREAD
+        )
+        if ROWS_IN_THREAD:
+            # The scale pairs' rows, built again in their own layout: cheaper
+            # than converting the word pairs' rows across the waves.
+            k_s, pr_s, pk_s = _picked_rows(
+                mb, picks_smem, j, gl.SliceLayout(1, sl), ROWS_IN_THREAD
+            )
+            ks = k_s[:, None]
+            ats = mb.row_offset(pr_s[:, None]) + pk_s[:, None] * H1_PAIRS
+        else:
+            ks = _rows_of(k, sl)
+            ats = mb.row_offset(_rows_of(pr, sl)) + _rows_of(pk, sl) * H1_PAIRS
+        atw = mb.row_offset(pr[:, None]) + pk[:, None] * H1_PAIRS
     at2 = _h1_at(atw, ats, WORLD)
     return mb.load_pairs(("h1", "h1"), at2), atw, ats, k, ks
 
@@ -1066,9 +1095,17 @@ def _gather_h1(mb, loaded, x_smem, xs_smem):
     pairs, atw, ats, k, ks = loaded
     at2 = _h1_at(atw, ats, schedule.world(mb.plan))
     w, s = mb.poll_preloaded(("h1", "h1"), at2, pairs)
-    x_smem.index(0).store(_bytes(gl.where(k[:, None] >= 0, w, 0)))
-    # A scale pair holds a column block's two scale bytes.
-    xs_smem.index(0).store(_scale_bytes(gl.where(ks >= 0, s, 0)))
+    words = _bytes(gl.where(k[:, None] >= 0, w, 0))
+    scales = _scale_bytes(gl.where(ks >= 0, s, 0))
+    if words.shape[0] == 8:
+        # Restore the WMMA padding in each buffer before the CTA barrier.
+        x_smem.index(0).slice(0, 8).store(words)
+        x_smem.index(0).slice(8, 8).store(gl.zeros_like(words))
+        xs_smem.index(0).slice(0, 8).store(scales)
+        xs_smem.index(0).slice(8, 8).store(gl.zeros_like(scales))
+    else:
+        x_smem.index(0).store(words)
+        xs_smem.index(0).store(scales)
 
 
 @gluon.jit

@@ -169,6 +169,10 @@ words' round trip.
 Each lane loads at most enough slots for eight distinct picks per input
 row, rounded up to a power of two. MXFP4 ex2 keeps the row addresses and
 picks with each h1 preload so a late pair retries at the same address.
+For two to eight rows, each wave uses the same row for words and scales.
+It polls a missing pick at the first live row, discards that payload and
+zeros the missing row. Waves clear the upper eight rows in LDS before
+the matrix multiply.
 
 An ex2 step is half a task's columns over all of K: 128 whole rows of w2
 (512 bytes each), so each step loads one contiguous 64 KiB tile and one

@@ -524,62 +524,87 @@ def _retry_h1(
     old = mailbox.Mailbox(before, tag, PLAN, None)
     new = mailbox.Mailbox(after, tag, PLAN, None)
     slots = moe_experts._picks_buffer()
-    x, xs = mxgemv.row_buffers(512, 1)
+    width: gl.constexpr = dims.inter(schedule.world(PLAN))
+    x, xs = mxgemv.row_buffers(width, 1)
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
     r = gl.arange(0, 16, layout)
     for i in gl.static_range(4):
         slots.index(i).store(gl.load(picks + 16 * i + r))
     gemv.lds_barrier()
+    poison: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [8, 1], [1, 0])
     for j in range(4):
+        # Reused LDS may hold nonzero activations and scales from ex1.
+        x.index(0).store(gl.full([16, width // 2], 255, gl.uint8, poison))
+        xs.index(0).store(gl.full([16, width // 32], 255, gl.uint8, poison))
+        gemv.lds_barrier()
         pending = moe_experts._load_h1(old, slots, j, LOCAL)
         moe_experts._gather_h1(new, pending, x, xs)
         gemv.lds_barrier()
-        _dump_h1(x, output + j * 4096, 256)
-        _dump_h1(xs, scales + j * 256, 16)
+        _dump_h1(x, output + j * 16 * (width // 2), width // 2)
+        _dump_h1(xs, scales + j * 16 * (width // 32), width // 32)
         gemv.lds_barrier()
 
 
 def _h1_operands(plan):
-    picks = torch.full((4, 16), -1, dtype=torch.int32)
-    picks[:, :8] = torch.tensor(
-        [
-            [0, 1, 2, 3, 4, 5, 6, 7],
-            [-1, -1, 7, -1, 0, -1, 5, -1],
-            [-1, -1, -1, -1, -1, -1, -1, 3],
-            [5, -1, -1, 1, -1, 3, -1, 4],
-        ]
-    )
+    rows = plan.rows
+    n = moe_experts.h1_pairs_of(plan.world)
+    word_count = dims.inter_of(plan.world) // 8
+    # A stale pick in a padded row must never contribute to either tile.
+    picks = torch.full((4, 16), 7, dtype=torch.int32)
+    picks[:, :rows] = -1
+    picks[0, :rows] = torch.arange(rows) % TOP_K
+    picks[1, 1:rows:3] = 2
+    picks[2, rows - 1] = 3
+    picks[3, :rows:2] = 5
+    if rows == 8:
+        picks[1, :8] = torch.tensor([-1, -1, 7, -1, 0, -1, 5, -1])
+        picks[3, :8] = torch.tensor([5, -1, -1, 1, -1, 3, -1, 4])
     payload = torch.randint(
-        1, 1 << 31, (8, 8, 72), generator=torch.Generator().manual_seed(56)
+        1, 1 << 31, (rows, TOP_K, n), generator=torch.Generator().manual_seed(56)
     )
     now = torch.zeros(plan.scratch_pairs, dtype=torch.int64)
-    view = now[plan.offset("h1") :].as_strided((8, 8, 72), (plan.row_pairs, 72, 1))
+    view = now[plan.offset("h1") :].as_strided((rows, TOP_K, n), (plan.row_pairs, n, 1))
     view.copy_((196 << 32) | payload)
-    expected = torch.zeros((4, 16, 72), dtype=torch.int32)
-    for i, row in (picks >= 0).nonzero().tolist():
+    expected = torch.zeros((4, 16, n), dtype=torch.int32)
+    for i, row in (picks[:, :rows] >= 0).nonzero().tolist():
         expected[i, row] = payload[row, int(picks[i, row])].int()
-    words = expected[:, :, :64].contiguous().view(torch.uint8)
+    words = expected[:, :, :word_count].contiguous().view(torch.uint8)
     scales = (
-        expected[:, :, 64:].contiguous().view(torch.uint8).reshape(4, 16, 8, 4)[..., :2]
+        expected[:, :, word_count:]
+        .contiguous()
+        .view(torch.uint8)
+        .reshape(4, 16, -1, 4)[..., :2]
     )
-    return picks, now, words, scales.contiguous().reshape(4, 16, 16)
+    return picks, now, words, scales.contiguous().reshape(4, 16, -1)
 
 
 @pytest.mark.parametrize("local", [False, True], ids=["full", "sliding"])
 @pytest.mark.parametrize("case", ["ready", "late", "mixed"])
 def test_h1_preload_retry(local: bool, case: str):
+    _check_h1(8, 8, local, case)
+
+
+@pytest.mark.parametrize("world,rows", [(4, 8), (8, 2), (8, 7), (8, 9)])
+def test_h1_padding_with_stale_picks(world: int, rows: int):
+    _check_h1(world, rows, False, "mixed")
+
+
+def _check_h1(world: int, rows: int, local: bool, case: str):
     plan = layer.layer_plan(
-        world=8,
+        world=world,
         full=not local,
         experts_bf16=False,
-        rows=8,
-        chain=8,
+        rows=rows,
+        chain=rows,
         proj_in=True,
         proj_out=True,
     )
+    n = moe_experts.h1_pairs_of(world)
     picks, now, words, scales = _h1_operands(plan)
     before = now.clone()
-    tile = before[plan.offset("h1") :].as_strided((8, 8, 72), (plan.row_pairs, 72, 1))
+    tile = before[plan.offset("h1") :].as_strided(
+        (rows, TOP_K, n), (plan.row_pairs, n, 1)
+    )
     if case != "ready":
         tile[:, :, :: 1 if case == "late" else 2] = (195 << 32) | 0xDEADBEEF
     out = torch.full_like(words, 255, device="cuda")
