@@ -45,6 +45,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
+    Stage,
     launch_tag,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
@@ -255,3 +256,107 @@ def test_attention_tail_reduces_and_normalizes_on_every_rank(rows: int, ksplit: 
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     mp.spawn(_worker, args=(port, rows, ksplit, None), nprocs=WORLD, join=True)
+
+
+@gluon.jit
+def _tail_only_kernel(
+    scratch,
+    step,
+    bases,
+    h,
+    alpha,
+    beta,
+    pre_gain,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+):
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, schedule.world(PLAN))
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    task, active = schedule.stage_task(PLAN, "tail1")
+    if active:
+        attn_tail.tail_stages(mb, task, h, alpha, beta, pre_gain, RANK)
+
+
+@pytest.mark.parametrize("rows", [8, 16])
+def test_tail1_packed_ss1_matches_reference(rows: int):
+    """Packing tail1's four scalar reductions into one cross-wave exchange
+    matches the four partial sums per task and leaves unused R=16 ss1 slots zero."""
+    world = 8
+    tt = attn_tail.tail_tasks(rows)
+    tc = HIDDEN // tt
+    plan = Plan(
+        grid=256,
+        world=world,
+        stages=(
+            Stage("tail1", tt * rows, 0, reads=("red",), writes=("ss1",)),
+            Stage("tail2", tt * rows, 0, reads=("ss1",), writes=("hp", "xin")),
+        ),
+        regions=attn_tail.regions(world),
+        rows=rows,
+        chain=rows,
+        peers=("red",),
+        external=("red",),
+    )
+    gen = torch.Generator().manual_seed(900 + rows)
+    red = torch.randn(rows, world, HIDDEN, generator=gen, dtype=torch.bfloat16)
+    h = torch.randn(rows, HIDDEN, generator=gen).float().cuda()
+    alpha = (0.5 + 0.1 * torch.randn(HIDDEN, generator=gen)).float().cuda()
+    beta = (0.5 + 0.1 * torch.randn(HIDDEN, generator=gen)).float().cuda()
+    pre_gain = (1.0 + 0.1 * torch.randn(HIDDEN, generator=gen)).float().cuda()
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    bases = torch.full((world,), scratch.data_ptr(), dtype=torch.int64, device="cuda")
+    step = 3
+    tag = launch_tag(step, 0)
+    for r in range(rows):
+        fill(
+            scratch,
+            plan,
+            "red",
+            red[r].reshape(-1).view(torch.int32).cuda(),
+            tag,
+            row=r,
+            copy=step & 1,
+        )
+    _tail_only_kernel[(plan.grid,)](
+        scratch,
+        torch.full((1,), step, dtype=torch.int32, device="cuda"),
+        bases,
+        h,
+        alpha,
+        beta,
+        pre_gain,
+        plan.key,
+        0,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    torch.cuda.synchronize()
+    written = tt * int(attn_tail.SUMS)
+    b_ref = red.float().sum(dim=1).to(torch.bfloat16).float()
+    ah_ref = alpha.cpu() * h.cpu()
+    bb_ref = beta.cpu() * b_ref
+    for r in range(rows):
+        ss1 = (
+            payloads(scratch, plan, "ss1", written, tag, row=r)
+            .view(torch.float32)
+            .cpu()
+            .view(tt, 4)
+        )
+        for t in range(tt):
+            sl = slice(t * tc, (t + 1) * tc)
+            want = torch.tensor(
+                [
+                    (b_ref[r, sl] ** 2).sum(),
+                    (bb_ref[r, sl] ** 2).sum(),
+                    (ah_ref[r, sl] * bb_ref[r, sl]).sum(),
+                    (ah_ref[r, sl] ** 2).sum(),
+                ],
+                dtype=torch.float32,
+            )
+            torch.testing.assert_close(ss1[t], want, rtol=1e-5, atol=1e-5)
+        if written < dict(plan.regions)["ss1"]:
+            tail_start = plan.offset("ss1") + r * plan.row_pairs + written
+            tail_end = (
+                plan.offset("ss1") + r * plan.row_pairs + dict(plan.regions)["ss1"]
+            )
+            assert not scratch[tail_start:tail_end].any()

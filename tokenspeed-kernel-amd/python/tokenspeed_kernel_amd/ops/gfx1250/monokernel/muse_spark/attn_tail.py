@@ -337,20 +337,33 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: gl.constexpr):
     bb_hi = beta_hi * hi
     lanes: gl.constexpr = gl.BlockedLayout([1], [32], [nw], [0])
     q = gl.arange(0, SUMS, lanes)
+    # Pack the four independent [TC // 2] reductions into one [TC // 2, 2, 2]
+    # gl.sum so all four share one cross-wave LDS exchange (same intra-wave DPP
+    # order, same cross-wave XOR 4,2,1 tree). Explicit gl.fma(lo, lo, hi * hi)
+    # locks each sum's FMA contraction to v6s's order (round hi product, fuse lo).
+    s_all = gl.join(
+        gl.join(gl.fma(lo, lo, hi * hi), gl.fma(bb_lo, bb_lo, bb_hi * bb_hi)),
+        gl.join(
+            gl.fma(ah_lo, bb_lo, ah_hi * bb_hi), gl.fma(ah_lo, ah_lo, ah_hi * ah_hi)
+        ),
+    )
+    t01, t23 = gl.split(gl.sum(s_all, axis=0, keep_dims=True))
+    t0, t1 = gl.split(t01)
+    t2, t3 = gl.split(t23)
     sums = gl.where(
         q == 0,
-        gl.sum(lo * lo + hi * hi, axis=0),
+        gl.convert_layout(t0, lanes),
         gl.where(
             q == 1,
-            gl.sum(bb_lo * bb_lo + bb_hi * bb_hi, axis=0),
+            gl.convert_layout(t1, lanes),
             gl.where(
                 q == 2,
-                gl.sum(ah_lo * bb_lo + ah_hi * bb_hi, axis=0),
-                gl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=0),
+                gl.convert_layout(t2, lanes),
+                gl.convert_layout(t3, lanes),
             ),
         ),
     )
-    word = gl.convert_layout(sums, lanes).to(gl.int32, bitcast=True)
+    word = sums.to(gl.int32, bitcast=True)
     mb.put("ss1", task * SUMS + q, word)
     mb.stamp("tail1", trace.END)
 
