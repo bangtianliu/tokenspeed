@@ -51,10 +51,16 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
     _swizzle_mxfp4,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import (  # noqa: E402
+    gemv,
+    mailbox,
+    mxgemv,
+)
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.muse_spark import (  # noqa: E402
     dims,
+    layer,
     moe_experts,
+    moe_experts_bf16,
 )
 
 # 64 experts; random picks come from the first 24, so the rows share many
@@ -383,3 +389,212 @@ def test_xq_single_poll_preserves_norm_and_codes(rows: int):
             scales = half[POOLED // 16 :].view(torch.uint8)
             assert codes.any()
             assert (scales > 0).all() and (scales < 255).all()
+
+
+@gluon.jit
+def _read_slots(
+    scratch,
+    tag,
+    result,
+    needed,
+    PLAN: gl.constexpr,
+    LANES: gl.constexpr,
+    SPLIT: gl.constexpr,
+):
+    """One CTA per lane, including the lanes with no picks."""
+    mb = mailbox.Mailbox(scratch, gl.load(tag), PLAN, None)
+    lane = gl.program_id(0)
+    if lane == 0:
+        moe_experts.slot_table_stage(mb, "slt")
+    moe_experts._poll_slots(mb)
+    picks = moe_experts._picks_buffer()
+    experts, count = moe_experts._lane_table(mb, lane, picks, LANES)
+    whole = moe_experts._lane_slots(count, lane, LANES)
+    units = 0
+    R: gl.constexpr = schedule.rows(PLAN)
+    WORLD_SIZE: gl.constexpr = schedule.world(PLAN)
+    REM: gl.constexpr = moe_experts.rem_at(WORLD_SIZE)
+    if SPLIT:
+        if moe_experts._splits_remainder(count, WORLD_SIZE):
+            experts, whole, units = moe_experts._remainder_table(
+                mb, lane, count, experts, picks
+            )
+    gemv.lds_barrier()
+    if SPLIT and R <= 8:
+        hit = moe_experts._needed_rows(
+            picks, whole, units, R, REM, moe_experts._lane_max_slots(R, LANES)
+        )
+        gl.store(needed + lane, hit)
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
+    r = gl.arange(0, 16, layout)
+    for j in range(whole + units):
+        entry = gl.where(j < whole, j, REM)
+        expert = moe_experts._expert_of(experts, entry)
+        out = result + (lane * 9 + j) * 17
+        gl.store(out, expert)
+        gl.store(out + 1 + r, picks.index(entry).load(layout), mask=r < R)
+
+
+@pytest.mark.parametrize("rows", [1, 8, 9, 16])
+@pytest.mark.parametrize("bf16", [False, True], ids=["mx", "bf16"])
+def test_expert_slot_lanes(rows: int, bf16: bool):
+    """Check both consumers against first-pick order, including split K halves."""
+    plan = layer.layer_plan(
+        world=8,
+        full=bf16,
+        experts_bf16=bf16,
+        rows=rows,
+        chain=1,
+        proj_in=False,
+        proj_out=False,
+    )
+    stages = moe_experts_bf16 if bf16 else moe_experts
+    scratch = torch.empty(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    tag = torch.tensor([196], dtype=torch.int32, device="cuda")
+    g = torch.Generator().manual_seed(42)
+    limit = rows * TOP_K
+    # Exercise an exact number of lanes and the boundaries of the split
+    # remainder rule, then fill every available slot.
+    for distinct in sorted({8, 32, 33, 48, 49, 64, 65, limit}):
+        if distinct > limit:
+            continue
+        ids = _picks(g, rows, distinct)
+        head, picks = _slot_table(ids)
+        assert len(head) == distinct
+        for lanes, split in (
+            (stages.ex1_lanes_of(8), not bf16),
+            (int(moe_experts.EX2_LANES), False),
+        ):
+            scratch.fill_(-2)
+            for row in range(rows):
+                fill(scratch, plan, "route", ids[row].cuda(), 196, row=row)
+            # At most eight whole slots per lane and one remainder entry.
+            expected = torch.full((lanes, 9, 17), -2, dtype=torch.int32)
+            whole, rem = divmod(distinct, lanes)
+            for lane in range(lanes):
+                slots = range(lane, distinct, lanes)
+                if split and 0 < rem <= lanes // 2:
+                    slots = list(range(lane, whole * lanes, lanes))
+                    if lane < 2 * rem:
+                        slots.append(whole * lanes + lane // 2)
+                for j, slot in enumerate(slots):
+                    expected[lane, j, 0] = head[slot] & 0xFFFF
+                    expected[lane, j, 1 : 1 + rows] = picks[slot, :rows]
+            got = torch.full_like(expected, -2, device="cuda")
+            needed = torch.full((lanes,), -1, dtype=torch.int32, device="cuda")
+            _read_slots[(lanes,)](
+                scratch,
+                tag,
+                got,
+                needed,
+                plan.key,
+                lanes,
+                split,
+                num_warps=dims.NUM_WARPS,
+                **extern_compile_options(),
+            )
+            assert torch.equal(got.cpu(), expected)
+            if split and rows <= 8:
+                hit = (expected[:, :, 1:] >= 0).any(dim=1).int()
+                assert torch.equal(needed.cpu(), (hit << torch.arange(16)).sum(dim=1))
+
+
+@gluon.jit
+def _dump_h1(tile, dst, WIDTH: gl.constexpr):
+    layout: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [8, 1], [1, 0])
+    row = gl.arange(0, 16, gl.SliceLayout(1, layout))[:, None]
+    col = gl.arange(0, WIDTH, gl.SliceLayout(0, layout))[None, :]
+    gl.store(dst + row * WIDTH + col, tile.index(0).load(layout))
+
+
+@gluon.jit
+def _retry_h1(
+    before,
+    after,
+    picks,
+    output,
+    scales,
+    tag_ptr,
+    PLAN: gl.constexpr,
+    LOCAL: gl.constexpr,
+):
+    # Two snapshots of one mailbox. All preloads in the late case have
+    # old tags. The only way to get the new bytes is the real stale-lane loop.
+    tag = gl.load(tag_ptr)
+    old = mailbox.Mailbox(before, tag, PLAN, None)
+    new = mailbox.Mailbox(after, tag, PLAN, None)
+    slots = moe_experts._picks_buffer()
+    x, xs = mxgemv.row_buffers(512, 1)
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
+    r = gl.arange(0, 16, layout)
+    for i in gl.static_range(4):
+        slots.index(i).store(gl.load(picks + 16 * i + r))
+    gemv.lds_barrier()
+    for j in range(4):
+        pending = moe_experts._load_h1(old, slots, j, LOCAL)
+        moe_experts._gather_h1(new, pending, x, xs)
+        gemv.lds_barrier()
+        _dump_h1(x, output + j * 4096, 256)
+        _dump_h1(xs, scales + j * 256, 16)
+        gemv.lds_barrier()
+
+
+def _h1_operands(plan):
+    picks = torch.full((4, 16), -1, dtype=torch.int32)
+    picks[:, :8] = torch.tensor(
+        [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [-1, -1, 7, -1, 0, -1, 5, -1],
+            [-1, -1, -1, -1, -1, -1, -1, 3],
+            [5, -1, -1, 1, -1, 3, -1, 4],
+        ]
+    )
+    payload = torch.randint(
+        1, 1 << 31, (8, 8, 72), generator=torch.Generator().manual_seed(56)
+    )
+    now = torch.zeros(plan.scratch_pairs, dtype=torch.int64)
+    view = now[plan.offset("h1") :].as_strided((8, 8, 72), (plan.row_pairs, 72, 1))
+    view.copy_((196 << 32) | payload)
+    expected = torch.zeros((4, 16, 72), dtype=torch.int32)
+    for i, row in (picks >= 0).nonzero().tolist():
+        expected[i, row] = payload[row, int(picks[i, row])].int()
+    words = expected[:, :, :64].contiguous().view(torch.uint8)
+    scales = (
+        expected[:, :, 64:].contiguous().view(torch.uint8).reshape(4, 16, 8, 4)[..., :2]
+    )
+    return picks, now, words, scales.contiguous().reshape(4, 16, 16)
+
+
+@pytest.mark.parametrize("local", [False, True], ids=["full", "sliding"])
+@pytest.mark.parametrize("case", ["ready", "late", "mixed"])
+def test_h1_preload_retry(local: bool, case: str):
+    plan = layer.layer_plan(
+        world=8,
+        full=not local,
+        experts_bf16=False,
+        rows=8,
+        chain=8,
+        proj_in=True,
+        proj_out=True,
+    )
+    picks, now, words, scales = _h1_operands(plan)
+    before = now.clone()
+    tile = before[plan.offset("h1") :].as_strided((8, 8, 72), (plan.row_pairs, 72, 1))
+    if case != "ready":
+        tile[:, :, :: 1 if case == "late" else 2] = (195 << 32) | 0xDEADBEEF
+    out = torch.full_like(words, 255, device="cuda")
+    out_scales = torch.full_like(scales, 255, device="cuda")
+    _retry_h1[(1,)](
+        before.cuda(),
+        now.cuda(),
+        picks.cuda(),
+        out,
+        out_scales,
+        torch.tensor([196], dtype=torch.int32, device="cuda"),
+        plan.key,
+        local,
+        num_warps=dims.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    assert torch.equal(out.cpu(), words)
+    assert torch.equal(out_scales.cpu(), scales)

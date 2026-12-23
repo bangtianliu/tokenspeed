@@ -381,6 +381,15 @@ def _picks_layout(slots, num_warps):
     return gl.BlockedLayout([slots, 1], [1, 32], [1, num_warps], [0, 1])
 
 
+@gluon.constexpr_function
+def _lane_max_slots(rows: int, lanes: int) -> int:
+    """Maximum whole slots a lane can hold for ``rows`` rows (at most
+    ``rows * TOP_K`` distinct experts), rounded up to a power of two for
+    ``gl.BlockedLayout([slots, 1], ...)`` and capped at ``SLT_PICKS // lanes``."""
+    need = (int(rows) * int(TOP_K) + int(lanes) - 1) // int(lanes)
+    return min(1 << (need - 1).bit_length(), int(SLT_PICKS) // int(lanes))
+
+
 @gluon.jit
 def _lane_table_load(mb, lane, LANES_: gl.constexpr):
     """After :func:`_poll_slots`: issue the loads of lane ``lane``'s slot
@@ -388,7 +397,8 @@ def _lane_table_load(mb, lane, LANES_: gl.constexpr):
     :func:`_lane_table`). Returns ``(words, count, picks)`` for
     :func:`_lane_table_store`."""
     nw: gl.constexpr = gl.num_warps()
-    SLOTS: gl.constexpr = SLT_PICKS // LANES_  # a lane's slots at most
+    R: gl.constexpr = schedule.rows(mb.plan)
+    SLOTS: gl.constexpr = _lane_max_slots(R, LANES_)  # a lane's slots at most
     j = gl.arange(0, 16, _lane_layout(nw))
     words = mb.load_words("slt", lane + gl.minimum(j, SLOTS - 1) * LANES_)
     # Slot 0 always exists and carries the count (a slot past the count
@@ -409,7 +419,7 @@ def _lane_table_store(words, count, picks, picks_smem, LANES_: gl.constexpr):
     :func:`_lane_table_load` go to ``picks_smem``; returns the experts and
     the slot count."""
     nw: gl.constexpr = gl.num_warps()
-    SLOTS: gl.constexpr = SLT_PICKS // LANES_
+    SLOTS: gl.constexpr = picks.shape[0]
     pl: gl.constexpr = _picks_layout(SLOTS, nw)
     js = gl.arange(0, SLOTS, gl.SliceLayout(1, pl))[:, None]
     for jj in gl.static_range(SLOTS):
@@ -683,13 +693,14 @@ def _ex1_issue(
 @gluon.jit
 def _splits_remainder(count, WORLD: gl.constexpr):
     """Whether ex1 deals the last ``r = count % EX1_LANES`` slots as K
-    halves (:func:`_remainder_table`): only for ``r <= EX1_LANES / 2``,
+    halves (:func:`_remainder_table`): only for ``0 < r <= EX1_LANES / 2``,
     where each lane takes at most one half (2 steps) instead of some lanes
-    a whole slot (4 steps). Past that some lane takes two halves, the steps
-    of a whole slot plus a ``p1`` exchange, so the lanes keep whole
-    slots."""
+    a whole slot (4 steps). When ``r == 0`` there is no remainder slot to
+    load; past ``EX1_LANES / 2`` some lane would take two halves, so the
+    lanes keep whole slots."""
     EX1_LANES: gl.constexpr = ex1_lanes(WORLD)
-    return count % EX1_LANES <= EX1_LANES // 2
+    rem = count % EX1_LANES
+    return (rem > 0) & (rem <= EX1_LANES // 2)
 
 
 @gluon.jit
@@ -745,14 +756,21 @@ def _remainder_end(
 
 
 @gluon.jit
-def _needed_rows(picks_smem, slots, units, R: gl.constexpr, REM_AT_: gl.constexpr):
+def _needed_rows(
+    picks_smem,
+    slots,
+    units,
+    R: gl.constexpr,
+    REM_AT_: gl.constexpr,
+    WHOLE_SLOTS: gl.constexpr,
+):
     """Bit ``r`` set if row ``r`` (< R) picked one of the lane's ``slots``
     whole slots or, with ``units``, its remainder slot (``picks_smem``)."""
     nw: gl.constexpr = gl.num_warps()
     every: gl.constexpr = gl.BlockedLayout([MAX_ROWS], [32], [nw], [0])
     r = gl.arange(0, MAX_ROWS, every)
     hit = gl.zeros([MAX_ROWS], gl.int32, every)
-    for j in gl.static_range(REM_AT_):
+    for j in gl.static_range(WHOLE_SLOTS):
         k = picks_smem.index(j).load(every)
         hit = hit | ((k >= 0) & (j < slots)).to(gl.int32)
     k = picks_smem.index(REM_AT_).load(every)
@@ -850,7 +868,9 @@ def ex1_stage(
         # row's flag instead. _load_xq still loads every row, but a row's
         # GEMV result is written only where it picked the slot, so another
         # row's stale xq reaches no output (8 rows, -1.2 us a launch).
-        need = _needed_rows(picks_smem, slots, units, R, REM_AT_W)
+        need = _needed_rows(
+            picks_smem, slots, units, R, REM_AT_W, _lane_max_slots(R, EX1_LANES)
+        )
         first = gl.where(need == 0, 0, _lowest_bit(need))
         row = gl.minimum(f // 2, R - 1)
         row = gl.where(((need >> row) & 1) != 0, row, first)
@@ -1005,19 +1025,15 @@ def _scale_bytes(pairs):
 
 
 @gluon.jit
-def _h1_at(mb, picks_smem, j, ROWS_IN_THREAD: gl.constexpr):
-    """The ``h1`` pairs of every row's intermediate of the lane's slot
-    ``j``: its 128 E2M1 words (all of K), then its 16 scale pairs; and each
-    row's pick (-1: the row did not pick the slot's expert)."""
+def _load_h1(mb, picks_smem, j, ROWS_IN_THREAD: gl.constexpr):
+    """Preload the lane's slot j. Keep row bases and picks with the pairs
+    so a retry uses the same rows without repeating the LDS reductions."""
     WORLD: gl.constexpr = schedule.world(mb.plan)
-    INTER: gl.constexpr = dims.inter(WORLD)
-    NB1: gl.constexpr = nb1(WORLD)
     H1_PAIRS: gl.constexpr = h1_pairs(WORLD)
     nw: gl.constexpr = gl.num_warps()
     wl: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [nw, 1], [1, 0])
     sl: gl.constexpr = gl.BlockedLayout([1, 2], [4, 8], [nw, 1], [1, 0])
     k, pr, pk = _picked_rows(mb, picks_smem, j, gl.SliceLayout(1, wl), ROWS_IN_THREAD)
-    c = gl.arange(0, INTER // 8, gl.SliceLayout(0, wl))[None, :]
     if ROWS_IN_THREAD:
         # The scale pairs' rows, built again in their own layout: cheaper
         # than converting the word pairs' rows across the waves.
@@ -1029,35 +1045,27 @@ def _h1_at(mb, picks_smem, j, ROWS_IN_THREAD: gl.constexpr):
     else:
         ks = _rows_of(k, sl)
         ats = mb.row_offset(_rows_of(pr, sl)) + _rows_of(pk, sl) * H1_PAIRS
-    cs = gl.arange(0, NB1, gl.SliceLayout(0, sl))[None, :]
-    at2 = (
-        mb.row_offset(pr[:, None]) + pk[:, None] * H1_PAIRS + c,
-        ats + INTER // 8 + cs,
-    )
-    return at2, k, ks
+    atw = mb.row_offset(pr[:, None]) + pk[:, None] * H1_PAIRS
+    at2 = _h1_at(atw, ats, WORLD)
+    return mb.load_pairs(("h1", "h1"), at2), atw, ats, k, ks
 
 
 @gluon.jit
-def _load_h1(mb, picks_smem, j, ROWS_IN_THREAD: gl.constexpr):
-    """Issue the loads of the lane's slot ``j``'s ``h1`` pairs early, for
-    :func:`_gather_h1` (``loaded``): its poll then costs no round trip where
-    they already carry the launch's tag."""
-    at2, _, _ = _h1_at(mb, picks_smem, j, ROWS_IN_THREAD)
-    return mb.load_pairs(("h1", "h1"), at2)
+def _h1_at(atw, ats, WORLD: gl.constexpr):
+    """Offsets of all packed words and scale pairs within their rows."""
+    INTER: gl.constexpr = dims.inter(WORLD)
+    NB1: gl.constexpr = nb1(WORLD)
+    c = gl.arange(0, INTER // 8, gl.SliceLayout(0, atw.type.layout))[None, :]
+    cs = gl.arange(0, NB1, gl.SliceLayout(0, ats.type.layout))[None, :]
+    return atw + c, ats + INTER // 8 + cs
 
 
 @gluon.jit
-def _gather_h1(
-    mb, picks_smem, j, x_smem, xs_smem, ROWS_IN_THREAD: gl.constexpr, loaded=None
-):
-    """Poll every row's intermediate of the lane's slot ``j`` (from ``h1``)
-    into the A buffers, zeros for rows that did not pick its expert.
-    ``loaded``: None, or the pairs :func:`_load_h1` issued early."""
-    at2, k, ks = _h1_at(mb, picks_smem, j, ROWS_IN_THREAD)
-    if loaded is None:
-        w, s = mb.poll_many(("h1", "h1"), at2)
-    else:
-        w, s = mb.poll_preloaded(("h1", "h1"), at2, loaded)
+def _gather_h1(mb, loaded, x_smem, xs_smem):
+    """Poll the preloaded pairs, zeroing rows that did not pick this slot."""
+    pairs, atw, ats, k, ks = loaded
+    at2 = _h1_at(atw, ats, schedule.world(mb.plan))
+    w, s = mb.poll_preloaded(("h1", "h1"), at2, pairs)
     x_smem.index(0).store(_bytes(gl.where(k[:, None] >= 0, w, 0)))
     # A scale pair holds a column block's two scale bytes.
     xs_smem.index(0).store(_scale_bytes(gl.where(ks >= 0, s, 0)))
@@ -1138,9 +1146,7 @@ def ex2_stage(
             # After the issue, so the ring stays full while the gather polls;
             # wait_step's barrier: every wave is done with the previous
             # slot's A buffers.
-            _gather_h1(
-                mb, picks_smem, g // STEPS, x_smem, xs_smem, ROWS_IN_THREAD, loaded
-            )
+            _gather_h1(mb, loaded, x_smem, xs_smem)
             gemv.lds_barrier()
             if g == 0:
                 mb.stamp(STAGE, trace.READY)

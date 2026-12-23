@@ -160,6 +160,11 @@ not written. This took 1.2 us off the 8-row sliding-window launch at TP8
 (358400 tokens) and left the full one unchanged. Past 8 rows the slot
 table and xq land together, and ex1 polls every row's flags in the slot
 words' round trip.
+
+Each lane loads at most enough slots for eight distinct picks per input
+row, rounded up to a power of two. MXFP4 ex2 keeps the row addresses and
+picks with each h1 preload so a late pair retries at the same address.
+
 An ex2 step is half a task's columns over all of K: 128 whole rows of w2
 (512 bytes each), so each step loads one contiguous 64 KiB tile and one
 contiguous 4 KiB scale row, as ex1's steps are shaped, instead of half of
