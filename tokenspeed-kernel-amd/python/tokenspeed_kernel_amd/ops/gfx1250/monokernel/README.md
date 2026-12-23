@@ -125,9 +125,10 @@ tiles and attention pages require a CTA barrier between the per-wave
 tensor wait and the first LDS read.
 
 For two to eight rows and four K parts, each wave reduces one row of
-the output projection. Adjacent lanes read the two columns of a pair. Each adds its parts in order, rounding the last sum to
-FP32 before converting to BF16. The even lane collects its neighbor's
-value and sends the pair. Only rows in the launch write to peers.
+the output projection. Adjacent lanes read the two columns of a pair.
+Each adds its parts in order, rounding the last sum to FP32 before
+converting to BF16. The even lane collects its neighbor's value and
+sends the pair. Only rows in the launch write to peers.
 
 Both GEMVs load weights as streaming (`.cs`): each weight byte is read once
 a step, and caching it only evicts the activations and mailbox words the
